@@ -138,6 +138,11 @@ export interface CompletionParams {
   onMessageStart?: () => void;
   /** Every raw SSE event (event name and data) before it is interpreted. For recording and diagnostics; errors it throws are ignored. */
   onRawEvent?: (eventName: string, data: string) => void;
+  /**
+   * Ask claude.ai for extended thinking. Sent as paprika_mode: "extended", a field name taken from
+   * reverse-engineering the web app, so it is unverified and may stop working.
+   */
+  thinking?: boolean;
 }
 
 export interface ClaudeWebClientOptions {
@@ -724,6 +729,7 @@ export class ClaudeWebClient {
       timezone: this.timezone,
     };
     if (params.model !== undefined && params.model.length > 0) body["model"] = params.model;
+    if (params.thinking === true) body["paprika_mode"] = "extended";
 
     const { signal } = params;
     const res = await this.doFetch(

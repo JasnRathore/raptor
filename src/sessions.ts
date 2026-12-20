@@ -20,6 +20,10 @@ export interface SessionState {
   pending: ExecOutcome[];
   /** Summary waiting to be prepended to the next conversation's first message. */
   carryOver: string | null;
+  /** Permission mode the conversation was last told about. Absent in sessions saved before modes existed. */
+  mode?: string;
+  /** Effort level the conversation was last told about. */
+  effort?: string;
 }
 
 export type SessionEvent =
@@ -117,6 +121,8 @@ function parseState(raw: Record<string, unknown>): SessionState | null {
     model: str(raw["model"]) ?? "",
     pending,
     carryOver: nonEmpty(raw["carryOver"]),
+    ...(nonEmpty(raw["mode"]) !== null ? { mode: nonEmpty(raw["mode"]) as string } : {}),
+    ...(nonEmpty(raw["effort"]) !== null ? { effort: nonEmpty(raw["effort"]) as string } : {}),
   };
 }
 

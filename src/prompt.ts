@@ -20,10 +20,13 @@ export function buildChatInstructions(opts: {
   namespaces: ToolNamespace[];
   /** Wall-clock limit for one exec script, in milliseconds. */
   timeoutMs?: number;
+  /** Session settings worth telling the model about (permission mode, effort). Omitted when empty. */
+  notes?: string[];
 }): string {
   const platform = opts.platform ?? process.platform;
   const timeoutMs = opts.timeoutMs ?? 180_000;
   const declarations = renderToolDeclarations(opts.namespaces);
+  const notes = opts.notes ?? [];
   const fence = "```";
   return [
     "You are codemode, a coding agent running in the user's terminal. You work on real files in the workspace and verify your work.",
@@ -68,6 +71,7 @@ export function buildChatInstructions(opts: {
     "- When the task is done, end with a brief plain-text summary and no `exec` block: what changed, how you verified it, and anything still open.",
     "- Ask the user only when you are truly blocked; otherwise make reasonable, conventional choices and mention them.",
     "",
+    ...(notes.length > 0 ? ["# Session settings", "", ...notes.map((n) => "- " + n), ""] : []),
     "Tool declarations (TypeScript):",
     "",
     `${fence}ts`,

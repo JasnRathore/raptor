@@ -2,8 +2,8 @@ import type { LineReader } from "./input.js";
 import type { Ui } from "./ui.js";
 
 export interface ShellApprovalOptions {
-  /** `--yes`: allow every command without asking. */
-  autoApprove: boolean;
+  /** Allow every command without asking (`--yes`, or permission mode auto). A function is checked on every command. */
+  autoApprove: boolean | (() => boolean);
   /** The reader to ask on, or null when running non-interactively (deny by default). */
   reader: LineReader | null;
   ui: Ui;
@@ -90,7 +90,8 @@ export function createShellApprover(opts: ShellApprovalOptions): ShellApprover {
   };
 
   const approveNow = async (command: string, signal: AbortSignal | undefined): Promise<boolean> => {
-    if (opts.autoApprove || sessionAllowAll) return true;
+    const auto = typeof opts.autoApprove === "function" ? opts.autoApprove() : opts.autoApprove;
+    if (auto || sessionAllowAll) return true;
     if (allowedPrefixes.some((prefix) => commandMatchesPrefix(command, prefix))) return true;
     const reader = opts.reader;
     if (reader === null) return denyNonInteractive(command);
@@ -158,6 +159,94 @@ export function createShellApprover(opts: ShellApprovalOptions): ShellApprover {
   return (command: string): Promise<boolean> => {
     const signal = opts.getSignal();
     const result = queue.then(() => approveNow(command, signal));
+    queue = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
+  };
+}
+
+/** A file change waiting for the user's approval (permission mode ask). */
+export interface WriteRequest {
+  tool: string;
+  path: string;
+  /** Lines to show before asking: "- old", "+ new" for edits. */
+  preview: string[];
+}
+
+export type WriteApprover = (request: WriteRequest) => Promise<boolean>;
+
+export interface WriteApprovalOptions {
+  /** The reader to ask on, or null when running non-interactively (deny). */
+  reader: LineReader | null;
+  ui: Ui;
+  getSignal: () => AbortSignal | undefined;
+  onWaitStart?: () => void;
+  onWaitEnd?: () => void;
+  onQuit: () => void;
+}
+
+/**
+ * Gate for file changes in permission mode "ask". Answers: y = apply, n = deny,
+ * a = apply this and every later change this session, q = quit. Prompts are
+ * serialized like shell approvals, and non-interactive runs deny.
+ */
+export function createWriteApprover(opts: WriteApprovalOptions): WriteApprover {
+  const { ui } = opts;
+  const c = ui.c;
+  let allowAll = false;
+
+  const approveNow = async (request: WriteRequest, signal: AbortSignal | undefined): Promise<boolean> => {
+    if (allowAll) return true;
+    const reader = opts.reader;
+    if (reader === null) {
+      ui.printWarning(
+        "file change denied (permission mode ask, running non-interactively): " + request.tool + " " + request.path,
+      );
+      return false;
+    }
+    if (signal?.aborted) return false;
+
+    const resumeSpinner = ui.suspendSpinner();
+    opts.onWaitStart?.();
+    try {
+      ui.printInfo("  " + request.tool + " " + request.path, { force: true });
+      for (const line of request.preview) ui.printInfo("    " + line, { force: true });
+      const prompt =
+        "  Apply? " + c.bold("y") + "es \u00b7 " + c.bold("n") + "o \u00b7 " + c.bold("a") + "ll changes this session \u00b7 " + c.bold("q") + "uit \u203a ";
+
+      for (;;) {
+        const outcome = await ask(reader, prompt, signal);
+        if (outcome.kind === "aborted") {
+          ui.printInfo("  Cancelled.");
+          return false;
+        }
+        if (outcome.answer === null) return false;
+        const choice = outcome.answer.trim().toLowerCase();
+        if (choice === "y" || choice === "yes") return true;
+        if (choice === "n" || choice === "no") return false;
+        if (choice === "a" || choice === "all" || choice === "always") {
+          allowAll = true;
+          ui.printInfo("  File changes will be applied without asking for the rest of this session.");
+          return true;
+        }
+        if (choice === "q" || choice === "quit") {
+          opts.onQuit();
+          return false;
+        }
+        ui.printInfo("  Please answer y (yes), n (no), a (all changes this session), or q (quit).");
+      }
+    } finally {
+      opts.onWaitEnd?.();
+      resumeSpinner();
+    }
+  };
+
+  let queue: Promise<unknown> = Promise.resolve();
+  return (request: WriteRequest): Promise<boolean> => {
+    const signal = opts.getSignal();
+    const result = queue.then(() => approveNow(request, signal));
     queue = result.then(
       () => undefined,
       () => undefined,

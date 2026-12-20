@@ -3,7 +3,9 @@ import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { Command, InvalidArgumentError } from "commander";
 import { runTurn, type CompletionRequest, type TurnSummary, type TurnUi } from "./agent.js";
-import { createShellApprover } from "./approval.js";
+import { createShellApprover, createWriteApprover } from "./approval.js";
+import { MODE_NAMES, applyPermissions, describeMode, modeNotice, modeRule, parseMode, type PermissionMode } from "./permissions.js";
+import { EFFORT_LEVELS, effortGuidance, effortNote, effortNotice, parseEffort, type EffortLevel } from "./effort.js";
 import {
   ClaudeWebClient,
   ClaudeWebError,
@@ -75,6 +77,12 @@ interface CliOptions {
   resume?: string;
   /** False with --no-session: do not write a transcript. */
   session?: boolean;
+  /** Permission mode: plan, ask, edit or auto (--mode). */
+  mode?: string;
+  /** Extended thinking (--thinking). */
+  thinking?: boolean;
+  /** Effort hint: low, medium or high (--effort). */
+  effort?: string;
   model?: string;
   maxTurns: number;
   timeout: number;
@@ -292,6 +300,18 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
     quiet: opts.quiet,
     color: opts.color === false ? false : undefined,
   });
+  const parsedMode = opts.mode !== undefined ? parseMode(opts.mode) : opts.yes ? "auto" : "edit";
+  if (parsedMode === null) {
+    ui.printError('Unknown --mode "' + String(opts.mode) + '". Use one of: ' + MODE_NAMES.join(", ") + ".");
+    return 1;
+  }
+  const initialMode: PermissionMode = parsedMode;
+  const parsedEffort = opts.effort !== undefined ? parseEffort(opts.effort) : "medium";
+  if (parsedEffort === null) {
+    ui.printError('Unknown --effort "' + String(opts.effort) + '". Use one of: ' + EFFORT_LEVELS.join(", ") + ".");
+    return 1;
+  }
+  const initialEffort: EffortLevel = parsedEffort;
   const stdinIsTty = Boolean((process.stdin as NodeJS.ReadStream & { isTTY?: boolean }).isTTY);
   const interactive = promptParts.length === 0 && (opts.interactive || stdinIsTty);
 
@@ -418,8 +438,16 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
     let execTimeout: ExecTimeoutControl | null = null;
     const getSignal = (): AbortSignal | undefined => execSignal ?? controller?.signal;
 
+    // ---- permission mode, thinking and effort (changed at runtime with /mode, /thinking, /effort) ----
+    let mode: PermissionMode = initialMode;
+    let thinking = opts.thinking === true;
+    let effort: EffortLevel = initialEffort;
+    /** What the current claude.ai conversation was last told. Differences are sent as a notice ahead of the next message. */
+    let toldMode: PermissionMode = initialMode;
+    let toldEffort: EffortLevel = initialEffort;
+
     const approver = createShellApprover({
-      autoApprove: opts.yes,
+      autoApprove: () => mode === "auto",
       reader,
       ui,
       cwd: workspaceRoot,
@@ -434,13 +462,34 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       },
     });
 
+    const writeApprover = createWriteApprover({
+      reader,
+      ui,
+      getSignal,
+      onWaitStart: () => execTimeout?.pause(),
+      onWaitEnd: () => execTimeout?.resume(),
+      onQuit: () => {
+        quitRequested = true;
+        controller?.abort();
+      },
+    });
+
     const namespaces = buildNamespaces({
       workspaceRoot,
       approveShell: approver,
       getSignal,
     });
-    const runtimeTools = buildRuntimeTools(namespaces);
-    const instructions = buildChatInstructions({ workspaceRoot, namespaces, timeoutMs: opts.timeout });
+    const runtimeTools = applyPermissions(buildRuntimeTools(namespaces), {
+      getMode: () => mode,
+      approveWrite: writeApprover,
+    });
+    /** Rebuilt for every new conversation so it reflects the mode and effort in force at that moment. */
+    const buildInstructions = (): string => {
+      const notes: string[] = [];
+      if (mode !== "edit") notes.push(describeMode(mode));
+      if (effort !== "medium") notes.push(effortNote(effort));
+      return buildChatInstructions({ workspaceRoot, namespaces, timeoutMs: opts.timeout, notes });
+    };
 
     const runExec = async (code: string, signal?: AbortSignal): Promise<ExecResult> => {
       // Each script gets its own abort signal, forwarded from the turn signal.
@@ -524,6 +573,8 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         model: activeModel,
         pending: pendingExec,
         carryOver,
+        mode: toldMode,
+        effort: toldEffort,
       });
     };
     /** Make a saved session the active one: reattach to its claude.ai conversation when it still exists, otherwise carry its exchanges over as a summary. */
@@ -559,6 +610,11 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       const header = loaded.parsed.header;
       if (header !== null && !sameWorkspace(header.workspace, workspaceRoot)) {
         ui.printWarning("This session was recorded in " + header.workspace + ", not here. Tools act on " + workspaceRoot + ".");
+      }
+      if (reattached) {
+        // The conversation knows the settings it was last told, not the ones in force now.
+        toldMode = parseMode(state?.mode ?? "") ?? "edit";
+        toldEffort = parseEffort(state?.effort ?? "") ?? "medium";
       }
       const n = exchanges.length;
       ui.printInfo(
@@ -618,7 +674,13 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       sessionLog({ type: "user", text });
       const firstMessage = conversationId === null;
       const usedCarryOver = firstMessage && carryOver !== null;
-      const promptForTurn = usedCarryOver ? `${carryOver}\n\n${text}` : text;
+      const notices: string[] = [];
+      if (!firstMessage) {
+        if (mode !== toldMode) notices.push(modeNotice(mode));
+        if (effort !== toldEffort) notices.push(effortNotice(effort));
+      }
+      const baseForTurn = usedCarryOver ? `${carryOver}\n\n${text}` : text;
+      const promptForTurn = notices.length > 0 ? notices.join("\n") + "\n\n" + baseForTurn : baseForTurn;
 
       const complete = async (req: CompletionRequest): Promise<CompletionResult> => {
         const signal = req.signal;
@@ -640,6 +702,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
             parentMessageUuid: lastMessageUuid,
             ...(signal ? { signal } : {}),
             ...(rec !== null ? { onRawEvent: rec.push } : {}),
+            ...(thinking ? { thinking: true } : {}),
             onMessageStart: () => {
               if (!sawDelta) {
                 ui.startSpinner("Claude is thinking", { hint: "Esc to interrupt", hintDelaySeconds: 3 });
@@ -705,7 +768,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         const summary = await runTurn({
           complete,
           prompt: promptForTurn,
-          instructions,
+          instructions: buildInstructions(),
           firstMessage,
           maxTurns: opts.maxTurns,
           runExec,
@@ -717,6 +780,8 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
           signal: turnController.signal,
         });
         if (usedCarryOver) carryOver = null;
+        toldMode = mode;
+        toldEffort = effort;
         const reply = currentReply.trim();
         if (reply.length > 0) {
           exchanges.push({ user: text, assistant: reply });
@@ -745,6 +810,10 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
           lastMessageUuid = null;
         }
         if (usedCarryOver && anyCompletedThisTurn) carryOver = null;
+        if (anyCompletedThisTurn) {
+          toldMode = mode;
+          toldEffort = effort;
+        }
         lastTurnError = err;
         if (turnController.signal.aborted) {
           if (!quitRequested) ui.printWarning("Interrupted.");
@@ -805,6 +874,114 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       return first;
     };
 
+    const handleModelsCommand = (arg: string): void => {
+      const available = account.models;
+      const wanted = arg.trim();
+      if (wanted.length === 0) {
+        if (available.length === 0) {
+          ui.printInfo("Current model: " + activeModel + ". claude.ai did not list models for this account; /models <id> sets one.", { force: true });
+          return;
+        }
+        ui.printInfo("Models on your plan (current: " + activeModel + "). /models <number or id> switches:", { force: true });
+        available.forEach((m, i) => {
+          const ctx = m.contextWindow !== undefined ? "  " + Math.round(m.contextWindow / 1000) + "k context" : "";
+          const cur = m.id === activeModel ? "  (current)" : "";
+          ui.printInfo(String(i + 1).padStart(2) + ". " + m.id + "  " + m.name + ctx + cur, { force: true });
+        });
+        return;
+      }
+      const lower = wanted.toLowerCase();
+      let match: (typeof available)[number] | undefined;
+      if (/^\d{1,2}$/.test(wanted)) {
+        match = available[Number(wanted) - 1];
+      } else {
+        match =
+          available.find((m) => m.id === wanted) ??
+          available.find((m) => m.id.toLowerCase() === lower) ??
+          available.find((m) => m.name.toLowerCase() === lower);
+        if (match === undefined) {
+          const partial = available.filter((m) => m.id.toLowerCase().includes(lower) || m.name.toLowerCase().includes(lower));
+          if (partial.length === 1) match = partial[0];
+        }
+      }
+      if (match === undefined) {
+        if (available.length === 0 && !/^\d{1,2}$/.test(wanted)) {
+          activeModel = wanted;
+          ui.printInfo("Model set to " + activeModel + ".", { force: true });
+          return;
+        }
+        ui.printWarning('No model matches "' + wanted + '". /models lists the ones on your plan.');
+        return;
+      }
+      activeModel = match.id;
+      ui.printInfo(
+        "Model set to " + activeModel + ". It applies from your next message. If claude.ai keeps the conversation's original model, /new starts a fresh conversation on the new one.",
+        { force: true },
+      );
+    };
+
+    const handleModeCommand = (arg: string): void => {
+      const wanted = arg.trim();
+      if (wanted.length === 0) {
+        ui.printInfo("Permission mode: " + mode + ". " + modeRule(mode), { force: true });
+        ui.printInfo("Modes: " + MODE_NAMES.join(", ") + ". /mode <name> switches.", { force: true });
+        return;
+      }
+      const next = parseMode(wanted);
+      if (next === null) {
+        ui.printWarning('Unknown mode "' + wanted + '". Use one of: ' + MODE_NAMES.join(", ") + ".");
+        return;
+      }
+      if (next === mode) {
+        ui.printInfo("Already in " + mode + " mode.", { force: true });
+        return;
+      }
+      mode = next;
+      ui.printInfo("Permission mode: " + next + ". " + modeRule(next), { force: true });
+    };
+
+    const handleThinkingCommand = (arg: string): void => {
+      const wanted = arg.trim().toLowerCase();
+      if (wanted.length === 0) {
+        ui.printInfo("Extended thinking is " + (thinking ? "on" : "off") + ". /thinking on or /thinking off changes it.", { force: true });
+        return;
+      }
+      if (wanted === "on" || wanted === "off") {
+        thinking = wanted === "on";
+        ui.printInfo(
+          thinking
+            ? 'Extended thinking is on for new messages. It is sent to claude.ai as paprika_mode "extended", a field name from reverse-engineering that is unverified; if replies start failing, use /thinking off. Replies take longer and use more of your usage limit.'
+            : "Extended thinking is off.",
+          { force: true },
+        );
+        return;
+      }
+      ui.printWarning("Usage: /thinking [on|off]");
+    };
+
+    const handleEffortCommand = (arg: string): void => {
+      const wanted = arg.trim();
+      if (wanted.length === 0) {
+        ui.printInfo("Effort: " + effort + ". " + effortGuidance(effort), { force: true });
+        ui.printInfo("Levels: " + EFFORT_LEVELS.join(", ") + ". /effort <level> changes it.", { force: true });
+        return;
+      }
+      const next = parseEffort(wanted);
+      if (next === null) {
+        ui.printWarning('Unknown effort "' + wanted + '". Use one of: ' + EFFORT_LEVELS.join(", ") + ".");
+        return;
+      }
+      if (next === effort) {
+        ui.printInfo("Effort is already " + effort + ".", { force: true });
+        return;
+      }
+      effort = next;
+      ui.printInfo(
+        "Effort: " + next + ". This is guidance sent to Claude with your next message; claude.ai's web API has no separate effort setting.",
+        { force: true },
+      );
+    };
+
     const handleModelCommand = (arg: string): void => {
       const wanted = arg.trim();
       const available = account.models;
@@ -852,12 +1029,16 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       ui.printBanner({
         model: activeModel,
         workspaceRoot,
-        autoApprove: opts.yes,
+        autoApprove: initialMode === "auto",
         ...(account.email ? { email: account.email } : {}),
         ...(account.plan ? { plan: account.plan } : {}),
         ...(account.orgName ? { orgName: account.orgName } : {}),
         ...(baseUrl ? { customEndpoint: true } : {}),
       });
+
+      if (initialMode !== "edit") ui.printInfo("Permission mode: " + initialMode + ". " + modeRule(initialMode));
+      if (thinking) ui.printInfo("Extended thinking is on (experimental).");
+      if (initialEffort !== "medium") ui.printInfo("Effort: " + initialEffort + ".");
 
       {
         const resumeRef = opts.resume !== undefined ? opts.resume : opts.continue === true ? "" : undefined;
@@ -978,6 +1159,18 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
                 }
                 break;
               }
+              case "models":
+                handleModelsCommand(arg);
+                break;
+              case "mode":
+                handleModeCommand(arg);
+                break;
+              case "thinking":
+                handleThinkingCommand(arg);
+                break;
+              case "effort":
+                handleEffortCommand(arg);
+                break;
               case "sessions": {
                 if (sessions === null) {
                   ui.printInfo("Session recording is off (--no-session).", { force: true });
@@ -1098,6 +1291,12 @@ async function main(argv: string[]): Promise<void> {
     .option("-c, --continue", "continue the most recent session in this workspace (see /sessions)", false)
     .option("-r, --resume <id>", "resume a saved session by id, id prefix or number from /sessions")
     .option("--no-session", "do not save a local transcript of this run")
+    .option(
+      "--mode <mode>",
+      "permission mode: plan (read-only), ask (approve every edit and command), edit (default: edits applied, commands asked), auto (no prompts; what -y sets)",
+    )
+    .option("--thinking", "turn on extended thinking (experimental; see /thinking)", false)
+    .option("--effort <level>", "effort hint for Claude: low, medium or high (default medium)")
     .showHelpAfterError()
     .action(async (promptParts: string[], options: CliOptions) => {
       const code = await runCli(promptParts, options);
