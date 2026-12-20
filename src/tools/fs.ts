@@ -1,6 +1,7 @@
 import { promises as fsp } from "node:fs";
 import path from "node:path";
 import { glob as tinyGlob } from "tinyglobby";
+import { planEdit, resolveRealInWorkspace, writeFileAtomic } from "./fsutil.js";
 import { ToolError, type ToolNamespace, type ToolSpec } from "./types.js";
 import {
   asObject,
@@ -76,7 +77,8 @@ async function readFileImpl(root: string, args: unknown) {
   const tool = "fs.readFile";
   const o = asObject(args, tool);
   const input = getString(o, "path", tool);
-  const abs = resolveInWorkspace(root, input, tool);
+  const lexical = resolveInWorkspace(root, input, tool);
+  const abs = await resolveRealInWorkspace(root, lexical, tool, input);
   const offset = getOptionalPositiveInt(o, "offset", tool) ?? 1;
   const limit = Math.min(getOptionalPositiveInt(o, "limit", tool) ?? READ_DEFAULT_LINES, READ_MAX_LINES);
 
@@ -118,7 +120,7 @@ async function readFileImpl(root: string, args: unknown) {
   }
 
   return {
-    path: relPath(root, abs),
+    path: relPath(root, lexical),
     content,
     startLine: slice.length > 0 ? startIdx + 1 : offset,
     endLine: slice.length > 0 ? startIdx + slice.length : offset,
@@ -132,7 +134,8 @@ async function writeFileImpl(root: string, args: unknown) {
   const o = asObject(args, tool);
   const input = getString(o, "path", tool);
   const content = getString(o, "content", tool, { allowEmpty: true });
-  const abs = resolveInWorkspace(root, input, tool);
+  const lexical = resolveInWorkspace(root, input, tool);
+  const abs = await resolveRealInWorkspace(root, lexical, tool, input);
 
   let existed = false;
   try {
@@ -146,12 +149,12 @@ async function writeFileImpl(root: string, args: unknown) {
 
   try {
     await fsp.mkdir(path.dirname(abs), { recursive: true });
-    await fsp.writeFile(abs, content, "utf8");
+    await writeFileAtomic(abs, content);
   } catch (err) {
     throw new ToolError(`${tool}: ${errorMessage(err)}`);
   }
 
-  return { path: relPath(root, abs), bytes: Buffer.byteLength(content, "utf8"), created: !existed };
+  return { path: relPath(root, lexical), bytes: Buffer.byteLength(content, "utf8"), created: !existed };
 }
 
 async function editFileImpl(root: string, args: unknown) {
@@ -161,7 +164,8 @@ async function editFileImpl(root: string, args: unknown) {
   const oldString = getString(o, "oldString", tool);
   const newString = getString(o, "newString", tool, { allowEmpty: true });
   const replaceAll = getOptionalBoolean(o, "replaceAll", tool) ?? false;
-  const abs = resolveInWorkspace(root, input, tool);
+  const lexical = resolveInWorkspace(root, input, tool);
+  const abs = await resolveRealInWorkspace(root, lexical, tool, input);
 
   let raw: string;
   try {
@@ -172,7 +176,8 @@ async function editFileImpl(root: string, args: unknown) {
     throw new ToolError(`${tool}: ${errorMessage(err)}`);
   }
 
-  const count = raw.split(oldString).length - 1;
+  const plan = planEdit(raw, oldString, newString, replaceAll);
+  const count = plan.count;
   if (count === 0) {
     throw new ToolError(
       `${tool}: oldString was not found in ${input}. Read the file again and copy the exact text (including whitespace and line endings).`,
@@ -184,17 +189,14 @@ async function editFileImpl(root: string, args: unknown) {
     );
   }
 
-  // A function replacer keeps `$&` / `$1` in newString literal.
-  const next = replaceAll
-    ? raw.split(oldString).join(newString)
-    : raw.replace(oldString, () => newString);
+  const next = plan.next;
   try {
-    await fsp.writeFile(abs, next, "utf8");
+    await writeFileAtomic(abs, next);
   } catch (err) {
     throw new ToolError(`${tool}: ${errorMessage(err)}`);
   }
 
-  return { path: relPath(root, abs), replacements: replaceAll ? count : 1 };
+  return { path: relPath(root, lexical), replacements: replaceAll ? count : 1 };
 }
 
 interface DirEntry {
@@ -207,7 +209,8 @@ async function listDirImpl(root: string, args: unknown) {
   const tool = "fs.listDir";
   const o = asObject(args, tool);
   const input = getOptionalString(o, "path", tool) ?? ".";
-  const abs = resolveInWorkspace(root, input, tool);
+  const lexical = resolveInWorkspace(root, input, tool);
+  const abs = await resolveRealInWorkspace(root, lexical, tool, input);
 
   let dirents;
   try {
@@ -237,7 +240,7 @@ async function listDirImpl(root: string, args: unknown) {
   });
 
   return {
-    path: relPath(root, abs),
+    path: relPath(root, lexical),
     entries: entries.slice(0, LIST_DIR_MAX_ENTRIES),
     total: entries.length,
     truncated: entries.length > LIST_DIR_MAX_ENTRIES,

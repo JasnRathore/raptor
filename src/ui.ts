@@ -293,6 +293,8 @@ export class Ui {
     this.status(`    ${c.bold("/help")}       show this help`);
     this.status(`    ${c.bold("/new")}        start a new claude.ai conversation (carries over a short summary; clears store())`);
     this.status(`    ${c.bold("/continue")}   send unsent exec results (or ask Claude to keep going)`);
+    this.status(`    ${c.bold("/sessions")}   list earlier sessions in this workspace`);
+    this.status(`    ${c.bold("/resume")} ${c.dim("<n|id>")} continue an earlier session (reattaches to its claude.ai conversation)`);
     this.status(`    ${c.bold("/model")} ${c.dim("[id]")} switch the claude.ai model (no id lists the models on your plan)`);
     this.status(`    ${c.bold("/diff")}       show workspace changes (git diff --stat) and how to undo them`);
     this.status(`    ${c.bold("/usage")}      show the claude.ai usage snapshot from the last reply`);

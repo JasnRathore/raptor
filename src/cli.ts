@@ -41,6 +41,19 @@ import { buildNamespaces, buildRuntimeTools } from "./tools/index.js";
 import { killActiveShellCommands } from "./tools/shell.js";
 import { formatToolTrace } from "./trace.js";
 import { Ui } from "./ui.js";
+import { StreamRecorder } from "./record.js";
+import {
+  SessionStore,
+  clipText,
+  EXEC_CODE_CLIP,
+  EXEC_OUTPUT_CLIP,
+  formatSessionLine,
+  sameWorkspace,
+  type LoadedSession,
+  type SessionEvent,
+  type SessionWriter,
+} from "./sessions.js";
+import { runDoctorCommand } from "./doctor.js";
 
 const require = createRequire(import.meta.url);
 const pkg = require("../package.json") as { version: string };
@@ -54,6 +67,14 @@ const MAX_REQUEST_ATTEMPTS = 3;
 const MAX_RETRY_WAIT_MS = 60_000;
 
 interface CliOptions {
+  /** Directory for sanitised raw SSE streams (--record). */
+  record?: string;
+  /** Continue the most recent session in this workspace (--continue). */
+  continue?: boolean;
+  /** Resume a saved session by id, prefix or number (--resume). */
+  resume?: string;
+  /** False with --no-session: do not write a transcript. */
+  session?: boolean;
   model?: string;
   maxTurns: number;
   timeout: number;
@@ -379,6 +400,10 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
 
     // ---- harness -----------------------------------------------------------
     const store = new Map<string, unknown>();
+    const recorder = opts.record !== undefined && opts.record.length > 0 ? new StreamRecorder(opts.record) : null;
+    if (recorder !== null) {
+      ui.printInfo("Recording raw reply streams to " + recorder.dir + ". They contain Claude's replies (including any code or file excerpts); review them before sharing.");
+    }
     let quitRequested = false;
     let controller: AbortController | null = null;
     let turnTouchedFiles = false;
@@ -484,6 +509,75 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
     let currentReply = "";
     let currentUserText = "";
 
+    // ---- local session transcript (--continue, --resume, /sessions, /resume) ----
+    const sessions = opts.session === false ? null : SessionStore.forHome(paths.home, workspaceRoot);
+    let writer: SessionWriter | null = sessions !== null ? sessions.create(activeModel) : null;
+    const sessionLog = (event: SessionEvent): void => {
+      writer?.append(event);
+    };
+    const saveState = (): void => {
+      sessionLog({
+        type: "state",
+        conversationId,
+        lastMessageUuid,
+        orgId: account.orgId,
+        model: activeModel,
+        pending: pendingExec,
+        carryOver,
+      });
+    };
+    /** Make a saved session the active one: reattach to its claude.ai conversation when it still exists, otherwise carry its exchanges over as a summary. */
+    const attachSession = async (loaded: LoadedSession, restoreModel: boolean): Promise<void> => {
+      const state = loaded.parsed.state;
+      exchanges = loaded.parsed.exchanges.slice(-20);
+      pendingExec = state !== null ? [...state.pending] : [];
+      carryOver = state !== null ? state.carryOver : null;
+      conversationId = null;
+      lastMessageUuid = null;
+      store.clear();
+      let reattached = false;
+      let why = "";
+      if (state !== null && state.conversationId !== null) {
+        if (state.orgId !== account.orgId) {
+          why = "it belongs to a different claude.ai organization";
+        } else {
+          try {
+            const uuid = await client.latestAssistantMessageUuid(account.orgId, state.conversationId);
+            conversationId = state.conversationId;
+            lastMessageUuid = uuid ?? state.lastMessageUuid;
+            reattached = true;
+          } catch (err) {
+            why = errorText(err);
+          }
+        }
+      }
+      if (!reattached && carryOver === null) carryOver = buildCarryOverSummary(exchanges);
+      if (restoreModel && state !== null && state.model.length > 0 && account.models.some((m) => m.id === state.model)) {
+        activeModel = state.model;
+      }
+      writer = sessions !== null ? sessions.open(loaded.id) : null;
+      const header = loaded.parsed.header;
+      if (header !== null && !sameWorkspace(header.workspace, workspaceRoot)) {
+        ui.printWarning("This session was recorded in " + header.workspace + ", not here. Tools act on " + workspaceRoot + ".");
+      }
+      const n = exchanges.length;
+      ui.printInfo(
+        "Resumed session " + loaded.id + " (" + n + " earlier exchange" + (n === 1 ? "" : "s") + (reattached ? ", reattached to its claude.ai conversation" : "") + "). store() starts empty.",
+        { force: true },
+      );
+      if (!reattached && state !== null && state.conversationId !== null) {
+        ui.printWarning(
+          "Could not reattach to the claude.ai conversation (" + why + "). Continuing in a new conversation with a summary of the earlier exchanges.",
+        );
+      }
+      if (pendingExec.length > 0) {
+        ui.printInfo(
+          pendingExec.length + " unsent exec result" + (pendingExec.length === 1 ? "" : "s") + " kept; they go to Claude with your next message.",
+          { force: true },
+        );
+      }
+    };
+
     const uiHandlers: TurnUi = {
       onRequestStart: () => ui.startSpinner("Connecting to claude.ai", { hint: "Esc to interrupt", hintDelaySeconds: 3 }),
       onRequestEnd: () => ui.stopSpinner(),
@@ -496,12 +590,14 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       },
       onAssistantEnd: () => ui.ensureNewline(),
       onExecStart: (code) => {
+        sessionLog({ type: "exec", code: clipText(code, EXEC_CODE_CLIP) });
         ui.stopSpinner();
         ui.ensureNewline();
         ui.printExec(code);
         ui.startSpinner("Running exec", { hint: "Esc to interrupt", hintDelaySeconds: 0 });
       },
       onExecEnd: (result) => {
+        sessionLog({ type: "exec_result", ok: !result.isError, ms: result.durationMs, output: clipText(result.isError ? (result.error ?? "") + "\n" + result.output : result.output, EXEC_OUTPUT_CLIP) });
         ui.stopSpinner();
         ui.printExecResult(result);
       },
@@ -519,6 +615,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       turnTouchedFiles = false;
       currentReply = "";
       currentUserText = text;
+      sessionLog({ type: "user", text });
       const firstMessage = conversationId === null;
       const usedCarryOver = firstMessage && carryOver !== null;
       const promptForTurn = usedCarryOver ? `${carryOver}\n\n${text}` : text;
@@ -532,7 +629,9 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
             const id = await client.createConversation(account.orgId, activeModel, signal);
             conversationId = id;
             createdThisTurn = true;
+            sessionLog({ type: "conversation", conversationId: id, orgId: account.orgId, model: activeModel });
           }
+          const rec = recorder !== null ? recorder.begin() : null;
           return client.streamCompletion({
             orgId: account.orgId,
             conversationId,
@@ -540,6 +639,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
             model: activeModel,
             parentMessageUuid: lastMessageUuid,
             ...(signal ? { signal } : {}),
+            ...(rec !== null ? { onRawEvent: rec.push } : {}),
             onMessageStart: () => {
               if (!sawDelta) {
                 ui.startSpinner("Claude is thinking", { hint: "Esc to interrupt", hintDelaySeconds: 3 });
@@ -552,7 +652,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
               }
               req.onTextDelta?.(delta);
             },
-          });
+          }).finally(() => rec?.end());
         };
 
         for (let attempt = 0; ; attempt++) {
@@ -620,6 +720,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         const reply = currentReply.trim();
         if (reply.length > 0) {
           exchanges.push({ user: text, assistant: reply });
+          sessionLog({ type: "exchange", user: text, assistant: reply });
           if (exchanges.length > 20) exchanges = exchanges.slice(-20);
         }
         const warning = usageWarning(summary.usage);
@@ -664,6 +765,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       } finally {
         controller = null;
         ui.stopSpinner();
+        saveState();
       }
     };
 
@@ -757,6 +859,31 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         ...(baseUrl ? { customEndpoint: true } : {}),
       });
 
+      {
+        const resumeRef = opts.resume !== undefined ? opts.resume : opts.continue === true ? "" : undefined;
+        if (resumeRef !== undefined) {
+          if (sessions === null) {
+            ui.printError("--resume and --continue need session recording; remove --no-session.");
+            return 1;
+          }
+          const found = await sessions.find(resumeRef);
+          if ("error" in found) {
+            if (resumeRef === "") ui.printWarning(found.error + " Starting a new session.");
+            else {
+              ui.printError(found.error);
+              return 1;
+            }
+          } else {
+            const loaded = await sessions.load(found.id);
+            if (loaded === null) {
+              ui.printError("Could not read session " + found.id + ".");
+              return 1;
+            }
+            await attachSession(loaded, requestedModel.length === 0);
+          }
+        }
+      }
+
       if (interactive && reader) {
         /** Read one message; a trailing backslash continues on the next line. */
         const readMultiline = async (): Promise<string | null> => {
@@ -809,6 +936,8 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
                 conversationId = null;
                 lastMessageUuid = null;
                 store.clear();
+                sessionLog({ type: "new" });
+                saveState();
                 ui.printInfo(
                   summary !== null
                     ? "Started a new conversation (carrying over a short summary of the previous one)."
@@ -849,6 +978,43 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
                 }
                 break;
               }
+              case "sessions": {
+                if (sessions === null) {
+                  ui.printInfo("Session recording is off (--no-session).", { force: true });
+                  break;
+                }
+                const list = await sessions.list();
+                if (list.length === 0) {
+                  ui.printInfo("No earlier sessions for this workspace.", { force: true });
+                } else {
+                  ui.printInfo("Sessions in this workspace, newest first. /resume <number or id> continues one:", { force: true });
+                  const now = Date.now();
+                  list.forEach((s, i) => ui.printInfo(formatSessionLine(s, i + 1, now, writer?.id), { force: true }));
+                }
+                break;
+              }
+              case "resume": {
+                if (sessions === null) {
+                  ui.printInfo("Session recording is off (--no-session).", { force: true });
+                  break;
+                }
+                if (arg.length === 0) {
+                  ui.printError("Usage: /resume <number or id>. /sessions lists them.");
+                  break;
+                }
+                const found = await sessions.find(arg);
+                if ("error" in found) {
+                  ui.printError(found.error);
+                  break;
+                }
+                const loaded = await sessions.load(found.id);
+                if (loaded === null) {
+                  ui.printError("Could not read session " + found.id + ".");
+                  break;
+                }
+                await attachSession(loaded, false);
+                break;
+              }
               default:
                 ui.printError(`Unknown command: /${name}. Type /help to see the available commands.`);
                 break;
@@ -865,6 +1031,11 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       return summary === null ? 1 : 0;
     } finally {
       process.off("SIGINT", onSigint);
+      if (writer !== null) {
+        await writer.flush();
+        if (writer.wrote) ui.printInfo("Session " + writer.id + " saved. Resume it with: codemode --resume " + writer.id);
+        if (writer.failed) ui.printWarning("Could not write the session transcript (is " + paths.home + " writable?).");
+      }
     }
   } finally {
     await saveChain.catch(() => {});
@@ -920,9 +1091,29 @@ async function main(argv: string[]): Promise<void> {
       false,
     )
     .option("--no-color", "disable colored output")
+    .option(
+      "--record <dir>",
+      "save each reply's raw event stream (ids and keys redacted) to this directory, for tests and debugging",
+    )
+    .option("-c, --continue", "continue the most recent session in this workspace (see /sessions)", false)
+    .option("-r, --resume <id>", "resume a saved session by id, id prefix or number from /sessions")
+    .option("--no-session", "do not save a local transcript of this run")
     .showHelpAfterError()
     .action(async (promptParts: string[], options: CliOptions) => {
       const code = await runCli(promptParts, options);
+      if (code !== 0) process.exitCode = code;
+    });
+
+  program
+    .command("doctor")
+    .description("check credentials, claude.ai connectivity and the reply stream, and say what looks wrong")
+    .option(
+      "--ping",
+      "also send one short test message (uses a little of your usage limit; the test chat is deleted afterwards)",
+      false,
+    )
+    .action(async (options: { ping: boolean }) => {
+      const code = await runDoctorCommand(options.ping);
       if (code !== 0) process.exitCode = code;
     });
 

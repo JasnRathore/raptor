@@ -136,6 +136,8 @@ export interface CompletionParams {
   onUsage?: (usage: WebUsage) => void;
   /** Called once the stream's `message_start` event has been received. */
   onMessageStart?: () => void;
+  /** Every raw SSE event (event name and data) before it is interpreted. For recording and diagnostics; errors it throws are ignored. */
+  onRawEvent?: (eventName: string, data: string) => void;
 }
 
 export interface ClaudeWebClientOptions {
@@ -897,7 +899,14 @@ export class ClaudeWebClient {
       const data = dataLines.join("\n");
       eventName = "";
       dataLines = [];
-      if (data.length > 0) handleEvent(name, data);
+      if (data.length > 0) {
+        try {
+          params.onRawEvent?.(name, data);
+        } catch {
+          /* observers must never break the stream */
+        }
+        handleEvent(name, data);
+      }
     };
 
     const processLine = (rawLine: string): void => {

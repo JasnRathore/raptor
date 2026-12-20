@@ -196,3 +196,42 @@ export class ExecStreamFilter {
     }
   }
 }
+
+const TOOL_CALL_RE = /\btools\s*\.\s*[A-Za-z_$][\w$]*\s*\.\s*[A-Za-z_$][\w$]*\s*\(/;
+const CODE_INFOS = new Set(["", "js", "javascript", "ts", "typescript", "mjs", "node"]);
+
+/**
+ * Finds tool-calling code that the model put in an ordinary code fence
+ * (```js, ```ts or a bare fence) instead of an `exec` fence. Such code
+ * never runs, which usually means the model slipped on the protocol. Returns
+ * the first offending block's code, or null. Fences with other info strings
+ * (json, bash, markdown...) and fences that merely contain other fences are
+ * ignored.
+ */
+export function findMisfencedToolCode(reply: string): string | null {
+  const lines = reply.replace(/\r/g, "").split("\n");
+  let open: { len: number; info: string; code: string[] } | null = null;
+  const offending = (block: { info: string; code: string[] }): string | null => {
+    if (!CODE_INFOS.has(block.info)) return null;
+    const code = block.code.join("\n");
+    return TOOL_CALL_RE.test(code) ? code : null;
+  };
+  for (const line of lines) {
+    if (open === null) {
+      const m = FENCE_RE.exec(line);
+      if (m !== null) {
+        const info = ((m[3] ?? "").trim().split(/\s+/)[0] ?? "").toLowerCase();
+        open = { len: (m[2] ?? "").length, info, code: [] };
+      }
+      continue;
+    }
+    if (isClosingFence(line, open.len)) {
+      const hit = offending(open);
+      if (hit !== null) return hit;
+      open = null;
+      continue;
+    }
+    open.code.push(line);
+  }
+  return open === null ? null : offending(open);
+}

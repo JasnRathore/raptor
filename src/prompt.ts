@@ -158,3 +158,15 @@ export function withPendingResults(
   const message = opts.wrapUserMessage === false ? userMessage : `<user_message>\n${userMessage}\n</user_message>`;
   return `${note}\n\n${results}\n\n${message}`;
 }
+
+/**
+ * Sent when the model put tool-calling code in a non-exec fence. Plain text,
+ * like any follow-up message, so it needs no wrapper.
+ */
+export function buildMisfenceNudge(): string {
+  const fence = "```";
+  return [
+    "[codemode] Your last reply put code that calls tools.* in a fence that is not `exec`, so nothing ran. Only a fence whose info string is exactly `exec` is executed (open it with " + fence + "exec).",
+    "If you meant to run it, send it again in an `exec` block. If it was only an example for the user, say so in one short sentence and do not repeat it.",
+  ].join("\n");
+}

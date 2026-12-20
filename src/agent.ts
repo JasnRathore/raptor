@@ -2,11 +2,12 @@ import type { CompletionResult, WebUsage } from "./claude-web.js";
 import {
   buildExecResultMessage,
   buildFirstMessage,
+  buildMisfenceNudge,
   withPendingResults,
   type ExecOutcome,
 } from "./prompt.js";
 import type { ExecResult } from "./sandbox.js";
-import { ExecStreamFilter } from "./toolparse.js";
+import { ExecStreamFilter, findMisfencedToolCode } from "./toolparse.js";
 
 export interface CompletionRequest {
   prompt: string;
@@ -75,6 +76,12 @@ export interface RunTurnOptions {
   onPendingResults?: (outcomes: ExecOutcome[]) => void;
   ui?: TurnUi;
   signal?: AbortSignal;
+  /**
+   * When a reply has no exec block but contains tool-calling code in an
+   * ordinary js/ts fence, ask the model once per turn to resend it as an exec
+   * block. Default true.
+   */
+  nudgeMisfencedCode?: boolean;
 }
 
 function abortError(): Error {
@@ -121,6 +128,7 @@ export async function runTurn(opts: RunTurnOptions): Promise<TurnSummary> {
   let execCalls = 0;
   let stopReason: TurnStopReason = "max_turns";
   let usage: WebUsage | null = null;
+  let nudged = false;
   let prompt = opts.prompt;
   /** Exec results that have been produced but not yet accepted by the model. */
   let unsent: ExecOutcome[] = opts.pending ? [...opts.pending] : [];
@@ -163,17 +171,22 @@ export async function runTurn(opts: RunTurnOptions): Promise<TurnSummary> {
       let failure: unknown;
       let failed = false;
       let gotDelta = false;
+      let raw = "";
       try {
         result = await opts.complete({
           prompt,
           onTextDelta: (delta) => {
             gotDelta = true;
+            raw += delta;
             filter.push(delta);
           },
           ...(opts.signal ? { signal: opts.signal } : {}),
         });
         // Tolerate transports that resolve without streaming deltas.
-        if (!gotDelta && result.text.length > 0) filter.push(result.text);
+        if (!gotDelta && result.text.length > 0) {
+          filter.push(result.text);
+          raw = result.text;
+        }
       } catch (err) {
         failed = true;
         failure = err;
@@ -203,6 +216,18 @@ export async function runTurn(opts: RunTurnOptions): Promise<TurnSummary> {
 
       const blocks = filter.execBlocks;
       if (blocks.length === 0) {
+        if (
+          opts.nudgeMisfencedCode !== false &&
+          !nudged &&
+          result.stopReason !== "refusal" &&
+          result.stopReason !== "max_tokens" &&
+          findMisfencedToolCode(raw) !== null
+        ) {
+          nudged = true;
+          ui.onInfo?.("Claude put tool-calling code in a non-`exec` fence, so nothing ran. Asking it to resend it as `exec`.");
+          prompt = buildMisfenceNudge();
+          continue;
+        }
         if (result.stopReason === "refusal") {
           stopReason = "refusal";
           ui.onWarning?.("Claude declined this request (stop_reason: refusal).");
