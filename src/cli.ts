@@ -1,0 +1,935 @@
+#!/usr/bin/env node
+import { spawn } from "node:child_process";
+import { createRequire } from "node:module";
+import { Command, InvalidArgumentError } from "commander";
+import { runTurn, type CompletionRequest, type TurnSummary, type TurnUi } from "./agent.js";
+import { createShellApprover } from "./approval.js";
+import {
+  ClaudeWebClient,
+  ClaudeWebError,
+  describeWebError,
+  noCredentialsMessage,
+  normalizeCookieInput,
+  pickDefaultModel,
+  sessionKeyOf,
+  usageWarning,
+  type CompletionResult,
+  type WebAccount,
+  type WebUsage,
+} from "./claude-web.js";
+import {
+  clearConfig,
+  getConfigPaths,
+  loadConfig,
+  loadHistory,
+  resolveCookie,
+  saveConfigCookie,
+  saveHistory,
+  type ConfigPaths,
+  type ResolvedCredential,
+} from "./config.js";
+import { LineReader, stripLineContinuation } from "./input.js";
+import {
+  DEFAULT_MODEL,
+  buildCarryOverSummary,
+  buildChatInstructions,
+  type ConversationExchange,
+  type ExecOutcome,
+} from "./prompt.js";
+import { runExec as runExecSandbox, type ExecResult, type ExecTimeoutControl } from "./sandbox.js";
+import { buildNamespaces, buildRuntimeTools } from "./tools/index.js";
+import { killActiveShellCommands } from "./tools/shell.js";
+import { formatToolTrace } from "./trace.js";
+import { Ui } from "./ui.js";
+
+const require = createRequire(import.meta.url);
+const pkg = require("../package.json") as { version: string };
+
+const DEFAULT_MAX_TURNS = 40;
+const DEFAULT_EXEC_TIMEOUT_MS = 180_000;
+const MAX_LOGIN_ATTEMPTS = 3;
+/** Total attempts for one model request when a transient error hits (1 try + 2 retries). */
+const MAX_REQUEST_ATTEMPTS = 3;
+/** Longest Retry-After we are willing to wait out inside a turn. */
+const MAX_RETRY_WAIT_MS = 60_000;
+
+interface CliOptions {
+  model?: string;
+  maxTurns: number;
+  timeout: number;
+  yes: boolean;
+  verbose: boolean;
+  quiet: boolean;
+  color: boolean;
+  interactive: boolean;
+}
+
+function parsePositiveInt(flag: string): (value: string) => number {
+  return (value: string): number => {
+    if (!/^\d+$/.test(value.trim())) {
+      throw new InvalidArgumentError(`${flag} must be a positive integer`);
+    }
+    const n = Number(value);
+    if (!Number.isSafeInteger(n) || n < 1) {
+      throw new InvalidArgumentError(`${flag} must be a positive integer`);
+    }
+    return n;
+  };
+}
+
+async function readAllStdin(): Promise<string> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : (chunk as Buffer));
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function abortError(): Error {
+  const err = new Error("Request cancelled");
+  err.name = "AbortError";
+  return err;
+}
+
+function isAuthError(err: unknown): boolean {
+  return err instanceof ClaudeWebError && err.kind === "auth";
+}
+
+/**
+ * How long to wait before retrying a failed model request, or null when the
+ * error is not transient. Rate limits are only retried when claude.ai told us
+ * how long to wait (Retry-After); a plain 429 usually means the plan's usage
+ * window is exhausted and waiting a second will not help.
+ */
+function retryDelayMs(err: unknown, attempt: number): number | null {
+  if (!(err instanceof ClaudeWebError)) return null;
+  if (err.kind === "rate_limit") {
+    if (err.retryAfterMs !== undefined && err.retryAfterMs <= MAX_RETRY_WAIT_MS) return err.retryAfterMs;
+    return null;
+  }
+  if (err.kind === "network" || err.kind === "stream") return 1000 * 2 ** attempt;
+  if (err.kind === "http" && (err.status ?? 0) >= 500) return 1000 * 2 ** attempt;
+  return null;
+}
+
+function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(abortError());
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const onAbort = () => {
+      cleanup();
+      reject(abortError());
+    };
+    const timer = setTimeout(() => {
+      cleanup();
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/**
+ * Interactive sign-in: ask for a sessionKey (input hidden), validate it
+ * against claude.ai and offer to save it. Invalid or rejected keys re-prompt a
+ * few times instead of ending the program. Returns the credential, or null
+ * when sign-in failed (the error has already been printed).
+ */
+async function loginWithReader(opts: {
+  reader: LineReader;
+  ui: Ui;
+  paths: ConfigPaths;
+  baseUrl: string | undefined;
+}): Promise<{ credential: ResolvedCredential; saved: boolean } | null> {
+  const { reader, ui, paths, baseUrl } = opts;
+  ui.printLoginIntro();
+  for (let attempt = 1; attempt <= MAX_LOGIN_ATTEMPTS; attempt++) {
+    const answer = await reader.question(ui.promptForSessionKey(), { mask: true });
+    if (answer === null) {
+      ui.printError(`No sessionKey entered.\n\n${noCredentialsMessage(paths.file)}`);
+      return null;
+    }
+    const trimmed = answer.trim();
+    if (trimmed.length === 0) {
+      ui.printWarning(`No sessionKey entered (attempt ${attempt} of ${MAX_LOGIN_ATTEMPTS}).`);
+      continue;
+    }
+    const normalized = normalizeCookieInput(trimmed);
+    const key = sessionKeyOf(normalized);
+    if (key.length === 0) {
+      ui.printError("That does not look like a claude.ai sessionKey (expected a value starting with sk-ant-sid01-…).");
+      if (attempt < MAX_LOGIN_ATTEMPTS) ui.printInfo(`Try again (attempt ${attempt + 1} of ${MAX_LOGIN_ATTEMPTS}).`);
+      continue;
+    }
+
+    // Validate before asking to save anything.
+    const probe = new ClaudeWebClient({ cookie: normalized, ...(baseUrl ? { baseUrl } : {}) });
+    try {
+      await probe.warmUp();
+      await probe.getAccount();
+    } catch (err) {
+      ui.printError(describeWebError(err));
+      if (isAuthError(err)) {
+        // Rejected keys are worth retrying: the user may have pasted an old or partial value.
+        if (attempt < MAX_LOGIN_ATTEMPTS) {
+          ui.printInfo(`Try again with a fresh sessionKey (attempt ${attempt + 1} of ${MAX_LOGIN_ATTEMPTS}).`);
+          continue;
+        }
+        break;
+      }
+      return null;
+    }
+    ui.printInfo("Signed in to claude.ai.");
+
+    let saved = false;
+    const saveAnswer = await reader.question(
+      `  Save this session to ${paths.file}? ${ui.c.bold("y")}es · ${ui.c.bold("N")}o › `,
+      { remember: false },
+    );
+    if (saveAnswer !== null && /^y(es)?$/i.test(saveAnswer.trim())) {
+      try {
+        await saveConfigCookie(paths, normalized);
+        saved = true;
+        ui.printInfo(`Saved session to ${paths.file}`);
+      } catch (err) {
+        ui.printWarning(`Could not save the session: ${errorText(err)}`);
+      }
+    }
+    return { credential: { cookie: normalized, source: "login", sessionKey: key }, saved };
+  }
+  ui.printError(`Sign-in failed after ${MAX_LOGIN_ATTEMPTS} attempts.`);
+  return null;
+}
+
+interface GitResult {
+  code: number | null;
+  stdout: string;
+  stderr: string;
+  error?: string;
+}
+
+function runGit(workspaceRoot: string, args: string[]): Promise<GitResult> {
+  return new Promise((resolve) => {
+    let stdout = "";
+    let stderr = "";
+    const child = spawn("git", ["--no-pager", ...args], {
+      cwd: workspaceRoot,
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      stdout += chunk;
+    });
+    child.stderr.on("data", (chunk: string) => {
+      stderr += chunk;
+    });
+    child.on("error", (err) => resolve({ code: null, stdout, stderr, error: err.message }));
+    child.on("close", (code) => resolve({ code, stdout, stderr }));
+  });
+}
+
+/** `/diff`: show what changed in the workspace and how to undo it. */
+async function showWorkspaceDiff(ui: Ui, workspaceRoot: string): Promise<void> {
+  const inside = await runGit(workspaceRoot, ["rev-parse", "--is-inside-work-tree"]);
+  if (inside.error !== undefined) {
+    ui.printWarning(`Could not run git: ${inside.error}`);
+    return;
+  }
+  if (inside.code !== 0 || inside.stdout.trim() !== "true") {
+    ui.printInfo(
+      "This workspace is not a git repository, so there is no history to diff against.\nRun `git init` and commit before letting codemode edit files to get /diff and easy undo.",
+    );
+    return;
+  }
+  const [status, stat] = await Promise.all([
+    runGit(workspaceRoot, ["status", "--short"]),
+    runGit(workspaceRoot, ["diff", "--stat"]),
+  ]);
+  const sections: string[] = [];
+  const changed = stat.stdout.trim();
+  const shortStatus = status.stdout.trim();
+  if (changed.length > 0) sections.push(changed);
+  if (shortStatus.length > 0) sections.push(`git status --short:\n${shortStatus}`);
+  if (sections.length === 0) sections.push("No changes in the workspace.");
+  sections.push("Full patch: git diff · undo one file: git checkout -- <file> (discards all changes to it)");
+  ui.printSection("Workspace changes", sections.join("\n\n"));
+}
+
+async function runCli(promptParts: string[], opts: CliOptions): Promise<number> {
+  const workspaceRoot = process.cwd();
+  const ui = new Ui({
+    verbose: opts.verbose,
+    quiet: opts.quiet,
+    color: opts.color === false ? false : undefined,
+  });
+  const stdinIsTty = Boolean((process.stdin as NodeJS.ReadStream & { isTTY?: boolean }).isTTY);
+  const interactive = promptParts.length === 0 && (opts.interactive || stdinIsTty);
+
+  let promptText = promptParts.join(" ").trim();
+  if (!interactive && promptParts.length === 0) {
+    promptText = (await readAllStdin()).trim();
+    if (promptText.length === 0) {
+      ui.printError(
+        "No prompt given. Pass a prompt, pipe one on stdin, or run codemode in a terminal for an interactive session.",
+      );
+      return 1;
+    }
+  }
+
+  const paths = getConfigPaths();
+  let reader: LineReader | null = null;
+  if (interactive) {
+    const history = await loadHistory(paths);
+    reader = new LineReader({ output: process.stderr, history });
+  }
+  let temporaryReader = false;
+  let saveChain: Promise<void> = Promise.resolve();
+
+  try {
+    // ---- credentials -------------------------------------------------------
+    const stored = await loadConfig(paths);
+    const baseUrl = process.env.CLAUDE_BASE_URL?.trim() || undefined;
+    let cred: ResolvedCredential | null = resolveCookie(process.env, stored);
+    let savedAtLogin = false;
+
+    if (cred === null) {
+      if (reader === null && stdinIsTty) {
+        reader = new LineReader({ output: process.stderr });
+        temporaryReader = true;
+      }
+      if (reader === null) {
+        ui.printError(noCredentialsMessage(paths.file));
+        return 1;
+      }
+      const login = await loginWithReader({ reader, ui, paths, baseUrl });
+      if (login === null) return 1;
+      cred = login.credential;
+      savedAtLogin = login.saved;
+    }
+    let activeCred: ResolvedCredential = cred;
+    let loggedOut = false;
+
+    // ---- client + account --------------------------------------------------
+    let lastSavedKey = activeCred.sessionKey;
+    const persistRotation = (header: string): void => {
+      const key = sessionKeyOf(header);
+      if (key.length === 0 || key === lastSavedKey) return;
+      lastSavedKey = key;
+      if (loggedOut) return;
+      saveChain = saveChain
+        .then(async () => {
+          if (loggedOut) return;
+          const source = activeCred.source;
+          const mayWrite = source === "config" || savedAtLogin;
+          try {
+            await saveConfigCookie(paths, header);
+            if (mayWrite) {
+              if (opts.verbose) ui.printInfo("claude.ai rotated the session key; saved the new one.");
+            } else if (source === "login") {
+              ui.printInfo(`claude.ai rotated your sessionKey; saved the new one to ${paths.file}.`);
+            } else {
+              ui.printWarning(
+                `claude.ai rotated your sessionKey (this is normal). The new one was saved to ${paths.file}, but ${source} takes priority next run — update it or unset it to use the saved key.`,
+              );
+            }
+          } catch {
+            if (!mayWrite) {
+              ui.printWarning(
+                "claude.ai rotated your sessionKey. If the next run fails to sign in, copy a fresh sessionKey from your browser.",
+              );
+            }
+          }
+        })
+        .catch(() => {});
+    };
+
+    let client = new ClaudeWebClient({
+      cookie: activeCred.cookie,
+      ...(baseUrl ? { baseUrl } : {}),
+      onCookieChange: persistRotation,
+    });
+
+    await client.warmUp();
+    let account: WebAccount;
+    try {
+      account = await client.getAccount();
+    } catch (err) {
+      ui.printError(describeWebError(err));
+      return 1;
+    }
+
+    const requestedModel = opts.model?.trim() ?? "";
+    let activeModel =
+      requestedModel.length > 0 ? requestedModel : (pickDefaultModel(account.models) ?? DEFAULT_MODEL);
+
+    if (temporaryReader && reader !== null) {
+      reader.close();
+      reader = null;
+      temporaryReader = false;
+    }
+
+    // ---- harness -----------------------------------------------------------
+    const store = new Map<string, unknown>();
+    let quitRequested = false;
+    let controller: AbortController | null = null;
+    let turnTouchedFiles = false;
+    let diffHintShown = false;
+    /**
+     * Signal of the exec script currently running: aborted by a turn interrupt,
+     * by the script timing out, or when the script ends. Tools wait on this so
+     * an approval prompt can never outlive the script that asked for it.
+     */
+    let execSignal: AbortSignal | null = null;
+    /** Pause/resume handle for the running script's wall-clock timeout. */
+    let execTimeout: ExecTimeoutControl | null = null;
+    const getSignal = (): AbortSignal | undefined => execSignal ?? controller?.signal;
+
+    const approver = createShellApprover({
+      autoApprove: opts.yes,
+      reader,
+      ui,
+      cwd: workspaceRoot,
+      getSignal,
+      // Time spent reading the approval prompt does not count against the
+      // script's timeout.
+      onWaitStart: () => execTimeout?.pause(),
+      onWaitEnd: () => execTimeout?.resume(),
+      onQuit: () => {
+        quitRequested = true;
+        controller?.abort();
+      },
+    });
+
+    const namespaces = buildNamespaces({
+      workspaceRoot,
+      approveShell: approver,
+      getSignal,
+    });
+    const runtimeTools = buildRuntimeTools(namespaces);
+    const instructions = buildChatInstructions({ workspaceRoot, namespaces, timeoutMs: opts.timeout });
+
+    const runExec = async (code: string, signal?: AbortSignal): Promise<ExecResult> => {
+      // Each script gets its own abort signal, forwarded from the turn signal.
+      // It is also aborted when the turn's script times out and when the script
+      // finishes, so pending approval prompts and commands it started without
+      // awaiting are cancelled instead of lingering on the shared reader.
+      const execController = new AbortController();
+      const onTurnAbort = () => execController.abort();
+      if (signal?.aborted) execController.abort();
+      else signal?.addEventListener("abort", onTurnAbort, { once: true });
+      const thisSignal = execController.signal;
+      let timeoutControl: ExecTimeoutControl | null = null;
+      execSignal = thisSignal;
+      try {
+        return await runExecSandbox(code, {
+          tools: runtimeTools,
+          store,
+          timeoutMs: opts.timeout,
+          signal: thisSignal,
+          onTimeoutControl: (control) => {
+            timeoutControl = control;
+            execTimeout = control;
+          },
+          onTimeout: () => {
+            killActiveShellCommands();
+            execController.abort();
+          },
+          onAbort: () => killActiveShellCommands(),
+          onEvent: (event) => {
+            if (event.type === "log") {
+              ui.printLog(event.line);
+            } else if (event.type === "tool-end") {
+              if ((event.name === "fs.editFile" || event.name === "fs.writeFile") && event.ok) {
+                turnTouchedFiles = true;
+              }
+              ui.printToolTrace(formatToolTrace(event));
+            }
+          },
+        });
+      } finally {
+        signal?.removeEventListener("abort", onTurnAbort);
+        if (execSignal === thisSignal) execSignal = null;
+        if (timeoutControl !== null && execTimeout === timeoutControl) execTimeout = null;
+        // The script is over: cancel anything it left waiting (an un-awaited
+        // shell.run approval, for example).
+        execController.abort();
+      }
+    };
+
+    // ---- conversation state ------------------------------------------------
+    let conversationId: string | null = null;
+    /** uuid of the latest assistant message; the next prompt in this conversation replies to it. */
+    let lastMessageUuid: string | null = null;
+    let lastUsage: WebUsage | null = null;
+    let lastUsageWarning: string | null = null;
+    let createdThisTurn = false;
+    let anyCompletedThisTurn = false;
+    /** Exec results produced but not yet accepted by the model. */
+    let pendingExec: ExecOutcome[] = [];
+    /** The error that ended the last turn, if any (used to trigger re-login). */
+    let lastTurnError: unknown = null;
+    /** Exchanges of the current conversation (for the /new carry-over summary). */
+    let exchanges: ConversationExchange[] = [];
+    /** Summary of the previous conversation, prepended to the next /new message. */
+    let carryOver: string | null = null;
+    let currentReply = "";
+    let currentUserText = "";
+
+    const uiHandlers: TurnUi = {
+      onRequestStart: () => ui.startSpinner("Connecting to claude.ai", { hint: "Esc to interrupt", hintDelaySeconds: 3 }),
+      onRequestEnd: () => ui.stopSpinner(),
+      onAssistantStart: () => {
+        ui.stopSpinner();
+      },
+      onTextDelta: (delta) => {
+        currentReply += delta;
+        ui.writeText(delta);
+      },
+      onAssistantEnd: () => ui.ensureNewline(),
+      onExecStart: (code) => {
+        ui.stopSpinner();
+        ui.ensureNewline();
+        ui.printExec(code);
+        ui.startSpinner("Running exec", { hint: "Esc to interrupt", hintDelaySeconds: 0 });
+      },
+      onExecEnd: (result) => {
+        ui.stopSpinner();
+        ui.printExecResult(result);
+      },
+      onWarning: (message) => ui.printWarning(message),
+      onInfo: (message) => ui.printInfo(message),
+      onTurnEnd: (summary) => ui.printTurnSummary(summary, activeModel),
+    };
+
+    const handleMessage = async (text: string): Promise<TurnSummary | null> => {
+      const turnController = new AbortController();
+      controller = turnController;
+      createdThisTurn = false;
+      anyCompletedThisTurn = false;
+      lastTurnError = null;
+      turnTouchedFiles = false;
+      currentReply = "";
+      currentUserText = text;
+      const firstMessage = conversationId === null;
+      const usedCarryOver = firstMessage && carryOver !== null;
+      const promptForTurn = usedCarryOver ? `${carryOver}\n\n${text}` : text;
+
+      const complete = async (req: CompletionRequest): Promise<CompletionResult> => {
+        const signal = req.signal;
+        let sawDelta = false;
+
+        const attemptOnce = async (): Promise<CompletionResult> => {
+          if (conversationId === null) {
+            const id = await client.createConversation(account.orgId, activeModel, signal);
+            conversationId = id;
+            createdThisTurn = true;
+          }
+          return client.streamCompletion({
+            orgId: account.orgId,
+            conversationId,
+            prompt: req.prompt,
+            model: activeModel,
+            parentMessageUuid: lastMessageUuid,
+            ...(signal ? { signal } : {}),
+            onMessageStart: () => {
+              if (!sawDelta) {
+                ui.startSpinner("Claude is thinking", { hint: "Esc to interrupt", hintDelaySeconds: 3 });
+              }
+            },
+            onTextDelta: (delta) => {
+              if (!sawDelta) {
+                sawDelta = true;
+                ui.startSpinner("Claude is writing", { hint: "Esc to interrupt", hintDelaySeconds: 3 });
+              }
+              req.onTextDelta?.(delta);
+            },
+          });
+        };
+
+        for (let attempt = 0; ; attempt++) {
+          sawDelta = false;
+          try {
+            const result = await attemptOnce();
+            anyCompletedThisTurn = true;
+            if (result.messageUuid !== null && result.messageUuid.length > 0) {
+              lastMessageUuid = result.messageUuid;
+            } else if (conversationId !== null) {
+              // The stream did not say which message it produced; ask claude.ai so
+              // the next prompt still continues this thread instead of starting over.
+              try {
+                const uuid = await client.latestAssistantMessageUuid(account.orgId, conversationId, signal);
+                if (uuid !== null) lastMessageUuid = uuid;
+              } catch {
+                /* best effort: the next request falls back to the previous parent */
+              }
+            }
+            if (result.model !== null && result.model.length > 0) activeModel = result.model;
+            if (result.usage !== null) lastUsage = result.usage;
+            return result;
+          } catch (err) {
+            const delay = !sawDelta && !signal?.aborted ? retryDelayMs(err, attempt) : null;
+            if (delay === null || attempt >= MAX_REQUEST_ATTEMPTS - 1) throw err;
+            const rateLimited = err instanceof ClaudeWebError && err.kind === "rate_limit";
+            const label = rateLimited ? "Rate limited by claude.ai — retrying in" : "Connection problem — retrying in";
+            const deadline = Date.now() + delay;
+            ui.startSpinner(label, {
+              detail: () => {
+                const secs = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+                return `${secs}s (attempt ${attempt + 2}/${MAX_REQUEST_ATTEMPTS})`;
+              },
+              hint: "Esc to cancel",
+              hintDelaySeconds: 0,
+              showElapsed: false,
+            });
+            try {
+              await abortableSleep(delay, signal);
+            } finally {
+              ui.stopSpinner();
+            }
+            // Back to the connecting phase for the next attempt.
+            ui.startSpinner("Connecting to claude.ai", { hint: "Esc to interrupt", hintDelaySeconds: 3 });
+          }
+        }
+      };
+
+      try {
+        const summary = await runTurn({
+          complete,
+          prompt: promptForTurn,
+          instructions,
+          firstMessage,
+          maxTurns: opts.maxTurns,
+          runExec,
+          pending: pendingExec,
+          onPendingResults: (outcomes) => {
+            pendingExec = outcomes;
+          },
+          ui: uiHandlers,
+          signal: turnController.signal,
+        });
+        if (usedCarryOver) carryOver = null;
+        const reply = currentReply.trim();
+        if (reply.length > 0) {
+          exchanges.push({ user: text, assistant: reply });
+          if (exchanges.length > 20) exchanges = exchanges.slice(-20);
+        }
+        const warning = usageWarning(summary.usage);
+        if (warning !== null && warning !== lastUsageWarning) {
+          lastUsageWarning = warning;
+          ui.printWarning(warning);
+        }
+        if (pendingExec.length > 0) {
+          ui.printWarning(
+            `Stopped with ${pendingExec.length} unsent exec result${pendingExec.length === 1 ? "" : "s"} — type /continue (or send any message) to hand ${pendingExec.length === 1 ? "it" : "them"} back to Claude.`,
+          );
+        } else if (turnTouchedFiles && interactive && ui.tty && !diffHintShown) {
+          diffHintShown = true;
+          ui.printInfo("Files changed · /diff shows what changed · undo with git checkout -- <file>");
+        }
+        return summary;
+      } catch (err) {
+        // The very first request of a new conversation failed: forget the empty
+        // conversation so the next attempt injects the instructions again.
+        if (createdThisTurn && !anyCompletedThisTurn) {
+          conversationId = null;
+          lastMessageUuid = null;
+        }
+        if (usedCarryOver && anyCompletedThisTurn) carryOver = null;
+        lastTurnError = err;
+        if (turnController.signal.aborted) {
+          if (!quitRequested) ui.printWarning("Interrupted.");
+          if (pendingExec.length > 0 && !quitRequested) {
+            ui.printInfo(
+              `${pendingExec.length} exec result${pendingExec.length === 1 ? "" : "s"} kept — send any message or /continue to hand ${pendingExec.length === 1 ? "it" : "them"} back to Claude.`,
+            );
+          }
+        } else {
+          ui.printError(`\n${describeWebError(err, { models: account.models })}`);
+          if (pendingExec.length > 0) {
+            ui.printInfo(
+              `${pendingExec.length} exec result${pendingExec.length === 1 ? "" : "s"} kept — send any message or /continue to hand ${pendingExec.length === 1 ? "it" : "them"} back to Claude.`,
+            );
+          }
+        }
+        return null;
+      } finally {
+        controller = null;
+        ui.stopSpinner();
+      }
+    };
+
+    /** Re-authenticate mid-session (after a 401/expired sessionKey) and swap in the new client. */
+    const relogin = async (): Promise<boolean> => {
+      if (reader === null) return false;
+      ui.printWarning("Your claude.ai session expired — sign in again to continue.");
+      const login = await loginWithReader({ reader, ui, paths, baseUrl });
+      if (login === null) return false;
+      activeCred = login.credential;
+      savedAtLogin = savedAtLogin || login.saved;
+      loggedOut = false;
+      lastSavedKey = activeCred.sessionKey;
+      const next = new ClaudeWebClient({
+        cookie: activeCred.cookie,
+        ...(baseUrl ? { baseUrl } : {}),
+        onCookieChange: persistRotation,
+      });
+      await next.warmUp();
+      try {
+        account = await next.getAccount();
+      } catch (err) {
+        ui.printError(describeWebError(err));
+        return false;
+      }
+      client = next;
+      return true;
+    };
+
+    /** Run one user message; on an auth failure in interactive mode, sign in again and retry once. */
+    const sendUserMessage = async (text: string): Promise<TurnSummary | null> => {
+      lastTurnError = null;
+      const first = await handleMessage(text);
+      if (first === null && isAuthError(lastTurnError) && reader !== null && !quitRequested) {
+        if (await relogin()) return handleMessage(text);
+      }
+      return first;
+    };
+
+    const handleModelCommand = (arg: string): void => {
+      const wanted = arg.trim();
+      const available = account.models;
+      if (wanted.length === 0) {
+        ui.printInfo(`Current model: ${activeModel}`, { force: true });
+        if (available.length === 0) {
+          ui.printInfo("claude.ai did not list models for this account; use /model <id> to set one.", { force: true });
+        } else {
+          const listed = available.map((m) => `${m.id}${m.id === activeModel ? " (current)" : ""}`).join(", ");
+          ui.printInfo(`Models on your plan: ${listed}`, { force: true });
+        }
+        return;
+      }
+      const match =
+        available.find((m) => m.id === wanted) ??
+        available.find((m) => m.id.toLowerCase() === wanted.toLowerCase());
+      if (available.length > 0 && match === undefined) {
+        ui.printWarning(`Unknown model "${wanted}". Available on your plan: ${available.map((m) => m.id).join(", ")}`);
+        return;
+      }
+      activeModel = match !== undefined ? match.id : wanted;
+      ui.printInfo(`Model set to ${activeModel}.`, { force: true });
+    };
+
+    if (reader) {
+      reader.onInterrupt = () => {
+        if (controller) controller.abort();
+        else reader?.close();
+      };
+      reader.onEscape = () => {
+        if (controller) controller.abort();
+      };
+    }
+
+    // Raw-mode terminals deliver Ctrl+C through readline (above); this covers
+    // one-shot runs and other environments where the OS sends SIGINT.
+    const onSigint = () => {
+      if (controller) controller.abort();
+      else if (reader) reader.close();
+      else process.exit(130);
+    };
+    process.on("SIGINT", onSigint);
+
+    try {
+      ui.printBanner({
+        model: activeModel,
+        workspaceRoot,
+        autoApprove: opts.yes,
+        ...(account.email ? { email: account.email } : {}),
+        ...(account.plan ? { plan: account.plan } : {}),
+        ...(account.orgName ? { orgName: account.orgName } : {}),
+        ...(baseUrl ? { customEndpoint: true } : {}),
+      });
+
+      if (interactive && reader) {
+        /** Read one message; a trailing backslash continues on the next line. */
+        const readMultiline = async (): Promise<string | null> => {
+          const first = await reader!.question(ui.prompt());
+          if (first === null) return null;
+          const stripped = stripLineContinuation(first);
+          if (!stripped.continues) return first;
+          const parts = [stripped.text];
+          let continues = true;
+          while (continues) {
+            const next = await reader!.question(ui.continuationPrompt());
+            if (next === null) break;
+            const step = stripLineContinuation(next);
+            parts.push(step.text);
+            continues = step.continues;
+          }
+          return parts.join("\n");
+        };
+
+        while (!quitRequested) {
+          // A prompt left pending by an earlier phase (e.g. an approval for a
+          // script that has since ended) must never wedge the session.
+          reader.cancelPending();
+          const answer = await readMultiline();
+          if (answer === null) break;
+          const input = answer.trim();
+          if (input.length === 0) continue;
+
+          const commandMatch = /^\/([A-Za-z][\w-]*)(?:\s+([\s\S]*))?$/.exec(input);
+          if (commandMatch !== null) {
+            const name = (commandMatch[1] ?? "").toLowerCase();
+            const arg = (commandMatch[2] ?? "").trim();
+            switch (name) {
+              case "exit":
+              case "quit":
+                quitRequested = true;
+                break;
+              case "help":
+                ui.printHelp();
+                break;
+              case "usage":
+                ui.printUsage(lastUsage);
+                break;
+              case "new":
+              case "clear": {
+                const summary = buildCarryOverSummary(exchanges);
+                carryOver = summary;
+                exchanges = [];
+                pendingExec = [];
+                conversationId = null;
+                lastMessageUuid = null;
+                store.clear();
+                ui.printInfo(
+                  summary !== null
+                    ? "Started a new conversation (carrying over a short summary of the previous one)."
+                    : "Started a new conversation.",
+                  { force: true },
+                );
+                break;
+              }
+              case "continue": {
+                if (pendingExec.length === 0) ui.printInfo("Asking Claude to continue.", { force: true });
+                await sendUserMessage("Continue from where you left off.");
+                break;
+              }
+              case "model":
+                handleModelCommand(arg);
+                break;
+              case "diff":
+                await showWorkspaceDiff(ui, workspaceRoot);
+                break;
+              case "logout": {
+                try {
+                  const removed = await clearConfig(paths);
+                  loggedOut = true;
+                  ui.printInfo(
+                    removed
+                      ? `Logged out: deleted the saved session from ${paths.file}. This session keeps working until you exit.`
+                      : `No saved session to remove (${paths.file} does not exist).`,
+                    { force: true },
+                  );
+                  const envSet =
+                    (process.env.CLAUDE_SESSION_KEY ?? "").trim().length > 0 ||
+                    (process.env.CLAUDE_COOKIE ?? "").trim().length > 0;
+                  if (envSet) {
+                    ui.printWarning("CLAUDE_SESSION_KEY / CLAUDE_COOKIE is set in your environment and is not affected by /logout.");
+                  }
+                } catch (err) {
+                  ui.printError(`Could not remove ${paths.file}: ${errorText(err)}`);
+                }
+                break;
+              }
+              default:
+                ui.printError(`Unknown command: /${name}. Type /help to see the available commands.`);
+                break;
+            }
+            continue;
+          }
+
+          await sendUserMessage(input);
+        }
+        return 0;
+      }
+
+      const summary = await sendUserMessage(promptText);
+      return summary === null ? 1 : 0;
+    } finally {
+      process.off("SIGINT", onSigint);
+    }
+  } finally {
+    await saveChain.catch(() => {});
+    if (reader) {
+      const history = reader.getHistory();
+      reader.close();
+      if (history.length > 0) {
+        try {
+          await saveHistory(paths, history);
+        } catch {
+          /* history persistence is best-effort */
+        }
+      }
+    }
+  }
+}
+
+async function main(argv: string[]): Promise<void> {
+  const program = new Command()
+    .name("codemode")
+    .description(
+      "Code Mode coding agent for Claude via your own claude.ai account (free tier works): one `exec` tool, typed TypeScript tools, your local workspace.",
+    )
+    .version(pkg.version)
+    .argument("[prompt...]", "task to run; omit it (with a TTY) to start an interactive session")
+    .option(
+      "-m, --model <model>",
+      "claude.ai model id (default: the first Sonnet your plan offers)",
+      process.env.CODEMODE_MODEL,
+    )
+    .option(
+      "--max-turns <n>",
+      "max model requests per user message",
+      parsePositiveInt("--max-turns"),
+      DEFAULT_MAX_TURNS,
+    )
+    .option(
+      "--timeout <ms>",
+      "time limit for one exec script in milliseconds",
+      parsePositiveInt("--timeout"),
+      DEFAULT_EXEC_TIMEOUT_MS,
+    )
+    .option("-y, --yes", "allow shell commands without asking (non-interactive runs deny unless set)", false)
+    .option(
+      "-i, --interactive",
+      "force the line-by-line session instead of a one-shot run (works with piped stdin, e.g. for scripts and tests)",
+      false,
+    )
+    .option("-v, --verbose", "show exec source code and the full output each exec sends back to the model", false)
+    .option(
+      "-q, --quiet",
+      "hide the banner, exec previews, tool traces, logs and turn summaries (answers, prompts and errors only)",
+      false,
+    )
+    .option("--no-color", "disable colored output")
+    .showHelpAfterError()
+    .action(async (promptParts: string[], options: CliOptions) => {
+      const code = await runCli(promptParts, options);
+      if (code !== 0) process.exitCode = code;
+    });
+
+  await program.parseAsync(argv);
+}
+
+main(process.argv).catch((err: unknown) => {
+  process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+  process.exitCode = 1;
+});

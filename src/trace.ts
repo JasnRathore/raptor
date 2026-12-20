@@ -1,0 +1,158 @@
+import { formatDuration } from "./format.js";
+
+/** The tool-end event shape from the sandbox (kept structural so tests can build it). */
+export interface ToolTraceEvent {
+  name: string;
+  args: unknown;
+  ok: boolean;
+  ms: number;
+  result?: unknown;
+  error?: string;
+}
+
+export interface ToolTrace {
+  ok: boolean;
+  /** One-line human summary, e.g. `edit src/parse.ts +3 −1 · 12ms`. */
+  text: string;
+}
+
+type Rec = Record<string, unknown>;
+
+function asRecord(value: unknown): Rec | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Rec) : null;
+}
+
+function str(rec: Rec | null, key: string): string | undefined {
+  const value = rec?.[key];
+  return typeof value === "string" ? value : undefined;
+}
+
+function clip(text: string, max: number): string {
+  const oneLine = text.replace(/\s+/g, " ").trim();
+  return oneLine.length > max ? `${oneLine.slice(0, max - 1).trimEnd()}…` : oneLine;
+}
+
+function firstLine(text: string, max: number): string {
+  const line = (text.split(/\r?\n/, 1)[0] ?? text).trim();
+  return clip(line, max);
+}
+
+function splitLines(text: string): string[] {
+  return text.length === 0 ? [] : text.split(/\r?\n/);
+}
+
+/**
+ * Count added and removed lines between two snippets (LCS on lines). Used to
+ * summarise an `editFile` call as `+3 −1`.
+ */
+export function countLineDelta(oldText: string, newText: string): { added: number; removed: number } {
+  const a = splitLines(oldText);
+  const b = splitLines(newText);
+  if (a.length === 0) return { added: b.length, removed: 0 };
+  if (b.length === 0) return { added: 0, removed: a.length };
+  if (a.length * b.length > 1_000_000) {
+    // Very large replacement: fall back to a cheap length comparison.
+    return { added: Math.max(0, b.length - a.length), removed: Math.max(0, a.length - b.length) };
+  }
+  let prev = new Uint32Array(b.length + 1);
+  let cur = new Uint32Array(b.length + 1);
+  for (let i = 1; i <= a.length; i++) {
+    for (let j = 1; j <= b.length; j++) {
+      cur[j] = a[i - 1] === b[j - 1] ? prev[j - 1]! + 1 : Math.max(prev[j]!, cur[j - 1]!);
+    }
+    const swap = prev;
+    prev = cur;
+    cur = swap;
+    cur.fill(0);
+  }
+  const lcs = prev[b.length]!;
+  return { added: b.length - lcs, removed: a.length - lcs };
+}
+
+/**
+ * Turn one sandbox `tool-end` event into a compact, readable action line:
+ * `read src/parse.ts`, `edit src/parse.ts +3 −1`, `write out/result.txt (new, 2 lines)`,
+ * `shell npm test · exit 0 · 1.2s`. Failed calls get a short reason.
+ */
+export function formatToolTrace(event: ToolTraceEvent): ToolTrace {
+  const args = asRecord(event.args);
+  const result = asRecord(event.result);
+  const [namespace, fn = ""] = event.name.split(".");
+  let text: string;
+  let stats = "";
+
+  switch (`${namespace}.${fn}`) {
+    case "fs.readFile": {
+      text = `read ${str(args, "path") ?? "?"}`;
+      break;
+    }
+    case "fs.writeFile": {
+      const path = str(result, "path") ?? str(args, "path") ?? "?";
+      const content = str(args, "content") ?? "";
+      const lines = content.length === 0 ? 0 : splitLines(content.replace(/\r?\n$/, "")).length;
+      const created = typeof result?.["created"] === "boolean" ? (result["created"] as boolean) : undefined;
+      const extras: string[] = [];
+      if (created !== undefined) extras.push(created ? "new" : "overwritten");
+      extras.push(`${lines} line${lines === 1 ? "" : "s"}`);
+      text = `write ${path} (${extras.join(", ")})`;
+      break;
+    }
+    case "fs.editFile": {
+      const path = str(result, "path") ?? str(args, "path") ?? "?";
+      const oldString = str(args, "oldString") ?? "";
+      const newString = str(args, "newString") ?? "";
+      const { added, removed } = countLineDelta(oldString, newString);
+      const replacements = typeof result?.["replacements"] === "number" ? (result["replacements"] as number) : 1;
+      const times = replacements > 1 ? ` ×${replacements}` : "";
+      text = `edit ${path} +${added} −${removed}${times}`;
+      break;
+    }
+    case "fs.listDir": {
+      text = `list ${str(args, "path") ?? "."}`;
+      break;
+    }
+    case "fs.glob": {
+      const pattern = args?.["pattern"];
+      const shown = Array.isArray(pattern) ? pattern.map(String).join(", ") : typeof pattern === "string" ? pattern : "?";
+      text = `glob ${clip(shown, 80)}`;
+      break;
+    }
+    case "fs.grep": {
+      const pattern = str(args, "pattern") ?? "";
+      const flags = args?.["ignoreCase"] === true ? "i" : "";
+      const where = str(args, "path");
+      text = `grep /${clip(pattern, 60)}/${flags}${where !== undefined ? ` in ${clip(where, 60)}` : ""}`;
+      break;
+    }
+    case "shell.run": {
+      const command = str(args, "command") ?? "";
+      text = `shell ${firstLine(command, 80)}`;
+      if (event.ok && result !== null) {
+        const exitCode = result["exitCode"];
+        const parts: string[] = [];
+        if (result["aborted"] === true) parts.push("interrupted");
+        else if (result["timedOut"] === true) parts.push("timed out");
+        else parts.push(`exit ${typeof exitCode === "number" ? exitCode : "?"}`);
+        parts.push(formatDuration(event.ms));
+        stats = parts.join(" · ");
+      } else {
+        stats = formatDuration(event.ms);
+      }
+      break;
+    }
+    default: {
+      text = event.name;
+      break;
+    }
+  }
+
+  if (!event.ok) {
+    // Failure and shell stats are already decided above; file tools just get the duration.
+    const reason = event.error !== undefined && event.error.length > 0 ? firstLine(event.error, 120) : "";
+    return { ok: false, text: reason.length > 0 ? `${text} — ${reason}` : text };
+  }
+
+  if (stats.length > 0) return { ok: true, text: `${text} · ${stats}` };
+  if (event.ms >= 100) return { ok: true, text: `${text} · ${formatDuration(event.ms)}` };
+  return { ok: true, text };
+}

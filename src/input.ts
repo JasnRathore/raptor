@@ -1,0 +1,375 @@
+import readline from "node:readline";
+
+export interface LineReaderOptions {
+  input?: NodeJS.ReadableStream;
+  output?: NodeJS.WritableStream;
+  /** Saved history, oldest first. Only used in a terminal. */
+  history?: string[];
+}
+
+export interface QuestionOptions {
+  /** Hide typed characters (for secrets such as the sessionKey). */
+  mask?: boolean;
+  /**
+   * What Esc does while this question is waiting.
+   * - "ignore" (default): leave the question open (stray Esc never cancels a prompt).
+   * - "cancel": resolve the question with `null` without closing the reader.
+   */
+  escape?: "ignore" | "cancel";
+  /** Put the answer in the Up-arrow history. Default true; pass false for one-letter confirmations. */
+  remember?: boolean;
+}
+
+interface PendingQuestion {
+  resolve: (line: string | null) => void;
+  opts: QuestionOptions;
+  prompt: string;
+}
+
+function toReadlineEntry(entry: string): string {
+  // readline's history stores a multi-line entry with its lines in reverse
+  // order separated by "\r" (and flips them back when recalling it).
+  return entry.split("\n").reverse().join("\r");
+}
+
+function fromReadlineEntry(entry: string): string {
+  return entry.split("\r").reverse().join("\n");
+}
+
+const WRITE_OUTPUT_SYMBOL = Object.getOwnPropertySymbols(readline.Interface.prototype).find(
+  (sym) => sym.description === "_writeToOutput",
+);
+
+/** Split a trailing odd run of backslashes as a line-continuation marker. */
+export function stripLineContinuation(line: string): { text: string; continues: boolean } {
+  let count = 0;
+  for (let i = line.length - 1; i >= 0 && line[i] === "\\"; i--) count++;
+  if (count % 2 === 0) return { text: line, continues: false };
+  return { text: line.slice(0, -1), continues: true };
+}
+
+/**
+ * Line-based prompts with two backends:
+ *
+ * - A real terminal (TTY): `node:readline` in terminal mode gives line editing,
+ *   persistent history, Esc and Ctrl+C via raw mode. Lines are collected by a
+ *   single `line` listener into a queue, so several lines pasted at once (or
+ *   typed while a turn is running) are never dropped. A burst of lines that
+ *   arrives in one tick (a multi-line paste) is joined into one entry.
+ * - Anything else (piped input, tests): lines are queued as data arrives, so
+ *   answers written ahead of time are never lost while we are busy thinking.
+ *
+ * `question()` resolves with `null` once the input is exhausted and no queued
+ * lines remain, so callers never hang on a dead stdin.
+ */
+export class LineReader {
+  private readonly input: NodeJS.ReadableStream;
+  private readonly output: NodeJS.WritableStream;
+  private readonly terminal: boolean;
+  private readonly outputIsTTY: boolean;
+  private rl: readline.Interface | null = null;
+  private closed = false;
+
+  // Non-terminal backend state.
+  private buffer = "";
+  private readonly queued: string[] = [];
+  private readonly waiting: Array<(line: string | null) => void> = [];
+
+  // Terminal backend state.
+  private pending: PendingQuestion | null = null;
+  private burstLines: string[] = [];
+  private burstScheduled = false;
+
+  private closeWaiters: Array<() => void> = [];
+
+  /** Called when Esc is pressed and no question is waiting (interrupt the active turn). */
+  onEscape: (() => void) | null = null;
+  /** Called when Ctrl+C is pressed on an empty line. Defaults to closing the reader. */
+  onInterrupt: (() => void) | null = null;
+
+  constructor(opts: LineReaderOptions = {}) {
+    const input = opts.input ?? process.stdin;
+    const output = opts.output ?? process.stdout;
+    this.input = input;
+    this.output = output;
+    this.terminal = Boolean((input as NodeJS.ReadableStream & { isTTY?: boolean }).isTTY);
+    this.outputIsTTY = Boolean((output as NodeJS.WritableStream & { isTTY?: boolean }).isTTY);
+
+    if (this.terminal) {
+      const savedHistory =
+        opts.history && opts.history.length > 0
+          ? [...opts.history].reverse().map(toReadlineEntry)
+          : undefined;
+      const rl = readline.createInterface({
+        input,
+        output: output as NodeJS.WritableStream,
+        terminal: true,
+        historySize: 500,
+        removeHistoryDuplicates: true,
+        // Make a lone Esc register quickly instead of waiting for a possible
+        // escape-sequence continuation for half a second.
+        escapeCodeTimeout: 40,
+        ...(savedHistory !== undefined ? { history: savedHistory } : {}),
+      });
+      this.rl = rl;
+
+      // Masked questions: intercept readline's line rendering so typed secrets
+      // never appear on screen. The method is symbol-keyed in Node's readline,
+      // and on current Node versions it is a getter-only prototype property, so
+      // shadow it with an own property instead of assigning.
+      if (WRITE_OUTPUT_SYMBOL !== undefined) {
+        const target = rl as unknown as Record<symbol, unknown>;
+        const original = target[WRITE_OUTPUT_SYMBOL];
+        if (typeof original === "function") {
+          try {
+            Object.defineProperty(rl, WRITE_OUTPUT_SYMBOL, {
+              configurable: true,
+              writable: true,
+              value: (text: string) => this.writeTerminalOutput(text, (original as (text: string) => void).bind(rl)),
+            });
+          } catch {
+            // If the property cannot be shadowed, fall back to the unmodified renderer.
+          }
+        }
+      }
+
+      rl.on("line", (line: string) => this.onTerminalLine(line));
+      rl.on("close", () => this.finish());
+      rl.on("SIGINT", () => this.onCtrlC());
+      (input as unknown as import("node:events").EventEmitter).on(
+        "keypress",
+        (_str: string, key: { name?: string } | undefined) => {
+          if (key?.name === "escape") this.onEscapeKey();
+        },
+      );
+    } else {
+      const emitter = input as unknown as import("node:events").EventEmitter;
+      emitter.on("data", (chunk: string | Buffer) => this.onData(chunk.toString()));
+      emitter.on("end", () => this.finish());
+      emitter.on("close", () => this.finish());
+      emitter.on("error", () => this.finish());
+    }
+  }
+
+  // ---- terminal backend ---------------------------------------------------
+
+  private writeTerminalOutput(text: string, original: (text: string) => void): void {
+    const pending = this.pending;
+    if (pending === null || pending.opts.mask !== true) {
+      original(text);
+      return;
+    }
+    // readline writes:
+    //  - the full `prompt + line` on every refresh (cursor already moved to
+    //    column 0 and the line cleared by readline itself),
+    //  - single characters as they are appended at the end,
+    //  - "\r\n" (or "\n") when the line is submitted.
+    // Never let the typed characters reach the terminal: redraw the whole line
+    // from readline's buffer with every character replaced by a star.
+    if (text === "\r\n" || text === "\r" || text === "\n") {
+      original(text);
+      return;
+    }
+    if (text.length === 1) {
+      this.output.write("*");
+      return;
+    }
+    const line = this.rl?.line ?? "";
+    original(pending.prompt + "*".repeat(Math.max(0, line.length)));
+  }
+
+  private onTerminalLine(rawLine: string): void {
+    // A recalled multi-line history entry is submitted with "\r" between its
+    // lines; normalise it back to "\n".
+    const line = rawLine.replace(/\r\n?/g, "\n");
+    // Lines from one paste arrive in a single tick. Collect the burst and
+    // deliver it on the next turn of the event loop as one entry.
+    this.burstLines.push(line);
+    if (this.burstScheduled) return;
+    this.burstScheduled = true;
+    setImmediate(() => this.flushBurst());
+  }
+
+  private flushBurst(): void {
+    this.burstScheduled = false;
+    const lines = this.burstLines;
+    this.burstLines = [];
+    if (lines.length === 0) return;
+    const entry = lines.join("\n");
+    const pending = this.pending;
+    const masked = pending?.opts.mask === true;
+    const remember = pending?.opts.remember !== false;
+    this.reconcileHistory(lines, entry, masked, remember);
+    if (pending !== null) {
+      this.pending = null;
+      pending.resolve(entry);
+      return;
+    }
+    this.queued.push(entry);
+  }
+
+  /** Keep one history entry per delivered message (readline records each pasted line). */
+  private reconcileHistory(lines: string[], entry: string, masked: boolean, remember: boolean): void {
+    const history = (this.rl as unknown as { history?: string[] } | null)?.history;
+    if (!Array.isArray(history)) return;
+    // readline records the newest entry at index 0, with newlines as "\r".
+    const recorded = [...lines].reverse().map(toReadlineEntry);
+    if (masked || !remember) {
+      // Secrets and one-letter confirmations must never end up in in-memory or persisted history.
+      for (const line of recorded) {
+        const index = history.indexOf(line);
+        if (index >= 0) history.splice(index, 1);
+      }
+      return;
+    }
+    if (lines.length <= 1) return;
+    // A pasted burst: readline recorded each line as its own entry. Replace
+    // them with the single entry that was actually delivered.
+    const matches = recorded.every((line, index) => history[index] === line);
+    if (matches) history.splice(0, lines.length, toReadlineEntry(entry));
+  }
+
+  private onEscapeKey(): void {
+    const pending = this.pending;
+    if (pending !== null) {
+      if (pending.opts.escape === "cancel") this.cancelPending();
+      return;
+    }
+    this.onEscape?.();
+  }
+
+  private onCtrlC(): void {
+    const rl = this.rl;
+    // First press with text on the line: clear the line instead of exiting.
+    if (rl !== null && rl.line.length > 0) {
+      rl.write(null, { ctrl: true, name: "u" });
+      return;
+    }
+    if (this.onInterrupt) this.onInterrupt();
+    else this.close();
+  }
+
+  /** Cancel the question currently waiting (if any) without closing the reader. */
+  cancelPending(): void {
+    if (this.rl === null) {
+      const wake = this.waiting.shift();
+      if (wake) wake(null);
+      return;
+    }
+    const pending = this.pending;
+    if (pending === null) return;
+    this.pending = null;
+    const rl = this.rl;
+    if (rl.line.length > 0) rl.write(null, { ctrl: true, name: "u" });
+    this.output.write("\n");
+    pending.resolve(null);
+  }
+
+  // ---- non-terminal backend ----------------------------------------------
+
+  private onData(chunk: string): void {
+    if (this.closed) return;
+    this.buffer += chunk;
+    let newlineAt: number;
+    while ((newlineAt = this.buffer.indexOf("\n")) >= 0) {
+      let line = this.buffer.slice(0, newlineAt);
+      this.buffer = this.buffer.slice(newlineAt + 1);
+      if (line.endsWith("\r")) line = line.slice(0, -1);
+      this.deliver(line);
+    }
+  }
+
+  private deliver(line: string): void {
+    const wake = this.waiting.shift();
+    if (wake) wake(line);
+    else this.queued.push(line);
+  }
+
+  private finish(): void {
+    if (this.closed) return;
+    if (!this.terminal && this.buffer.length > 0) {
+      const last = this.buffer.replace(/\r$/, "");
+      this.buffer = "";
+      this.deliver(last);
+    }
+    this.closed = true;
+    const pending = this.pending;
+    this.pending = null;
+    if (pending !== null) pending.resolve(null);
+    while (this.waiting.length > 0) this.waiting.shift()?.(null);
+    const waiters = this.closeWaiters;
+    this.closeWaiters = [];
+    for (const wake of waiters) wake();
+  }
+
+  get isClosed(): boolean {
+    return this.closed;
+  }
+
+  /** True when input is a real terminal (line editing, history, masking). */
+  get isTerminal(): boolean {
+    return this.terminal;
+  }
+
+  /** History entries (oldest first, newlines as "\n") collected so far. Empty without a terminal. */
+  getHistory(): string[] {
+    if (this.rl === null) return [];
+    const history = (this.rl as unknown as { history?: string[] }).history ?? [];
+    return [...history].reverse().map(fromReadlineEntry);
+  }
+
+  /** Resolves true when the reader closes before the timeout, false otherwise. */
+  waitClosed(timeoutMs: number): Promise<boolean> {
+    if (this.closed) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => resolve(false), timeoutMs);
+      timer.unref?.();
+      this.closeWaiters.push(() => {
+        clearTimeout(timer);
+        resolve(true);
+      });
+    });
+  }
+
+  /** Ask one question. Resolves `null` on EOF (or Esc cancel) once queued lines are exhausted. */
+  question(prompt: string, opts: QuestionOptions = {}): Promise<string | null> {
+    if (this.rl !== null) return this.questionWithReadline(prompt, opts);
+
+    if (this.outputIsTTY) this.output.write(prompt);
+    const next = this.queued.shift();
+    if (next !== undefined) return Promise.resolve(next);
+    if (this.closed) return Promise.resolve(null);
+    return new Promise((resolve) => this.waiting.push(resolve));
+  }
+
+  private questionWithReadline(prompt: string, opts: QuestionOptions): Promise<string | null> {
+    const rl = this.rl;
+    const queuedLine = this.queued.shift();
+    if (queuedLine !== undefined) {
+      // Echo a queued line (e.g. pasted ahead of time) as if it had been typed.
+      const shown = opts.mask === true ? "*".repeat(queuedLine.replace(/\n/g, "").length) : queuedLine;
+      this.output.write(`${prompt}${shown}\n`);
+      return Promise.resolve(queuedLine);
+    }
+    if (this.closed || rl === null) return Promise.resolve(null);
+    if (this.pending !== null) {
+      return Promise.reject(new Error("LineReader.question() called while another question is pending"));
+    }
+    return new Promise((resolve) => {
+      this.pending = { resolve, opts, prompt };
+      rl.setPrompt(prompt);
+      rl.prompt();
+    });
+  }
+
+  close(): void {
+    if (this.closed) return;
+    if (this.rl !== null) {
+      this.rl.close();
+    } else {
+      this.finish();
+      // Let the process exit if stdin is an open pipe that nobody is writing to.
+      (this.input as NodeJS.ReadStream).pause?.();
+    }
+  }
+}
