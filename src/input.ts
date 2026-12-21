@@ -1,3 +1,4 @@
+import type { Completer } from "./completion.js";
 import readline from "node:readline";
 
 export interface LineReaderOptions {
@@ -35,6 +36,10 @@ export interface PromptReader {
   onEscape: (() => void) | null;
   /** Called when Ctrl+C is pressed on an empty line. Defaults to closing the reader. */
   onInterrupt: (() => void) | null;
+  /** Tab completion for the main prompt. */
+  completer: Completer | null;
+  /** Called on Shift+Tab (switch permission mode). */
+  onCycleMode: (() => void) | null;
   /** Ask one question. Resolves `null` on EOF (or Esc cancel) once queued lines are exhausted. */
   question(prompt: string, opts?: QuestionOptions): Promise<string | null>;
   /** Cancel the question currently waiting (if any) without closing the reader. */
@@ -62,6 +67,10 @@ function fromReadlineEntry(entry: string): string {
 
 const WRITE_OUTPUT_SYMBOL = Object.getOwnPropertySymbols(readline.Interface.prototype).find(
   (sym) => sym.description === "_writeToOutput",
+);
+
+const TTY_WRITE_SYMBOL = Object.getOwnPropertySymbols(readline.Interface.prototype).find(
+  (sym) => sym.description === "_ttyWrite",
 );
 
 /** Split a trailing odd run of backslashes as a line-continuation marker. */
@@ -105,6 +114,8 @@ export class LineReader implements PromptReader {
   private burstScheduled = false;
 
   private closeWaiters: Array<() => void> = [];
+  completer: Completer | null = null;
+  onCycleMode: (() => void) | null = null;
 
   /** Called when Esc is pressed and no question is waiting (interrupt the active turn). */
   onEscape: (() => void) | null = null;
@@ -154,6 +165,22 @@ export class LineReader implements PromptReader {
           } catch {
             // If the property cannot be shadowed, fall back to the unmodified renderer.
           }
+        }
+      }
+
+      // Tab and Shift+Tab: handled here rather than by readline's completer, which would also
+      // swallow the tabs of pasted, indented code.
+      if (TTY_WRITE_SYMBOL !== undefined) {
+        const original = (rl as unknown as Record<symbol, unknown>)[TTY_WRITE_SYMBOL];
+        if (typeof original === "function") {
+          Object.defineProperty(rl, TTY_WRITE_SYMBOL, {
+            configurable: true,
+            writable: true,
+            value: (s: string, key: { name?: string; shift?: boolean } | undefined) => {
+              if (key?.name === "tab" && this.onTab(key.shift === true)) return;
+              (original as (s: string, key: unknown) => void).call(rl, s, key);
+            },
+          });
         }
       }
 
@@ -251,6 +278,32 @@ export class LineReader implements PromptReader {
     // them with the single entry that was actually delivered.
     const matches = recorded.every((line, index) => history[index] === line);
     if (matches) history.splice(0, lines.length, toReadlineEntry(entry));
+  }
+
+  /** Returns true when the key was used up. */
+  private onTab(shift: boolean): boolean {
+    const rl = this.rl;
+    const pending = this.pending;
+    if (rl === null || (pending !== null && pending.opts.kind !== "main")) return false;
+    if (shift) {
+      if (this.onCycleMode === null) return false;
+      this.output.write("\n");
+      this.onCycleMode();
+      if (pending !== null) rl.prompt(true);
+      return true;
+    }
+    if (pending === null || rl.cursor !== rl.line.length) return false;
+    const result = this.completer?.(rl.line) ?? null;
+    if (result === null) return false;
+    if (result.line !== rl.line) {
+      rl.write(null, { ctrl: true, name: "u" });
+      rl.write(result.line);
+    }
+    if (result.candidates.length > 0) {
+      this.output.write("\n" + result.candidates.join("  ") + "\n");
+      rl.prompt(true);
+    }
+    return true;
   }
 
   private onEscapeKey(): void {

@@ -518,3 +518,25 @@ test("streamed Markdown is formatted and edit diffs are shown", async () => {
     await h.close();
   }
 });
+
+test("Tab completes in the composer and Shift+Tab cycles the mode", async () => {
+  const h = await makeHarness();
+  try {
+    const { app, setup } = h;
+    let cycled = 0;
+    app.reader.completer = (line) => (line === "/mo" ? { line: "/mod", candidates: ["/mode", "/model"] } : null);
+    app.reader.onCycleMode = () => cycled++;
+    const answer = app.reader.question("> ", { kind: "main" });
+    await setup.mockInput.typeText("/mo");
+    setup.mockInput.pressTab();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.match(await h.frame(), /› \/mod[\s\S]*\/mode  \/model/);
+    setup.mockInput.pressTab({ shift: true });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(cycled, 1);
+    setup.mockInput.pressEnter();
+    assert.equal(await answer, "/mod");
+  } finally {
+    await h.close();
+  }
+});

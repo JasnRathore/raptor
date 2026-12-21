@@ -372,7 +372,10 @@ export class Ui {
     this.status(`    ${c.bold("/logout")}     delete the saved session and accounts from this machine (the current session keeps working)`);
     this.status(`    ${c.bold("/exit")}       quit (or Ctrl+D)`);
     this.status();
+    this.status(`    ${c.bold("!cmd")}        run a shell command yourself (output goes to Claude with your next message; !!cmd keeps it private)`);
+    this.status();
     this.status(c.dim("  Keys"));
+    this.status(`    ${c.bold("Tab")}         complete a /command or @file  ·  ${c.bold("Shift+Tab")} switch mode (edit → plan → ask)`);
     this.status(
       `    ${c.bold("Enter")}          send · end a line with ${c.bold("\\")} to continue on the next line; pasted lines are sent together · @path attaches a file`,
     );

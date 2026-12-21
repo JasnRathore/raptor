@@ -19,6 +19,7 @@
  * implements PromptReader: main/continuation prompts use the composer (typed
  * input while a turn runs is queued FIFO), everything else opens the modal.
  */
+import type { Completer } from "./completion.js";
 import picocolors from "picocolors";
 import { renderMarkdown } from "./markdown.js";
 import {
@@ -82,7 +83,7 @@ const ATTR_UNDERLINE = 8;
 const ATTR_INVERSE = 32;
 const ATTR_STRIKETHROUGH = 128;
 
-const DEFAULT_IDLE_HINT = "Enter send · Shift+Enter newline · Up/Down history · PgUp/PgDn scroll · Esc interrupt · Ctrl+C clear/exit";
+const DEFAULT_IDLE_HINT = "Enter send · Shift+Enter newline · Tab complete · Shift+Tab mode · PgUp/PgDn scroll · Esc interrupt · Ctrl+C clear/exit";
 const MAX_TRANSCRIPT_ENTRIES = 500;
 const MAX_COMPOSER_ROWS = 6;
 const SCROLLBACK_LIMIT = 200_000;
@@ -556,6 +557,9 @@ export class TuiReader implements PromptReader {
   private pendingMain: PendingMain | null = null;
   private modal: PendingModal | null = null;
   private readonly queue: string[] = [];
+  completer: Completer | null = null;
+  onCycleMode: (() => void) | null = null;
+  private showingCandidates = false;
   private secret = "";
   private closed = false;
 
@@ -688,6 +692,16 @@ export class TuiReader implements PromptReader {
     this.ctx.transcript.addUser(text);
   }
 
+  private complete(): void {
+    const result = this.completer?.(this.ctx.composer.plainText) ?? null;
+    if (result === null) return;
+    this.ctx.setComposerText(result.line);
+    if (result.candidates.length > 0) {
+      this.showingCandidates = true;
+      this.ctx.ui.setHint(result.candidates.join("  "));
+    }
+  }
+
   private historyStep(direction: -1 | 1): void {
     const current = this.ctx.composer.plainText;
     const next = direction === -1 ? this.history.prev(current) : this.history.next();
@@ -758,6 +772,18 @@ export class TuiReader implements PromptReader {
     }
     if (modal !== null) {
       // The focused InputRenderable handles typing, Enter and editing.
+      return;
+    }
+
+    if (this.showingCandidates) {
+      this.showingCandidates = false;
+      this.ctx.ui.setHint(null);
+    }
+    if (name === "tab" && !ctrl && !meta) {
+      key.preventDefault();
+      key.stopPropagation();
+      if (shift) this.onCycleMode?.();
+      else this.complete();
       return;
     }
 

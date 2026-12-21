@@ -199,6 +199,23 @@ describe("CLI sessions (fake claude.ai web API)", () => {
     }
   });
 
+  it("!command output goes with the next message; !!command stays private", async () => {
+    const { workspace, home } = await setup("bang");
+    const fake = await startFakeClaude([{ text: "Seen." }]);
+    try {
+      const input = "!echo shared-marker\n!!echo private-marker\nwhat did it print?\n/exit\n";
+      const r = await runCli(["--interactive"], workspace, fake, home, input);
+      assert.equal(r.code, 0, r.stderr);
+      assert.match(r.stderr, /private-marker/);
+      assert.equal(fake.completions().length, 1);
+      const prompt = String(fake.completions()[0]!.body.prompt);
+      assert.match(prompt, /<user_shell_command>[\s\S]*echo shared-marker[\s\S]*what did it print\?/);
+      assert.ok(!prompt.includes("private-marker"));
+    } finally {
+      await fake.close();
+    }
+  });
+
   it("--resume with an unknown id fails with a clear message and makes no request", async () => {
     const { workspace, home } = await setup("unknown");
     const fake = await startFakeClaude([{ text: "never" }]);

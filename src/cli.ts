@@ -1,4 +1,8 @@
 #!/usr/bin/env node
+import { createCompleter } from "./completion.js";
+import { BUILTIN_COMMAND_NAMES } from "./commands.js";
+import { runShellCommand } from "./tools/shell.js";
+import { stripAnsi } from "./tui-core.js";
 import { loginViaBrowser } from "./browser-login.js";
 import { spawn } from "node:child_process";
 import { promises as fsp } from "node:fs";
@@ -958,6 +962,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
     const attachSession = async (loaded: LoadedSession, restoreModel: boolean): Promise<void> => {
       const leavingId = conversationId;
       const state = loaded.parsed.state;
+      shellNotes = [];
       exchanges = loaded.parsed.exchanges.slice(-20);
       pendingExec = state !== null ? [...state.pending] : [];
       carryOver = state !== null ? state.carryOver : null;
@@ -1103,7 +1108,8 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         if ((project?.hash ?? "") !== toldProject) notices.push(projectNotice(project));
       }
       const baseForTurn = usedCarryOver ? `${carryOver}\n\n${text}` : text;
-      const promptForTurn = notices.length > 0 ? notices.join("\n") + "\n\n" + baseForTurn : baseForTurn;
+      const sentShellNotes = shellNotes.length;
+      const promptForTurn = [...notices, ...shellNotes, baseForTurn].join(notices.length + shellNotes.length > 0 ? "\n\n" : "");
 
       const complete = async (req: CompletionRequest): Promise<CompletionResult> => {
         const signal = req.signal;
@@ -1211,6 +1217,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
           ...(preparedAttachments.attachments.length > 0 ? { attachments: preparedAttachments.attachments } : {}),
           ...(preparedAttachments.files.length > 0 ? { files: preparedAttachments.files } : {}),
         });
+        shellNotes = shellNotes.slice(sentShellNotes);
         if (usedCarryOver) carryOver = null;
         toldMode = mode;
         toldEffort = effort;
@@ -1891,7 +1898,52 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       ui.printInfo(`Model set to ${activeModel}.`, { force: true });
     };
 
+    /** `!command` output waiting to go to Claude with the next message. */
+    let shellNotes: string[] = [];
+
+    /** Shift+Tab. "auto" stays out of the cycle unless the run started there. */
+    const cycleMode = (): void => {
+      const cycle: PermissionMode[] = ["edit", "plan", "ask", ...(initialMode === "auto" ? (["auto"] as const) : [])];
+      handleModeCommand(cycle[(cycle.indexOf(mode) + 1) % cycle.length] as string);
+    };
+
+    /** `!cmd` runs a command you typed yourself; `!!cmd` also keeps its output from Claude. */
+    const runUserCommand = async (input: string): Promise<void> => {
+      const share = !input.startsWith("!!");
+      const command = input.slice(share ? 1 : 2).trim();
+      if (command.length === 0) {
+        ui.printInfo("Usage: !<command> runs it (output goes to Claude with your next message); !!<command> keeps the output private.", { force: true });
+        return;
+      }
+      const abort = new AbortController();
+      controller = abort;
+      ui.startSpinner("Running command", { hint: "Esc to interrupt", hintDelaySeconds: 0 });
+      try {
+        const result = await runShellCommand({ workspaceRoot, command, timeoutMs: 600_000, signal: abort.signal });
+        ui.stopSpinner();
+        const output = [result.stdout, result.stderr].filter((s) => s.length > 0).join("\n").trimEnd();
+        const status = result.aborted ? "interrupted" : result.timedOut ? "timed out" : "exit " + result.exitCode;
+        ui.printSection("$ " + command + "  (" + status + ")", stripAnsi(output) || "(no output)");
+        sessionLog({ type: "tool", ok: result.exitCode === 0, text: "! " + clipText(command, 200) + " · " + status });
+        if (share) {
+          const body = clipText(stripAnsi(output), 4_000).replace(/<\/(user_shell_command|user_message)/gi, "<\\/$1");
+          shellNotes.push(
+            "<user_shell_command>\nThe user ran this in the workspace themselves (" + status + "):\n$ " + command + "\n" + body + "\n</user_shell_command>",
+          );
+          ui.printInfo("The output goes to Claude with your next message.");
+        }
+      } finally {
+        ui.stopSpinner();
+        controller = null;
+      }
+    };
+
     if (reader) {
+      reader.completer = createCompleter({
+        workspaceRoot,
+        commands: () => [...BUILTIN_COMMAND_NAMES, ...customCommands.keys()],
+      });
+      reader.onCycleMode = cycleMode;
       reader.onInterrupt = () => {
         if (controller) controller.abort();
         else reader?.close();
@@ -2013,6 +2065,11 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
           const input = answer.trim();
           if (input.length === 0) continue;
 
+          if (input.startsWith("!")) {
+            await runUserCommand(input);
+            continue;
+          }
+
           const commandMatch = /^\/([A-Za-z][\w-]*)(?:\s+([\s\S]*))?$/.exec(input);
           if (commandMatch !== null) {
             const name = (commandMatch[1] ?? "").toLowerCase();
@@ -2031,6 +2088,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
               case "new":
               case "clear": {
                 const previousConversation = conversationId;
+                shellNotes = [];
                 const summary = buildCarryOverSummary(exchanges);
                 carryOver = summary;
                 exchanges = [];
