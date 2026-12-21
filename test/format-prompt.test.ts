@@ -49,12 +49,14 @@ describe("prompt and tool catalog", () => {
     assert.match(declarations, /namespace fs \{/);
     assert.match(declarations, /namespace shell \{/);
     assert.match(declarations, /namespace git \{/);
+    assert.match(declarations, /namespace diagnostics \{/);
     assert.match(declarations, /namespace web \{/);
     assert.match(declarations, /namespace ask \{/);
     assert.match(declarations, /namespace agent \{/);
     assert.match(declarations, /function readFile\(args:/);
     assert.match(declarations, /function run\(args: \{ command: string/);
     assert.match(declarations, /function status\(\): Promise</);
+    assert.match(declarations, /function run\(\): Promise<\{ workspaceRoot/);
     assert.match(declarations, /function fetch\(args: \{ url: string/);
     assert.match(declarations, /function user\(args: \{ question: string/);
     assert.match(declarations, /function run\(args: \{ prompt: string/);
@@ -82,9 +84,11 @@ describe("prompt and tool catalog", () => {
     assert.ok(!instructions.includes("tools.agent.run"));
     assert.ok(!instructions.includes("namespace agent {"));
     assert.ok(instructions.includes("tools.ask.user"));
+    assert.ok(instructions.includes("tools.diagnostics.run()"));
     const bare = namespaces.filter((ns) => ns.name === "fs");
     const bareInstructions = buildChatInstructions({ workspaceRoot: "D:\\work", namespaces: bare });
     assert.ok(!bareInstructions.includes("tools.git.status"));
+    assert.ok(!bareInstructions.includes("tools.diagnostics.run"));
     assert.ok(!bareInstructions.includes("tools.web.fetch"));
     assert.ok(!bareInstructions.includes("tools.ask.user"));
     assert.ok(!bareInstructions.includes("`shell.run`"));
@@ -96,6 +100,7 @@ describe("prompt and tool catalog", () => {
     assert.ok(instructions.includes('tools.describe("<namespace>")'));
     assert.ok(instructions.includes("function describe(name: string): string;"));
     assert.ok(instructions.includes("// git: status, diff, log"));
+    assert.ok(instructions.includes("// diagnostics: run"));
     assert.ok(instructions.includes("// fs: readFile, writeFile, editFile, listDir, glob, grep"));
     assert.ok(instructions.includes("// agent: run"));
     assert.ok(!instructions.includes("namespace git {"), "full declarations are left out");

@@ -1,5 +1,6 @@
 import { createAgentNamespace, type RunSubagent } from "./agent.js";
 import { createAskNamespace, type AskUser } from "./ask.js";
+import { createDiagnosticsNamespace } from "./diagnostics.js";
 import { createFsNamespace } from "./fs.js";
 import { createGitNamespace } from "./git.js";
 import { createShellNamespace } from "./shell.js";
@@ -32,6 +33,7 @@ export function buildNamespaces(opts: ToolRuntimeOptions): ToolNamespace[] {
       workspaceRoot: opts.workspaceRoot,
       ...(opts.getSignal ? { getSignal: opts.getSignal } : {}),
     }),
+    createDiagnosticsNamespace({ workspaceRoot: opts.workspaceRoot }),
     createWebNamespace({ ...(opts.getSignal ? { getSignal: opts.getSignal } : {}) }),
     createAskNamespace({ askUser: opts.askUser }),
     createAgentNamespace({

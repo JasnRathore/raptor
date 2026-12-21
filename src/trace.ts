@@ -226,6 +226,22 @@ export function formatToolTrace(event: ToolTraceEvent): ToolTrace {
       }
       break;
     }
+    case "diagnostics.run": {
+      text = "diagnostics";
+      if (event.ok && result !== null) {
+        const parts: string[] = [];
+        const pm = str(result, "packageManager");
+        if (pm !== undefined && pm.length > 0) parts.push(pm);
+        const pkg = asRecord(result?.["package"]);
+        const scripts = asRecord(pkg?.["scripts"]);
+        if (scripts !== null) {
+          const count = Object.keys(scripts).length;
+          parts.push(`${count} script${count === 1 ? "" : "s"}`);
+        }
+        stats = parts.join(" · ");
+      }
+      break;
+    }
     case "agent.run": {
       const prompt = str(args, "prompt") ?? "";
       text = `agent ${firstLine(prompt, 80)}`;

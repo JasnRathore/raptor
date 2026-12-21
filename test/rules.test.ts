@@ -253,6 +253,7 @@ describe("applyPermissions with rules", () => {
       fs: { readFile: make("fs.readFile"), writeFile: make("fs.writeFile"), editFile: make("fs.editFile"), listDir: make("fs.listDir"), grep: make("fs.grep"), glob: make("fs.glob") },
       shell: { run: make("shell.run") },
       git: { status: make("git.status"), diff: make("git.diff"), log: make("git.log") },
+      diagnostics: { run: make("diagnostics.run") },
     };
     const tools = applyPermissions(base, {
       getMode: () => mode,
@@ -407,5 +408,45 @@ describe("applyPermissions with rules", () => {
     assert.deepEqual(blocked.calls, []);
     await blocked.tools["git"]!["diff"]!({ path: "src/a.ts" });
     assert.deepEqual(blocked.calls, ["git.diff"]);
+  });
+
+  it("filters denied paths and package.json data from diagnostics.run", async () => {
+    const rules = set({ deny: ["read(.env*)", "read(package.json)", "read(AGENTS.md)"] });
+    const diagnostics = {
+      workspaceRoot: root,
+      platform: "win32",
+      arch: "x64",
+      node: "v20.0.0",
+      packageManager: "npm",
+      lockfiles: ["package-lock.json", "yarn.lock"],
+      package: { name: "demo", version: "1.0.0", scripts: { test: "vitest" }, dependencies: [], devDependencies: [] },
+      suggestedCommands: { test: "npm run test" },
+      configFiles: ["tsconfig.json", ".env.example"],
+      instructionsFiles: ["AGENTS.md", "CLAUDE.md"],
+      hasNodeModules: true,
+      gitRoot: null,
+      warnings: ["w"],
+    };
+    const h = harness("auto", rules, true, { "diagnostics.run": diagnostics });
+    const res = (await h.tools["diagnostics"]!["run"]!()) as Record<string, unknown>;
+    assert.deepEqual(res["lockfiles"], ["package-lock.json", "yarn.lock"]);
+    assert.deepEqual(res["configFiles"], ["tsconfig.json"]);
+    assert.deepEqual(res["instructionsFiles"], ["CLAUDE.md"]);
+    assert.equal(res["package"], null, "package.json data is withheld when reading it is denied");
+    assert.deepEqual(res["suggestedCommands"], {});
+    assert.equal(res["packageManager"], "npm", "the package manager can still come from a non-denied lockfile");
+    assert.equal(res["hasNodeModules"], true);
+    assert.equal(res["hiddenByRules"], 3);
+
+    // Without a lockfile the manager inferred from the denied package.json is dropped too.
+    const noLock = harness("auto", rules, true, { "diagnostics.run": { ...diagnostics, lockfiles: [] } });
+    const packageDeniedOnly = (await noLock.tools["diagnostics"]!["run"]!()) as Record<string, unknown>;
+    assert.equal(packageDeniedOnly["packageManager"], null);
+    assert.equal(packageDeniedOnly["hiddenByRules"], 3);
+
+    const untouched = harness("auto", set({ deny: ["read(secret/**)"] }), true, { "diagnostics.run": diagnostics });
+    const same = (await untouched.tools["diagnostics"]!["run"]!()) as Record<string, unknown>;
+    assert.equal("hiddenByRules" in same, false);
+    assert.deepEqual(same["package"], diagnostics.package);
   });
 });

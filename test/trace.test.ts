@@ -329,6 +329,56 @@ describe("formatToolTrace", () => {
     );
   });
 
+  it("formats diagnostics.run calls", () => {
+    assert.equal(
+      formatToolTrace({
+        name: "diagnostics.run",
+        args: {},
+        ok: true,
+        ms: 150,
+        result: {
+          packageManager: "pnpm",
+          package: { name: "demo", scripts: { test: "vitest", build: "tsc", lint: "eslint ." } },
+        },
+      }).text,
+      "diagnostics · pnpm · 3 scripts",
+    );
+    assert.equal(
+      formatToolTrace({
+        name: "diagnostics.run",
+        args: {},
+        ok: true,
+        ms: 4,
+        result: { packageManager: "yarn", package: null },
+      }).text,
+      "diagnostics · yarn",
+    );
+    assert.equal(
+      formatToolTrace({
+        name: "diagnostics.run",
+        args: {},
+        ok: true,
+        ms: 150,
+        result: { packageManager: null, package: null },
+      }).text,
+      "diagnostics · 150ms",
+    );
+    assert.equal(
+      formatToolTrace({ name: "diagnostics.run", args: {}, ok: true, ms: 2, result: { packageManager: null, package: null } }).text,
+      "diagnostics",
+    );
+    assert.equal(
+      formatToolTrace({
+        name: "diagnostics.run",
+        args: {},
+        ok: false,
+        ms: 2,
+        error: "diagnostics.run: boom",
+      }).text,
+      "diagnostics — diagnostics.run: boom",
+    );
+  });
+
   it("marks failed calls with the reason", () => {
     const trace = formatToolTrace({
       name: "fs.readFile",

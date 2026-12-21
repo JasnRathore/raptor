@@ -161,6 +161,50 @@ function filterResult(tool: string, result: unknown, rules: RuleSet): unknown {
     const hidden = r["entries"].length - kept.length;
     return hidden > 0 ? { ...r, entries: kept, hiddenByRules: hidden } : result;
   }
+  if (tool === "diagnostics.run") {
+    let hidden = 0;
+    const filterPaths = (value: unknown): unknown => {
+      if (!Array.isArray(value)) return value;
+      return value.filter((item) => {
+        if (typeof item === "string" && denied(item)) {
+          hidden++;
+          return false;
+        }
+        return true;
+      });
+    };
+    const lockfiles = filterPaths(r["lockfiles"]);
+    const configFiles = filterPaths(r["configFiles"]);
+    const instructionsFiles = filterPaths(r["instructionsFiles"]);
+    let pkg = r["package"];
+    let packageManager = r["packageManager"];
+    let suggestedCommands = r["suggestedCommands"];
+    if (denied("package.json")) {
+      if (pkg !== null && pkg !== undefined) hidden++;
+      pkg = null;
+      suggestedCommands = {};
+      const managers: Record<string, string> = {
+        "bun.lockb": "bun",
+        "bun.lock": "bun",
+        "pnpm-lock.yaml": "pnpm",
+        "yarn.lock": "yarn",
+        "package-lock.json": "npm",
+      };
+      const first = Array.isArray(lockfiles) && typeof lockfiles[0] === "string" ? lockfiles[0] : null;
+      packageManager = first !== null ? (managers[first] ?? null) : null;
+    }
+    if (hidden === 0) return result;
+    return {
+      ...r,
+      lockfiles,
+      configFiles,
+      instructionsFiles,
+      package: pkg,
+      packageManager,
+      suggestedCommands,
+      hiddenByRules: hidden,
+    };
+  }
   if (tool === "git.status") {
     let hidden = 0;
     const filterList = (value: unknown): unknown => {
