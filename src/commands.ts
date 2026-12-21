@@ -28,6 +28,7 @@ export const BUILTIN_COMMAND_NAMES: readonly string[] = [
   "rules",
   "undo",
   "redo",
+  "rewind",
   "compact",
   "context",
   "reload",

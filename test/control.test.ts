@@ -8,7 +8,8 @@ import { parseSession } from "../src/sessions.js";
 import { runShellCommand } from "../src/tools/shell.js";
 import { Ui } from "../src/ui.js";
 
-const tick = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 20));
+// Also yield to setImmediate, so the reader has flushed one line before the next is typed, even on a busy machine.
+const tick = (): Promise<void> => new Promise((resolve) => setTimeout(() => setImmediate(resolve), 50));
 
 function terminal(): { reader: LineReader; type: (s: string) => Promise<void> } {
   const input = new PassThrough() as PassThrough & { isTTY?: boolean; setRawMode?: (on: boolean) => void };

@@ -1,4 +1,5 @@
 import type { Completer } from "./completion.js";
+import { pickerLines, pickerStep } from "./picker.js";
 import readline from "node:readline";
 
 export interface LineReaderOptions {
@@ -49,6 +50,10 @@ export interface PromptReader {
    * stopping at the first one `accept` rejects so their order is kept.
    */
   takeQueued(accept: (line: string) => boolean): string[];
+  /** True when pick() can show a list (a real terminal). */
+  readonly canPick: boolean;
+  /** Choose one item with the arrow keys. Resolves its index, or null when cancelled. */
+  pick(title: string, items: readonly string[], selected?: number): Promise<number | null>;
   close(): void;
   /** History entries (oldest first, newlines as "\n") collected so far. Empty without a terminal. */
   getHistory(): string[];
@@ -190,7 +195,12 @@ export class LineReader implements PromptReader {
           Object.defineProperty(rl, TTY_WRITE_SYMBOL, {
             configurable: true,
             writable: true,
-            value: (s: string, key: { name?: string; shift?: boolean } | undefined) => {
+            value: (s: string, key: { name?: string; shift?: boolean; ctrl?: boolean } | undefined) => {
+              // An open list takes every key, so none of them reaches the input line.
+              if (this.picking !== null) {
+                this.picking(key?.ctrl === true && (key.name === "c" || key.name === "d") ? "cancel" : (key?.name ?? ""));
+                return;
+              }
               if (key?.name === "tab" && this.onTab(key.shift === true)) return;
               (original as (s: string, key: unknown) => void).call(rl, s, key);
             },
@@ -364,6 +374,44 @@ export class LineReader implements PromptReader {
     return taken;
   }
 
+  private picking: ((key: string) => void) | null = null;
+
+  get canPick(): boolean {
+    return this.rl !== null && this.outputIsTTY && TTY_WRITE_SYMBOL !== undefined;
+  }
+
+  pick(title: string, items: readonly string[], selected = 0): Promise<number | null> {
+    if (!this.canPick || this.closed || this.pending !== null || items.length === 0) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      let index = Math.max(0, Math.min(items.length - 1, selected));
+      let drawn = 0;
+      const erase = (): void => {
+        if (drawn > 0) this.output.write(`\x1b[${drawn}A\r\x1b[J`);
+        drawn = 0;
+      };
+      const draw = (): void => {
+        erase();
+        const lines = pickerLines(title, items, index, (this.output as NodeJS.WriteStream).columns ?? 80);
+        this.output.write(lines.join("\n") + "\n");
+        drawn = lines.length;
+      };
+      const finish = (choice: number | null): void => {
+        this.picking = null;
+        erase();
+        resolve(choice);
+      };
+      this.picking = (key) => {
+        if (key === "return" || key === "enter") finish(index);
+        else if (key === "escape" || key === "cancel") finish(null);
+        else {
+          index = pickerStep(index, key, items.length);
+          draw();
+        }
+      };
+      draw();
+    });
+  }
+
   /** What has been typed, but not submitted, while no question is waiting. */
   get typedAhead(): string {
     return this.pending === null ? (this.rl?.line ?? "") : "";
@@ -391,6 +439,7 @@ export class LineReader implements PromptReader {
 
   private finish(): void {
     if (this.closed) return;
+    this.picking?.("cancel");
     if (!this.terminal && this.buffer.length > 0) {
       const last = this.buffer.replace(/\r$/, "");
       this.buffer = "";
@@ -450,7 +499,7 @@ export class LineReader implements PromptReader {
     const rl = this.rl;
     // A message typed ahead is for Claude: it never answers an approval or another question.
     const kind = opts.kind ?? "main";
-    const gate = kind === "approval" || kind === "write-approval" || kind === "ask";
+    const gate = kind === "approval" || kind === "write-approval" || kind === "ask" || kind === "confirm";
     const queuedLine = gate ? undefined : this.queued.shift();
     if (queuedLine !== undefined) {
       // Echo a queued line (e.g. pasted ahead of time) as if it had been typed.

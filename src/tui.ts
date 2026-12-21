@@ -37,6 +37,7 @@ import {
   type TextChunk,
 } from "@opentui/core";
 import type { PromptKind, PromptReader, QuestionOptions } from "./input.js";
+import { pickerLines, pickerStep } from "./picker.js";
 import { InputHistory, SPINNER_FRAMES, maskText, parseAnsi, stripAnsi, truncateText, type AnsiColor, type AnsiRun } from "./tui-core.js";
 import { Ui, formatPlanLabel, type BannerInfo, type SpinnerOptions, type UiChrome, type UiOptions } from "./ui.js";
 
@@ -520,6 +521,7 @@ interface TuiContext {
   blurInputs(): void;
   showModal(kind: PromptKind, prompt: string, masked: boolean): void;
   hideModal(): void;
+  showPicker(title: string, body: string): void;
   setSecretText(text: string): void;
   setComposerText(text: string): void;
   clearComposer(): void;
@@ -642,6 +644,33 @@ export class TuiReader implements PromptReader {
     }
   }
 
+  private picking: ((key: string) => void) | null = null;
+  readonly canPick = true;
+
+  pick(title: string, items: readonly string[], selected = 0): Promise<number | null> {
+    if (this.closed || this.modal !== null || this.picking !== null || items.length === 0) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      let index = Math.max(0, Math.min(items.length - 1, selected));
+      const draw = (): void => {
+        const [head = "", ...rest] = pickerLines(title, items, index, this.ctx.renderer.width - 4);
+        this.ctx.showPicker(head, rest.join("\n"));
+      };
+      this.picking = (key) => {
+        if (key === "up" || key === "down" || key === "pageup" || key === "pagedown") {
+          index = pickerStep(index, key, items.length);
+          draw();
+          return;
+        }
+        if (key !== "return" && key !== "kpenter" && key !== "escape" && key !== "cancel") return;
+        this.picking = null;
+        this.ctx.hideModal();
+        resolve(key === "return" || key === "kpenter" ? index : null);
+      };
+      this.ctx.blurInputs();
+      draw();
+    });
+  }
+
   takeQueued(accept: (line: string) => boolean): string[] {
     const taken: string[] = [];
     while (this.queue.length > 0 && accept(this.queue[0] as string)) taken.push(this.queue.shift() as string);
@@ -650,6 +679,7 @@ export class TuiReader implements PromptReader {
 
   close(): void {
     if (this.closed) return;
+    this.picking?.("cancel");
     this.closed = true;
     this.history.reset();
     this.queue.length = 0;
@@ -748,6 +778,13 @@ export class TuiReader implements PromptReader {
     const ctrl = key.ctrl === true;
     const meta = key.meta === true;
     const shift = key.shift === true;
+
+    if (this.picking !== null) {
+      key.preventDefault();
+      key.stopPropagation();
+      this.picking(ctrl && (name === "c" || name === "d") ? "cancel" : name);
+      return;
+    }
 
     // Ctrl+C: clear the active input first, then interrupt or close.
     if (ctrl && !meta && (name === "c" || key.sequence === "\x03")) {
@@ -1183,6 +1220,16 @@ export function createTuiApp(renderer: CliRenderer, options: TuiAppOptions = {})
           ? "Enter submit · Esc cancel"
           : "Enter submit · Ctrl+C clears, then interrupts";
       ui.setHint(hint);
+      renderer.requestRender();
+    },
+    showPicker: (title, body) => {
+      modalVisible = true;
+      modalBox.title = " choose ";
+      modalLabel.content = styled([chunk(title + "\n" + body, { fg: THEME.text })]);
+      const children = modalRow.getChildren();
+      if (children.includes(modalInput)) modalRow.remove(modalInput);
+      if (children.includes(modalSecret)) modalRow.remove(modalSecret);
+      if (!root.getChildren().includes(modalBox)) root.add(modalBox, root.getChildren().indexOf(footer));
       renderer.requestRender();
     },
     hideModal: () => {

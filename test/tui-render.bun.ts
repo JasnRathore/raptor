@@ -540,3 +540,32 @@ test("Tab completes in the composer and Shift+Tab cycles the mode", async () => 
     await h.close();
   }
 });
+
+test("an arrow-key list opens, moves, chooses and cancels", async () => {
+  const h = await makeHarness();
+  try {
+    const { app, setup } = h;
+    const chosen = app.reader.pick("Model", ["alpha", "beta", "gamma"]);
+    let frame = await h.frame();
+    assert.match(frame, /› alpha/);
+    assert.match(frame, /gamma/);
+    setup.mockInput.pressArrow("down");
+    assert.match(await h.frame(), /› beta/);
+    setup.mockInput.pressEnter();
+    assert.equal(await chosen, 1);
+    assert.doesNotMatch(await h.frame(), /gamma/);
+
+    const cancelled = app.reader.pick("Model", ["alpha", "beta"]);
+    await setup.flush();
+    setup.mockInput.pressEscape();
+    assert.equal(await cancelled, null);
+
+    // The composer works again afterwards.
+    const main = app.reader.question("› ", { kind: "main" });
+    await setup.mockInput.typeText("typed");
+    setup.mockInput.pressEnter();
+    assert.equal(await main, "typed");
+  } finally {
+    await h.close();
+  }
+});

@@ -26,6 +26,8 @@ export interface SessionState {
   effort?: string;
   /** Hash of the project instructions the conversation was last told about; absent when it was told none. */
   project?: string;
+  /** Set after /rewind, until a reply arrives on the new branch. */
+  rewound?: boolean;
   /** Characters sent and received in the current conversation, for the context estimate. */
   contextChars?: number;
 }
@@ -41,6 +43,8 @@ export type SessionEvent =
   /** The one-line trace of a host tool call, as it was shown. */
   | { type: "tool"; ok: boolean; text: string; diff?: string[] }
   | { type: "new" }
+  /** /rewind: the last `dropped` exchanges no longer belong to the conversation. */
+  | { type: "rewind"; dropped: number }
   | { type: "compact"; summaryChars: number }
   | ({ type: "state" } & SessionState);
 
@@ -57,7 +61,7 @@ export type HistoryItem =
   | { kind: "exec"; code: string }
   | { kind: "tool"; ok: boolean; text: string; diff?: string[] }
   | { kind: "result"; ok: boolean; ms: number; output: string }
-  | { kind: "break"; reason: "new" | "compact" };
+  | { kind: "break"; reason: "new" | "compact" | "rewind" };
 
 export interface ParsedSession {
   /** Everything recorded, across /new and /compact. */
@@ -141,6 +145,7 @@ function parseState(raw: Record<string, unknown>): SessionState | null {
     model: str(raw["model"]) ?? "",
     pending,
     carryOver: nonEmpty(raw["carryOver"]),
+    ...(raw["rewound"] === true ? { rewound: true } : {}),
     ...(nonEmpty(raw["mode"]) !== null ? { mode: nonEmpty(raw["mode"]) as string } : {}),
     ...(nonEmpty(raw["effort"]) !== null ? { effort: nonEmpty(raw["effort"]) as string } : {}),
     ...(nonEmpty(raw["project"]) !== null ? { project: nonEmpty(raw["project"]) as string } : {}),
@@ -236,6 +241,12 @@ export function parseSession(text: string): ParsedSession {
         history.push({ kind: "break", reason: ev["type"] === "compact" ? "compact" : "new" });
         exchanges = [];
         break;
+      case "rewind": {
+        const dropped = typeof ev["dropped"] === "number" ? ev["dropped"] : 0;
+        exchanges = exchanges.slice(0, Math.max(0, exchanges.length - dropped));
+        history.push({ kind: "break", reason: "rewind" });
+        break;
+      }
       case "state": {
         const parsed = parseState(ev);
         if (parsed !== null) state = parsed;

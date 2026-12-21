@@ -394,6 +394,7 @@ export class Ui {
     this.status(`    ${c.bold("/compact")}    summarise this conversation and continue in a fresh one (frees context)`);
     this.status(`    ${c.bold("/context")}    show the estimated context size and when it auto-compacts`);
     this.status(`    ${c.bold("/rules")} ${c.dim("[reload]")} show the allow/ask/deny permission rules (re-read them with reload)`);
+    this.status(`    ${c.bold("/rewind")}     go back to before an earlier message, optionally restoring the files too`);
     this.status(`    ${c.bold("/undo")}       restore the workspace to the state before the last change`);
     this.status(`    ${c.bold("/redo")}       re-apply a change that was undone`);
     this.status(`    ${c.bold("/model")} ${c.dim("[id]")} switch the claude.ai model (no id lists the models on your plan)`);
@@ -529,7 +530,7 @@ export class Ui {
           break;
         }
         case "break":
-          this.status(this.c.dim(item.reason === "new" ? "── new conversation ──" : "── conversation compacted ──"));
+          this.status(this.c.dim(item.reason === "new" ? "── new conversation ──" : item.reason === "rewind" ? "── rewound ──" : "── conversation compacted ──"));
           break;
       }
     }

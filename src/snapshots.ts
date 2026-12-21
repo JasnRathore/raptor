@@ -226,6 +226,30 @@ export class SnapshotStore {
     return this.state.snapshots.length;
   }
 
+  /** Id of the snapshot the workspace currently corresponds to, for restore(). */
+  get currentSeq(): number | null {
+    return this.state.snapshots[this.state.cursor]?.seq ?? null;
+  }
+
+  /** Put the workspace back to a given snapshot. The state before restoring stays reachable with redo(). */
+  async restore(seq: number): Promise<SnapshotResult> {
+    if (!this.available) return { ok: false, message: "Restore is unavailable: " + (this.unavailableReason ?? "unknown error") };
+    const captured = await this.captureDetailed("before rewind");
+    if (!captured.ok) return { ok: false, message: "Could not snapshot the workspace first: " + (captured.message ?? "unknown error") };
+    const index = this.state.snapshots.findIndex((s) => s.seq === seq);
+    const target = index < 0 ? null : await this.loadManifest(seq);
+    if (target === null) return { ok: false, message: "That snapshot is no longer stored." };
+    try {
+      const counts = await this.restoreManifest(target);
+      this.state.cursor = index;
+      this.statCache.clear();
+      await this.saveState();
+      return { ok: true, ...counts, remainingUndo: index, remainingRedo: this.state.snapshots.length - 1 - index };
+    } catch (err) {
+      return { ok: false, message: "Restore failed: " + (err instanceof Error ? err.message : String(err)) };
+    }
+  }
+
   /** Index of the snapshot the workspace currently corresponds to (-1 when none). */
   get cursor(): number {
     return this.state.cursor;

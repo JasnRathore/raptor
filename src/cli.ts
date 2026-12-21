@@ -56,6 +56,8 @@ import {
   type ConfigPaths,
   type ResolvedCredential,
 } from "./config.js";
+import { formatDuration } from "./format.js";
+import { MAX_LIMIT_WAIT_MS, limitResetAt } from "./limits.js";
 import { LineReader, canSteer, stripLineContinuation, type PromptReader } from "./input.js";
 import { ensureTuiRuntime } from "./tui-runtime.js";
 import type { TuiApp } from "./tui.js";
@@ -935,6 +937,9 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       }
     };
 
+    /** True from a /rewind until the next reply: the saved parent message wins over claude.ai's newest one. */
+    let rewound = false;
+
     /** Characters sent and received in the current conversation; the basis of the context estimate. */
     let contextChars = 0;
 
@@ -957,11 +962,13 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         effort: toldEffort,
         project: toldProject,
         contextChars,
+        ...(rewound ? { rewound: true } : {}),
       });
     };
     /** Make a saved session the active one: reattach to its claude.ai conversation when it still exists, otherwise carry its exchanges over as a summary. */
     const attachSession = async (loaded: LoadedSession, restoreModel: boolean): Promise<void> => {
       const leavingId = conversationId;
+      checkpoints = [];
       const state = loaded.parsed.state;
       shellNotes = [];
       exchanges = loaded.parsed.exchanges.slice(-20);
@@ -982,7 +989,8 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
           try {
             const uuid = await client.latestAssistantMessageUuid(account.orgId, state.conversationId);
             conversationId = state.conversationId;
-            lastMessageUuid = uuid ?? state.lastMessageUuid;
+            rewound = state.rewound === true;
+            lastMessageUuid = rewound ? state.lastMessageUuid : (uuid ?? state.lastMessageUuid);
             reattached = true;
           } catch (err) {
             why = errorText(err);
@@ -1168,6 +1176,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
           try {
             const result = await attemptOnce();
             anyCompletedThisTurn = true;
+            rewound = false;
             contextChars += req.prompt.length + result.text.length;
             for (const attachment of req.attachments ?? []) contextChars += attachment.extracted_content.length;
             if (result.messageUuid !== null && result.messageUuid.length > 0) {
@@ -1319,6 +1328,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         return false;
       }
       client = next;
+      checkpoints = [];
       return true;
     };
 
@@ -1399,6 +1409,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       persistRotation(next.cookieHeader);
       if (!account.models.some((m) => m.id === activeModel)) activeModel = pickDefaultModel(account.models) ?? DEFAULT_MODEL;
       carryOver = handoff ?? carryOver;
+      checkpoints = [];
       conversationId = null;
       lastMessageUuid = null;
       contextChars = 0;
@@ -1417,6 +1428,17 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
     const handleAccountCommand = async (arg: string): Promise<void> => {
       const [subRaw = "", nameArg = ""] = arg.split(/\s+/).filter((p) => p.length > 0);
       const sub = subRaw.toLowerCase();
+      if (sub === "" && reader !== null && reader.canPick) {
+        const names = ["default", ...(await accountEntries()).map((e) => e.name)];
+        if (names.length > 1) {
+          const current = Math.max(0, names.indexOf(activeAccountName ?? "default"));
+          const labels = names.map((n, i) => n + (i === current ? "  (current · " + account.email + ")" : ""));
+          const choice = await reader.pick("Account", labels, current);
+          const chosen = choice === null || choice === current ? undefined : names[choice];
+          if (chosen !== undefined) await switchAccount(chosen);
+          return;
+        }
+      }
       if (sub === "" || sub === "list") {
         const entries = await accountEntries();
         ui.printInfo("Current: " + (activeAccountName ?? "default") + " · " + account.email + " · " + account.plan, { force: true });
@@ -1525,6 +1547,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         ui.printWarning("Interrupted. The conversation was not compacted.");
         return false;
       }
+      checkpoints = [];
       const summary =
         written !== null ? buildCompactionSummary(written, [...store.keys()]) : buildCarryOverSummary(exchanges);
       if (summary === null) {
@@ -1557,6 +1580,95 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       await compactConversation(true);
     };
 
+    /** Conversation and file state before each message of this run, for /rewind. */
+    interface Checkpoint {
+      text: string;
+      conversationId: string | null;
+      lastMessageUuid: string | null;
+      exchanges: ConversationExchange[];
+      pendingExec: ExecOutcome[];
+      carryOver: string | null;
+      contextChars: number;
+      told: { mode: PermissionMode; effort: EffortLevel; project: string };
+      snapshot: number | null;
+    }
+    /** Cleared whenever the session moves to another conversation. */
+    let checkpoints: Checkpoint[] = [];
+
+    const rewind = async (arg: string): Promise<void> => {
+      if (reader === null || checkpoints.length === 0) {
+        ui.printInfo("Nothing to rewind: there are no earlier messages in this conversation from this run.", { force: true });
+        return;
+      }
+      const newestFirst = [...checkpoints].reverse();
+      const labels = newestFirst.map((c) => clipText(c.text.replace(/\s+/g, " "), 100));
+      let choice: number | null;
+      if (/^\d+$/.test(arg)) choice = Number(arg) - 1;
+      else if (reader.canPick) choice = await reader.pick("Rewind to just before which message?", labels);
+      else {
+        labels.forEach((label, i) => ui.printInfo(i + 1 + ". " + label, { force: true }));
+        ui.printInfo("/rewind <number> goes back to just before that message.", { force: true });
+        return;
+      }
+      if (choice === null) return;
+      const target = newestFirst[choice];
+      if (target === undefined) {
+        ui.printError("There is no message " + (choice + 1) + ". /rewind lists them.");
+        return;
+      }
+      let restoreFiles = false;
+      if (snapshots !== null && target.snapshot !== null && target.snapshot !== snapshots.currentSeq) {
+        const answer = await reader.question("  Also put the files back as they were then? y/N › ", { remember: false, kind: "confirm" });
+        restoreFiles = answer !== null && /^y(es)?$/i.test(answer.trim());
+      }
+      const dropped = Math.max(0, exchanges.length - target.exchanges.length);
+      const abandoned = target.conversationId === null ? conversationId : null;
+      conversationId = target.conversationId;
+      lastMessageUuid = target.lastMessageUuid;
+      exchanges = [...target.exchanges];
+      pendingExec = [...target.pendingExec];
+      carryOver = target.carryOver;
+      contextChars = target.contextChars;
+      ({ mode: toldMode, effort: toldEffort, project: toldProject } = target.told);
+      shellNotes = [];
+      checkpoints = checkpoints.slice(0, checkpoints.indexOf(target));
+      rewound = true;
+      sessionLog({ type: "rewind", dropped });
+      saveState();
+      ui.updateChrome({ contextPercent: contextPercent() });
+      if (restoreFiles && snapshots !== null && target.snapshot !== null) {
+        ui.printInfo(formatSnapshotChange("Restored the files", await snapshots.restore(target.snapshot)), { force: true });
+      }
+      await deleteRunConversation(abandoned, "rewound");
+      ui.printInfo("Rewound to before: " + clipText(target.text.replace(/\s+/g, " "), 200), { force: true });
+    };
+
+    /** Count down to a usage-limit reset on this account. False when interrupted. */
+    const waitForReset = async (resetAt: number): Promise<boolean> => {
+      const abort = new AbortController();
+      controller = abort;
+      const delay = Math.max(0, resetAt - Date.now()) + 5_000;
+      const deadline = Date.now() + delay;
+      const clock = new Date(resetAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      ui.printInfo("Usage limit reached. Waiting until it resets at " + clock + ", then carrying on. Esc cancels.", { force: true });
+      ui.startSpinner("Waiting for the limit to reset", {
+        detail: () => formatDuration(Math.max(0, deadline - Date.now())),
+        hint: "Esc to cancel",
+        hintDelaySeconds: 0,
+        showElapsed: false,
+      });
+      try {
+        await abortableSleep(delay, abort.signal);
+        return true;
+      } catch {
+        ui.printInfo("Stopped waiting. Send a message to try again.", { force: true });
+        return false;
+      } finally {
+        controller = null;
+        ui.stopSpinner();
+      }
+    };
+
     /** Run one user message; on an auth failure in interactive mode, sign in again and retry once. */
     const sendUserMessage = async (text: string, attachmentPaths: string[] = []): Promise<TurnSummary | null> => {
       lastTurnError = null;
@@ -1565,10 +1677,32 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       if (snapshots !== null) await snapshots.capture("before message");
       try {
         await autoCompactIfNeeded();
+        if (interactive) {
+          checkpoints.push({
+            text,
+            conversationId,
+            lastMessageUuid,
+            exchanges: [...exchanges],
+            pendingExec: [...pendingExec],
+            carryOver,
+            contextChars,
+            told: { mode: toldMode, effort: toldEffort, project: toldProject },
+            snapshot: snapshots?.currentSeq ?? null,
+          });
+        }
         const first = await handleMessage(text, attachmentPaths);
         if (first === null && isAuthError(lastTurnError) && reader !== null && !quitRequested) {
           if (await relogin()) return await handleMessage(text, attachmentPaths);
         }
+        const resetAt = first === null && interactive ? limitResetAt(lastTurnError, lastUsage) : null;
+        if (resetAt !== null && resetAt - Date.now() <= MAX_LIMIT_WAIT_MS && reader !== null && !quitRequested) {
+          if (!(await waitForReset(resetAt))) return null;
+          // Once claude.ai has accepted part of the task, continue it rather than asking again.
+          return anyCompletedThisTurn
+            ? await handleMessage("Continue from where you left off.")
+            : await handleMessage(text, attachmentPaths);
+        }
+        if (resetAt !== null) ui.printInfo("The usage limit resets " + new Date(resetAt).toLocaleString() + ".", { force: true });
         if (
           first === null &&
           lastTurnError instanceof ClaudeWebError &&
@@ -1912,6 +2046,17 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       ui.printInfo(`Model set to ${activeModel}.`, { force: true });
     };
 
+    /** Arrow-key list for /model and /models. False when there is nothing to show one with. */
+    const pickModel = async (): Promise<boolean> => {
+      const models = account.models;
+      if (reader === null || !reader.canPick || models.length === 0) return false;
+      const current = models.findIndex((m) => m.id === activeModel);
+      const choice = await reader.pick("Model", models.map((m, i) => m.id + "  " + m.name + (i === current ? "  (current)" : "")), current);
+      const chosen = choice === null ? undefined : models[choice];
+      if (chosen !== undefined && chosen.id !== activeModel) handleModelCommand(chosen.id);
+      return true;
+    };
+
     /** `!command` output waiting to go to Claude with the next message. */
     let shellNotes: string[] = [];
 
@@ -2112,6 +2257,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
               case "new":
               case "clear": {
                 const previousConversation = conversationId;
+                checkpoints = [];
                 shellNotes = [];
                 const summary = buildCarryOverSummary(exchanges);
                 carryOver = summary;
@@ -2138,7 +2284,11 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
                 await sendUserMessage("Continue from where you left off.");
                 break;
               }
+              case "rewind":
+                await rewind(arg);
+                break;
               case "model":
+                if (arg.length === 0 && (await pickModel())) break;
                 handleModelCommand(arg);
                 break;
               case "diff":
@@ -2214,6 +2364,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
                 handleAttachmentsCommand(arg);
                 break;
               case "models":
+                if (arg.length === 0 && (await pickModel())) break;
                 handleModelsCommand(arg);
                 break;
               case "mode":
@@ -2245,11 +2396,23 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
                   ui.printInfo("Session recording is off (--no-session).", { force: true });
                   break;
                 }
-                if (arg.length === 0) {
+                let ref = arg;
+                if (ref.length === 0 && reader.canPick) {
+                  const list = await sessions.list();
+                  const now = Date.now();
+                  const choice = await reader.pick("Resume which session?", list.map((s, i) => formatSessionLine(s, i + 1, now, writer?.id).trim()));
+                  const picked = choice === null ? undefined : list[choice];
+                  if (picked === undefined) {
+                    if (list.length === 0) ui.printInfo("No earlier sessions for this workspace.", { force: true });
+                    break;
+                  }
+                  ref = picked.id;
+                }
+                if (ref.length === 0) {
                   ui.printError("Usage: /resume <number or id>. /sessions lists them.");
                   break;
                 }
-                const found = await sessions.find(arg);
+                const found = await sessions.find(ref);
                 if ("error" in found) {
                   ui.printError(found.error);
                   break;
