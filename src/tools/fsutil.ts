@@ -79,7 +79,7 @@ export function planEdit(raw: string, oldString: string, newString: string, repl
  * write when the rename is refused (for example a file another program holds
  * open on Windows).
  */
-export async function writeFileAtomic(target: string, content: string): Promise<void> {
+export async function writeFileAtomic(target: string, content: string | Uint8Array): Promise<void> {
   const dir = path.dirname(target);
   const tmp = path.join(dir, "." + path.basename(target) + "." + process.pid + "." + Date.now().toString(36) + ".tmp");
   let mode: number | undefined;

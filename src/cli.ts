@@ -8,6 +8,7 @@ import { MODE_NAMES, applyPermissions, describeMode, modeNotice, modeRule, parse
 import { EFFORT_LEVELS, effortGuidance, effortNote, effortNotice, parseEffort, type EffortLevel } from "./effort.js";
 import { describeProject, loadProjectInstructions, projectNotice, type ProjectInstructions } from "./project-instructions.js";
 import { evaluateShell, formatRules, loadRules, type RuleSet } from "./rules.js";
+import { formatSnapshotChange, SnapshotStore } from "./snapshots.js";
 import {
   ClaudeWebClient,
   ClaudeWebError,
@@ -468,6 +469,8 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
     const initialRules = await loadRules(workspaceRoot, paths.home);
     let rules: RuleSet = initialRules.rules;
     let ruleFiles: string[] = initialRules.files;
+    /** Workspace snapshots for /undo and /redo (interactive sessions only). */
+    const snapshots: SnapshotStore | null = interactive ? await SnapshotStore.open({ workspaceRoot, home: paths.home }) : null;
 
     const approver = createShellApprover({
       autoApprove: () => mode === "auto",
@@ -986,12 +989,30 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
     /** Run one user message; on an auth failure in interactive mode, sign in again and retry once. */
     const sendUserMessage = async (text: string): Promise<TurnSummary | null> => {
       lastTurnError = null;
-      await autoCompactIfNeeded();
-      const first = await handleMessage(text);
-      if (first === null && isAuthError(lastTurnError) && reader !== null && !quitRequested) {
-        if (await relogin()) return handleMessage(text);
+      // Record the workspace before and after the turn so /undo can step back
+      // whatever changed (file tools and shell commands alike).
+      if (snapshots !== null) await snapshots.capture("before message");
+      try {
+        await autoCompactIfNeeded();
+        const first = await handleMessage(text);
+        if (first === null && isAuthError(lastTurnError) && reader !== null && !quitRequested) {
+          if (await relogin()) return await handleMessage(text);
+        }
+        return first;
+      } finally {
+        if (snapshots !== null) await snapshots.capture("after message");
       }
-      return first;
+    };
+
+    const handleSnapshotsCommand = async (which: "undo" | "redo"): Promise<void> => {
+      if (snapshots === null) {
+        ui.printInfo("/" + which + " is only available in interactive sessions.", { force: true });
+        return;
+      }
+      const result = which === "undo" ? await snapshots.undo() : await snapshots.redo();
+      ui.printInfo(formatSnapshotChange(which === "undo" ? "Undid the last change" : "Redid the last undone change", result), {
+        force: true,
+      });
     };
 
     const handleRulesCommand = async (arg: string): Promise<void> => {
@@ -1332,6 +1353,14 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
               }
               case "rules":
                 await handleRulesCommand(arg);
+                break;
+              case "undo":
+              case "redo":
+                if (arg.length > 0) {
+                  ui.printWarning("Usage: /" + name);
+                  break;
+                }
+                await handleSnapshotsCommand(name);
                 break;
               case "compact":
                 await compactConversation(false);

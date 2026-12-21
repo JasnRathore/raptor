@@ -303,6 +303,8 @@ export class Ui {
     this.status(`    ${c.bold("/compact")}    summarise this conversation and continue in a fresh one (frees context)`);
     this.status(`    ${c.bold("/context")}    show the estimated context size and when it auto-compacts`);
     this.status(`    ${c.bold("/rules")} ${c.dim("[reload]")} show the allow/ask/deny permission rules (re-read them with reload)`);
+    this.status(`    ${c.bold("/undo")}       restore the workspace to the state before the last change`);
+    this.status(`    ${c.bold("/redo")}       re-apply a change that was undone`);
     this.status(`    ${c.bold("/model")} ${c.dim("[id]")} switch the claude.ai model (no id lists the models on your plan)`);
     this.status(`    ${c.bold("/diff")}       show workspace changes (git diff --stat) and how to undo them`);
     this.status(`    ${c.bold("/usage")}      show the claude.ai usage snapshot from the last reply`);
