@@ -1,4 +1,5 @@
 import type { HistoryItem } from "./sessions.js";
+import { MarkdownStream, renderMarkdown } from "./markdown.js";
 import { stripAnsi } from "./tui-core.js";
 import { createColors } from "picocolors";
 import { formatDuration } from "./format.js";
@@ -131,6 +132,7 @@ export class Ui {
   /** Bumped whenever the spinner is stopped or suspended, invalidating older resume callbacks. */
   private spinnerEpoch = 0;
   private outAtLineStart = true;
+  private markdown: MarkdownStream | null = null;
   private errAtLineStart = true;
 
   constructor(opts: UiOptions = {}) {
@@ -151,13 +153,41 @@ export class Ui {
   /** Write streamed assistant text verbatim to the answer stream. */
   writeText(delta: string): void {
     if (delta.length === 0) return;
+    // Formatting is for a terminal only: piped answers stay exactly as Claude wrote them.
+    if (this.styleAnswers) {
+      this.markdown ??= new MarkdownStream(this.c, (this.out as { columns?: number }).columns);
+      this.emit(this.markdown.push(delta));
+    } else {
+      this.emit(delta);
+    }
+  }
+
+  private get styleAnswers(): boolean {
+    return this.c.isColorSupported && Boolean((this.out as { isTTY?: boolean }).isTTY);
+  }
+
+  private emit(text: string): void {
+    if (text.length === 0) return;
     this.stopSpinner();
-    this.out.write(delta);
-    this.outAtLineStart = delta.endsWith("\n");
+    this.out.write(text);
+    this.outAtLineStart = text.endsWith("\n");
+  }
+
+  /** Print text the Markdown renderer is still holding, before anything else is written. */
+  private flushMarkdown(): void {
+    const rest = this.markdown?.flush();
+    this.markdown = null;
+    if (rest) this.emit(rest);
+  }
+
+  /** An earlier reply, shown again when a session is resumed. */
+  printReply(text: string): void {
+    this.status(this.c.isColorSupported ? renderMarkdown(text, this.c, (this.err as { columns?: number }).columns) : text);
   }
 
   /** Make sure the answer stream ends on a fresh line. */
   ensureNewline(): void {
+    this.flushMarkdown();
     if (!this.outAtLineStart) {
       this.out.write("\n");
       this.outAtLineStart = true;
@@ -171,6 +201,7 @@ export class Ui {
    * re-rendered underneath.
    */
   protected status(text = ""): void {
+    this.flushMarkdown();
     const spinnerWasActive = this.spinnerActive && !this.spinnerSuspended;
     if (spinnerWasActive) {
       if (this.spinnerTimer !== undefined) clearInterval(this.spinnerTimer);
@@ -383,6 +414,11 @@ export class Ui {
     const { c } = this;
     const body = trace.ok ? trace.text : c.red(`✗ ${trace.text}`);
     this.status(`${c.dim("  │ ")}${body}`);
+    for (const raw of trace.diff ?? []) {
+      const line = safeText(raw);
+      const color = line.startsWith("+") ? c.green : line.startsWith("-") ? c.red : c.dim;
+      this.status(`${c.dim("  │   ")}${color(line)}`);
+    }
   }
 
   printExecResult(result: ExecResult): void {
@@ -438,13 +474,13 @@ export class Ui {
           );
           break;
         case "assistant":
-          this.status(safeText(item.text));
+          this.printReply(safeText(item.text));
           break;
         case "exec":
           this.printExec(safeText(item.code));
           break;
         case "tool":
-          this.printToolTrace({ ok: item.ok, text: safeText(item.text) });
+          this.printToolTrace({ ok: item.ok, text: safeText(item.text), ...(item.diff ? { diff: item.diff } : {}) });
           break;
         case "result": {
           const output = safeText(item.output);

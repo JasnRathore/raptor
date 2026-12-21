@@ -39,7 +39,7 @@ export type SessionEvent =
   /** Prose from one model reply, saved as it ends so interrupted turns keep their text. */
   | { type: "assistant"; text: string }
   /** The one-line trace of a host tool call, as it was shown. */
-  | { type: "tool"; ok: boolean; text: string }
+  | { type: "tool"; ok: boolean; text: string; diff?: string[] }
   | { type: "new" }
   | { type: "compact"; summaryChars: number }
   | ({ type: "state" } & SessionState);
@@ -55,7 +55,7 @@ export interface SessionHeader {
 export type HistoryItem =
   | { kind: "user" | "assistant"; text: string }
   | { kind: "exec"; code: string }
-  | { kind: "tool"; ok: boolean; text: string }
+  | { kind: "tool"; ok: boolean; text: string; diff?: string[] }
   | { kind: "result"; ok: boolean; ms: number; output: string }
   | { kind: "break"; reason: "new" | "compact" };
 
@@ -217,7 +217,8 @@ export function parseSession(text: string): ParsedSession {
         break;
       case "tool": {
         const t = str(ev["text"]);
-        if (t !== null) history.push({ kind: "tool", ok: ev["ok"] !== false, text: t });
+        const diff = Array.isArray(ev["diff"]) ? ev["diff"].filter((l): l is string => typeof l === "string") : [];
+        if (t !== null) history.push({ kind: "tool", ok: ev["ok"] !== false, text: t, ...(diff.length > 0 ? { diff } : {}) });
         break;
       }
       case "exec_result":

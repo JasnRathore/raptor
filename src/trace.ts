@@ -14,6 +14,41 @@ export interface ToolTrace {
   ok: boolean;
   /** One-line human summary, e.g. `edit src/parse.ts +3 −1 · 12ms`. */
   text: string;
+  /** Changed lines of an edit, each starting with "+", "-" or " ". */
+  diff?: string[];
+}
+
+const DIFF_MAX_LINES = 16;
+const DIFF_MAX_WIDTH = 160;
+
+/** The changed lines of an edit with one line of context, capped for the screen. */
+export function diffLines(oldText: string, newText: string): string[] {
+  const a = splitLines(oldText);
+  const b = splitLines(newText);
+  if (a.length * b.length > 250_000) return [];
+  // lcs[i][j]: length of the common subsequence of a[i..] and b[j..].
+  const lcs = Array.from({ length: a.length + 1 }, () => new Uint32Array(b.length + 1));
+  for (let i = a.length - 1; i >= 0; i--) {
+    for (let j = b.length - 1; j >= 0; j--) {
+      lcs[i]![j] = a[i] === b[j] ? lcs[i + 1]![j + 1]! + 1 : Math.max(lcs[i + 1]![j]!, lcs[i]![j + 1]!);
+    }
+  }
+  const all: string[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < a.length || j < b.length) {
+    if (i < a.length && j < b.length && a[i] === b[j]) {
+      all.push(" " + a[i]);
+      i++;
+      j++;
+    } else if (i < a.length && (j >= b.length || lcs[i + 1]![j]! >= lcs[i]![j + 1]!)) all.push("-" + a[i++]);
+    else all.push("+" + b[j++]);
+  }
+  const changed = (line: string | undefined): boolean => line !== undefined && line[0] !== " ";
+  const shown = all.filter((line, k) => changed(line) || changed(all[k - 1]) || changed(all[k + 1]));
+  const out = shown.slice(0, DIFF_MAX_LINES).map((line) => (line.length > DIFF_MAX_WIDTH ? line.slice(0, DIFF_MAX_WIDTH - 1) + "…" : line));
+  if (shown.length > DIFF_MAX_LINES) out.push(` … +${shown.length - DIFF_MAX_LINES} more lines`);
+  return out;
 }
 
 type Rec = Record<string, unknown>;
@@ -267,6 +302,13 @@ export function formatToolTrace(event: ToolTraceEvent): ToolTrace {
     // Failure and shell stats are already decided above; file tools just get the duration.
     const reason = event.error !== undefined && event.error.length > 0 ? firstLine(event.error, 120) : "";
     return { ok: false, text: reason.length > 0 ? `${text} — ${reason}` : text };
+  }
+
+  if (event.name === "fs.editFile") {
+    const diff = diffLines(str(args, "oldString") ?? "", str(args, "newString") ?? "");
+    if (diff.length > 0) {
+      return { ok: true, text: event.ms >= 100 ? `${text} · ${formatDuration(event.ms)}` : text, diff };
+    }
   }
 
   if (stats.length > 0) return { ok: true, text: `${text} · ${stats}` };

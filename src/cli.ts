@@ -752,7 +752,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
                   turnTouchedFiles = true;
                 }
                 const trace = formatToolTrace(event);
-                sessionLog({ type: "tool", ok: trace.ok, text: clipText(trace.text, 300) });
+                sessionLog({ type: "tool", ok: trace.ok, text: clipText(trace.text, 300), ...(trace.diff ? { diff: trace.diff } : {}) });
                 ui.printToolTrace(trace);
               }
             },
@@ -877,7 +877,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
                 turnTouchedFiles = true;
               }
               const trace = formatToolTrace(event);
-              sessionLog({ type: "tool", ok: trace.ok, text: clipText(trace.text, 300) });
+              sessionLog({ type: "tool", ok: trace.ok, text: clipText(trace.text, 300), ...(trace.diff ? { diff: trace.diff } : {}) });
               ui.printToolTrace(trace);
             }
           },

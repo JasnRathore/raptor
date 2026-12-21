@@ -500,3 +500,21 @@ test("a replayed history is shown, and PageUp/PageDown scroll through it", async
     await h.close();
   }
 });
+
+test("streamed Markdown is formatted and edit diffs are shown", async () => {
+  const h = await makeHarness();
+  try {
+    const { app } = h;
+    app.ui.writeText("## Head");
+    app.ui.writeText("ing\n\nSome **bold** text\n");
+    app.ui.ensureNewline();
+    app.ui.printToolTrace({ ok: true, text: "edit a.ts +1 −1", diff: ["-old", "+new"] });
+    const frame = await h.frame();
+    assert.match(frame, /Heading/);
+    assert.match(frame, /Some bold text/);
+    assert.doesNotMatch(frame, /##|\*\*/);
+    assert.match(frame, /-old[\s\S]*\+new/);
+  } finally {
+    await h.close();
+  }
+});

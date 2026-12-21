@@ -19,6 +19,8 @@
  * implements PromptReader: main/continuation prompts use the composer (typed
  * input while a turn runs is queued FIFO), everything else opens the modal.
  */
+import picocolors from "picocolors";
+import { renderMarkdown } from "./markdown.js";
 import {
   BoxRenderable,
   InputRenderable,
@@ -84,6 +86,8 @@ const DEFAULT_IDLE_HINT = "Enter send · Shift+Enter newline · Up/Down history 
 const MAX_TRANSCRIPT_ENTRIES = 500;
 const MAX_COMPOSER_ROWS = 6;
 const SCROLLBACK_LIMIT = 200_000;
+
+const MARKDOWN_COLORS = picocolors.createColors(true);
 
 const rgbaCache = new Map<string, RGBA>();
 function rgba(hex: string): RGBA {
@@ -210,6 +214,14 @@ export class Transcript {
     this.renderer.requestRender();
   }
 
+  /** The streaming reply with its Markdown applied; the scrollback keeps the source. */
+  private formatted(): StyledText {
+    const rendered = renderMarkdown(this.streamText, MARKDOWN_COLORS, this.renderer.width - 4);
+    const styledText = runsToStyledText(parseAnsi(rendered));
+    for (const part of styledText.chunks) part.fg ??= rgba(THEME.text);
+    return styledText;
+  }
+
   /** Stream assistant prose into the current assistant entry. */
   writeText(delta: string): void {
     if (delta.length === 0) return;
@@ -219,7 +231,7 @@ export class Transcript {
       this.streamEntry = this.addEntry(styled([chunk("")]));
     }
     this.streamText += delta;
-    this.streamEntry.content = styled([chunk(this.streamText, { fg: THEME.text })]);
+    this.streamEntry.content = this.formatted();
     this.renderer.requestRender();
   }
 
@@ -229,7 +241,7 @@ export class Transcript {
     if (!this.streamText.endsWith("\n")) {
       this.streamText += "\n";
       this.appendScrollback("\n");
-      this.streamEntry.content = styled([chunk(this.streamText, { fg: THEME.text })]);
+      this.streamEntry.content = this.formatted();
       this.renderer.requestRender();
     }
     this.streamEntry = null;
