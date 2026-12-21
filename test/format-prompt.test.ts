@@ -44,9 +44,11 @@ describe("prompt and tool catalog", () => {
     assert.match(declarations, /namespace fs \{/);
     assert.match(declarations, /namespace shell \{/);
     assert.match(declarations, /namespace git \{/);
+    assert.match(declarations, /namespace web \{/);
     assert.match(declarations, /function readFile\(args:/);
     assert.match(declarations, /function run\(args: \{ command: string/);
     assert.match(declarations, /function status\(\): Promise</);
+    assert.match(declarations, /function fetch\(args: \{ url: string/);
     assert.ok(declarations.trimEnd().endsWith("}"));
   });
 

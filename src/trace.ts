@@ -201,6 +201,18 @@ export function formatToolTrace(event: ToolTraceEvent): ToolTrace {
       }
       break;
     }
+    case "web.fetch": {
+      const url = str(args, "url") ?? "?";
+      text = `web fetch ${clip(url, 80)}`;
+      if (event.ok && result !== null) {
+        const parts: string[] = [];
+        if (typeof result["status"] === "number") parts.push(`HTTP ${result["status"]}`);
+        if (typeof result["text"] === "string") parts.push(`${result["text"].length} chars`);
+        if (result["truncated"] === true) parts.push("truncated");
+        stats = parts.join(" · ");
+      }
+      break;
+    }
     default: {
       text = event.name;
       break;

@@ -230,6 +230,39 @@ describe("formatToolTrace", () => {
     );
   });
 
+  it("formats web fetch calls", () => {
+    assert.equal(
+      formatToolTrace({
+        name: "web.fetch",
+        args: { url: "https://example.com/docs" },
+        ok: true,
+        ms: 120,
+        result: { status: 200, text: "hello", truncated: false },
+      }).text,
+      "web fetch https://example.com/docs · HTTP 200 · 5 chars",
+    );
+    assert.equal(
+      formatToolTrace({
+        name: "web.fetch",
+        args: { url: "http://127.0.0.1:9999/large" },
+        ok: true,
+        ms: 5,
+        result: { status: 404, text: "x".repeat(20), truncated: true },
+      }).text,
+      "web fetch http://127.0.0.1:9999/large · HTTP 404 · 20 chars · truncated",
+    );
+    assert.match(
+      formatToolTrace({
+        name: "web.fetch",
+        args: { url: "https://example.com" },
+        ok: false,
+        ms: 50,
+        error: "web.fetch: request failed: ENOTFOUND example.invalid",
+      }).text,
+      /^web fetch https:\/\/example\.com — web\.fetch: request failed/,
+    );
+  });
+
   it("marks failed calls with the reason", () => {
     const trace = formatToolTrace({
       name: "fs.readFile",
