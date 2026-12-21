@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { loginViaBrowser } from "./browser-login.js";
 import { spawn } from "node:child_process";
 import { promises as fsp } from "node:fs";
 import { createRequire } from "node:module";
@@ -222,6 +223,29 @@ function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
  * few times instead of ending the program. Returns the credential, or null
  * when sign-in failed (the error has already been printed).
  */
+/** Run the browser sign-in, letting Ctrl+C cancel it. Returns null (after saying why) when it fails. */
+async function browserSignIn(ui: Ui, reader: PromptReader, baseUrl: string | undefined): Promise<string | null> {
+  const abort = new AbortController();
+  const cancel = (): void => abort.abort();
+  const previousInterrupt = reader.onInterrupt;
+  reader.onInterrupt = cancel;
+  process.on("SIGINT", cancel);
+  ui.printInfo(
+    "Opening a browser window. Sign in to claude.ai there; if you get an email link, paste it into that window. Ctrl+C cancels.",
+    { force: true },
+  );
+  try {
+    const url = baseUrl ? new URL("/login", baseUrl).href : undefined;
+    return await loginViaBrowser({ signal: abort.signal, ...(url ? { url } : {}) });
+  } catch (err) {
+    ui.printError(errorText(err));
+    return null;
+  } finally {
+    reader.onInterrupt = previousInterrupt;
+    process.off("SIGINT", cancel);
+  }
+}
+
 async function loginWithReader(opts: {
   reader: PromptReader;
   ui: Ui;
@@ -231,7 +255,12 @@ async function loginWithReader(opts: {
   const { reader, ui, paths, baseUrl } = opts;
   ui.printLoginIntro();
   for (let attempt = 1; attempt <= MAX_LOGIN_ATTEMPTS; attempt++) {
-    const answer = await reader.question(ui.promptForSessionKey(), { mask: true, kind: "secret" });
+    let answer = await reader.question(ui.promptForSessionKey(), { mask: true, kind: "secret" });
+    // Enter on an empty line (in a real terminal) signs in through a browser window instead.
+    if (answer !== null && answer.trim() === "" && process.stdin.isTTY) {
+      answer = await browserSignIn(ui, reader, baseUrl);
+      if (answer === null) continue;
+    }
     if (answer === null) {
       ui.printError(`No sessionKey entered.\n\n${noCredentialsMessage(paths.file)}`);
       return null;
@@ -1356,28 +1385,31 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       if (sub === "" || sub === "list") {
         const entries = await accountEntries();
         ui.printInfo("Current: " + (activeAccountName ?? "default") + " · " + account.email + " · " + account.plan, { force: true });
-        if (entries.length === 0) ui.printInfo("No saved accounts. Add one with /account add <name>.", { force: true });
+        if (entries.length === 0) ui.printInfo("No saved accounts. Add one with /account login <name>.", { force: true });
         for (const e of entries) ui.printInfo("  " + e.name + (e.name === activeAccountName ? "  (current)" : ""), { force: true });
-        ui.printInfo("/account use <name|default> · next · add <name> · remove <name>", { force: true });
+        ui.printInfo("/account use <name|default> · next · login <name> · add <name> · remove <name>", { force: true });
       } else if (sub === "use" || sub === "switch") {
         if (nameArg === "") ui.printError("Usage: /account use <name|default>");
         else await switchAccount(nameArg);
       } else if (sub === "next") {
         const target = await nextAccountName();
-        if (target === null) ui.printInfo("There is no other account to switch to. Add one with /account add <name>.", { force: true });
+        if (target === null) ui.printInfo("There is no other account to switch to. Add one with /account login <name>.", { force: true });
         else await switchAccount(target);
-      } else if (sub === "add") {
+      } else if (sub === "add" || sub === "login") {
         if (!ACCOUNT_NAME_RE.test(nameArg) || nameArg.toLowerCase() === "default") {
-          ui.printError('Usage: /account add <name> (letters, digits, ".", "_" or "-", max 32 characters, not "default").');
+          ui.printError('Usage: /account ' + sub + ' <name> (letters, digits, ".", "_" or "-", max 32 characters, not "default").');
           return;
         }
         if (reader === null) {
-          ui.printError("/account add needs an interactive session.");
+          ui.printError("/account " + sub + " needs an interactive session.");
           return;
         }
-        const answer = await reader.question(ui.promptForSessionKey(), { mask: true, kind: "secret" });
+        const answer =
+          sub === "login"
+            ? await browserSignIn(ui, reader, baseUrl)
+            : await reader.question(ui.promptForSessionKey(), { mask: true, kind: "secret" });
         if (answer === null || answer.trim().length === 0) {
-          ui.printInfo("Cancelled.", { force: true });
+          ui.printInfo(sub === "login" ? "Nothing saved. /account add <name> lets you paste a sessionKey instead." : "Cancelled.", { force: true });
           return;
         }
         const normalized = normalizeCookieInput(answer.trim());
@@ -1409,7 +1441,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
           ui.printError("Could not update " + paths.file + ": " + errorText(err));
         }
       } else {
-        ui.printError("Usage: /account [list] · use <name|default> · next · add <name> · remove <name>");
+        ui.printError("Usage: /account [list] · use <name|default> · next · login <name> · add <name> · remove <name>");
       }
     };
 

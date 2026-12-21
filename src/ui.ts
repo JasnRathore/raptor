@@ -291,6 +291,7 @@ export class Ui {
     const { c } = this;
     this.status();
     this.status(`  ${c.bold("Sign in with claude.ai")} ${c.dim("(a free account works — no API key needed)")}`);
+    this.status(`  ${c.bold("Press Enter")} to sign in through a browser window, or paste your sessionKey:`);
     this.status(`  ${c.dim("1.")} Open ${c.cyan("https://claude.ai")} in your browser and sign in.`);
     this.status(
       `  ${c.dim("2.")} Open DevTools (F12) → Application → Storage → Cookies → ${c.cyan("https://claude.ai")}`,
@@ -329,7 +330,7 @@ export class Ui {
     this.status(`    ${c.bold("/model")} ${c.dim("[id]")} switch the claude.ai model (no id lists the models on your plan)`);
     this.status(`    ${c.bold("/diff")}       show workspace changes (git diff --stat) and how to undo them`);
     this.status(`    ${c.bold("/usage")}      show the claude.ai usage snapshot from the last reply`);
-    this.status(`    ${c.bold("/account")}    list / add <name> / use <name> / next / remove <name>: switch claude.ai accounts and carry the thread over`);
+    this.status(`    ${c.bold("/account")}    list / login <name> (browser) / add <name> (paste key) / use <name> / next / remove <name>: switch claude.ai accounts and carry the thread over`);
     this.status(`    ${c.bold("/logout")}     delete the saved session and accounts from this machine (the current session keeps working)`);
     this.status(`    ${c.bold("/exit")}       quit (or Ctrl+D)`);
     this.status();
