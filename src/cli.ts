@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import { Command, InvalidArgumentError } from "commander";
 import { runTurn, type CompletionRequest, type TurnSummary, type TurnUi } from "./agent.js";
 import { createShellApprover, createWriteApprover } from "./approval.js";
+import { createUserAsker } from "./ask.js";
 import { MODE_NAMES, applyPermissions, describeMode, modeNotice, modeRule, parseMode, type PermissionMode } from "./permissions.js";
 import { EFFORT_LEVELS, effortGuidance, effortNote, effortNotice, parseEffort, type EffortLevel } from "./effort.js";
 import { describeProject, loadProjectInstructions, projectNotice, type ProjectInstructions } from "./project-instructions.js";
@@ -506,9 +507,20 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       },
     });
 
+    const askUser = createUserAsker({
+      reader,
+      ui,
+      getSignal,
+      // Time the user spends reading and answering a question does not count
+      // against the script's timeout.
+      onWaitStart: () => execTimeout?.pause(),
+      onWaitEnd: () => execTimeout?.resume(),
+    });
+
     const namespaces = buildNamespaces({
       workspaceRoot,
       approveShell: approver,
+      askUser,
       getSignal,
     });
     const runtimeTools = applyPermissions(buildRuntimeTools(namespaces), {

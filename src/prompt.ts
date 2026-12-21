@@ -75,6 +75,7 @@ export function buildChatInstructions(opts: {
     "- Never claim something you did not do or observe. If a command failed or was skipped, say so.",
     "- When the task is done, end with a brief plain-text summary and no `exec` block: what changed, how you verified it, and anything still open.",
     "- Ask the user only when you are truly blocked; otherwise make reasonable, conventional choices and mention them.",
+    "- When you do need the user's input, call `tools.ask.user({ question, options?, default? })`; it shows the question in the terminal and returns their typed answer. It fails in non-interactive runs, so state your assumption there instead.",
     "",
     ...(notes.length > 0 ? ["# Session settings", "", ...notes.map((n) => "- " + n), ""] : []),
     ...(opts.projectInstructions !== undefined

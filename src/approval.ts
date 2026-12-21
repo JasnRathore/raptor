@@ -1,3 +1,4 @@
+import { askLine as ask } from "./ask.js";
 import type { LineReader } from "./input.js";
 import type { Verdict } from "./rules.js";
 import type { Ui } from "./ui.js";
@@ -43,31 +44,6 @@ export function commandMatchesPrefix(command: string, prefix: string): boolean {
   const trimmed = command.trim();
   if (trimmed === prefix) return true;
   return trimmed.startsWith(prefix) && /\s/.test(trimmed.charAt(prefix.length));
-}
-
-type AskOutcome = { kind: "answer"; answer: string | null } | { kind: "aborted" };
-
-async function ask(reader: LineReader, prompt: string, signal: AbortSignal | undefined): Promise<AskOutcome> {
-  const answerPromise = reader.question(prompt, { remember: false }).then((answer) => ({ kind: "answer" as const, answer }));
-  if (!signal) return answerPromise;
-  if (signal.aborted) {
-    reader.cancelPending();
-    return { kind: "aborted" };
-  }
-  let cleanup: (() => void) | undefined;
-  const abortPromise = new Promise<{ kind: "aborted" }>((resolve) => {
-    const onAbort = () => resolve({ kind: "aborted" });
-    signal.addEventListener("abort", onAbort, { once: true });
-    cleanup = () => signal.removeEventListener("abort", onAbort);
-  });
-  let outcome: AskOutcome;
-  try {
-    outcome = await Promise.race([answerPromise, abortPromise]);
-  } finally {
-    cleanup?.();
-  }
-  if (outcome.kind === "aborted") reader.cancelPending();
-  return outcome;
 }
 
 /**

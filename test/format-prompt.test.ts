@@ -36,7 +36,11 @@ describe("formatting", () => {
 });
 
 describe("prompt and tool catalog", () => {
-  const namespaces = buildNamespaces({ workspaceRoot: "D:\\work", approveShell: async () => false });
+  const namespaces = buildNamespaces({
+    workspaceRoot: "D:\\work",
+    approveShell: async () => false,
+    askUser: async () => ({ status: "answered", answer: "ok" }),
+  });
 
   it("renders compact declarations for every tool", () => {
     const declarations = renderToolDeclarations(namespaces);
@@ -45,10 +49,12 @@ describe("prompt and tool catalog", () => {
     assert.match(declarations, /namespace shell \{/);
     assert.match(declarations, /namespace git \{/);
     assert.match(declarations, /namespace web \{/);
+    assert.match(declarations, /namespace ask \{/);
     assert.match(declarations, /function readFile\(args:/);
     assert.match(declarations, /function run\(args: \{ command: string/);
     assert.match(declarations, /function status\(\): Promise</);
     assert.match(declarations, /function fetch\(args: \{ url: string/);
+    assert.match(declarations, /function user\(args: \{ question: string/);
     assert.ok(declarations.trimEnd().endsWith("}"));
   });
 

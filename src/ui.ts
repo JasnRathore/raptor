@@ -402,6 +402,19 @@ export class Ui {
     }
   }
 
+  /** A question from `tools.ask.user`, with its numbered options if any. */
+  printUserQuestion(question: string, options: readonly string[] = []): void {
+    const { c } = this;
+    this.status();
+    this.status(`  ${c.cyan("⏺")} ${c.bold("ask.user")}`);
+    for (const line of question.replace(/\r\n/g, "\n").split("\n")) {
+      this.status(`  ${line}`);
+    }
+    options.forEach((option, index) => {
+      this.status(`    ${c.dim(`${index + 1}.`)} ${option}`);
+    });
+  }
+
   /** Dim informational line. Hidden in quiet mode unless `force` is set (explicit command output). */
   printInfo(message: string, opts: { force?: boolean } = {}): void {
     if (this.quiet && opts.force !== true) return;

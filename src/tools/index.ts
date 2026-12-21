@@ -1,3 +1,4 @@
+import { createAskNamespace, type AskUser } from "./ask.js";
 import { createFsNamespace } from "./fs.js";
 import { createGitNamespace } from "./git.js";
 import { createShellNamespace } from "./shell.js";
@@ -10,6 +11,8 @@ export type { RuntimeTools, ToolNamespace, ToolSpec } from "./types.js";
 export interface ToolRuntimeOptions {
   workspaceRoot: string;
   approveShell: (command: string) => Promise<boolean>;
+  /** Asks the user a question from inside an exec script (`tools.ask.user`). */
+  askUser: AskUser;
   /** Abort signal for the current turn (interrupts running shell commands). */
   getSignal?: () => AbortSignal | undefined;
 }
@@ -27,6 +30,7 @@ export function buildNamespaces(opts: ToolRuntimeOptions): ToolNamespace[] {
       ...(opts.getSignal ? { getSignal: opts.getSignal } : {}),
     }),
     createWebNamespace({ ...(opts.getSignal ? { getSignal: opts.getSignal } : {}) }),
+    createAskNamespace({ askUser: opts.askUser }),
   ];
 }
 

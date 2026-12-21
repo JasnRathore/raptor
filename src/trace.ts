@@ -213,6 +213,19 @@ export function formatToolTrace(event: ToolTraceEvent): ToolTrace {
       }
       break;
     }
+    case "ask.user": {
+      const question = str(args, "question") ?? "";
+      text = `ask ${firstLine(question, 80)}`;
+      if (event.ok && result !== null) {
+        const parts: string[] = [];
+        const optionCount = Array.isArray(args?.["options"]) ? args["options"].length : 0;
+        if (optionCount > 0) parts.push(`${optionCount} option${optionCount === 1 ? "" : "s"}`);
+        const answer = str(result, "answer");
+        if (answer !== undefined) parts.push(`answered: ${clip(answer, 60)}`);
+        stats = parts.join(" · ");
+      }
+      break;
+    }
     default: {
       text = event.name;
       break;

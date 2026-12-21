@@ -263,6 +263,39 @@ describe("formatToolTrace", () => {
     );
   });
 
+  it("formats ask.user calls", () => {
+    assert.equal(
+      formatToolTrace({
+        name: "ask.user",
+        args: { question: "Which database should I use?", options: ["Postgres", "SQLite"] },
+        ok: true,
+        ms: 2500,
+        result: { answer: "SQLite" },
+      }).text,
+      "ask Which database should I use? · 2 options · answered: SQLite",
+    );
+    assert.equal(
+      formatToolTrace({
+        name: "ask.user",
+        args: { question: "Name?" },
+        ok: true,
+        ms: 10,
+        result: { answer: "api" },
+      }).text,
+      "ask Name? · answered: api",
+    );
+    assert.equal(
+      formatToolTrace({
+        name: "ask.user",
+        args: { question: "Continue?" },
+        ok: false,
+        ms: 5,
+        error: "ask.user: the user cancelled the question without answering.",
+      }).text,
+      "ask Continue? — ask.user: the user cancelled the question without answering.",
+    );
+  });
+
   it("marks failed calls with the reason", () => {
     const trace = formatToolTrace({
       name: "fs.readFile",
