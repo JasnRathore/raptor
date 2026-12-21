@@ -53,6 +53,9 @@ describe("fs tools: CRLF edits, atomic writes, symlink containment", () => {
   let writeFile: ToolSpec;
   let editFile: ToolSpec;
   let listDir: ToolSpec;
+  let glob: ToolSpec;
+  let grep: ToolSpec;
+  let fileLinkOk = false;
 
   const pick = (name: string): ToolSpec => {
     const found = createFsNamespace(root).tools.find((t) => t.name === name);
@@ -66,19 +69,27 @@ describe("fs tools: CRLF edits, atomic writes, symlink containment", () => {
     outsideDir = path.join(base, "outside");
     await fsp.mkdir(root, { recursive: true });
     await fsp.mkdir(outsideDir, { recursive: true });
-    await fsp.writeFile(path.join(outsideDir, "secret.txt"), "secret", "utf8");
+    await fsp.writeFile(path.join(outsideDir, "secret.txt"), "NEEDLE secret outside", "utf8");
     await fsp.mkdir(path.join(root, "real"), { recursive: true });
-    await fsp.writeFile(path.join(root, "real", "a.txt"), "inside", "utf8");
+    await fsp.writeFile(path.join(root, "real", "a.txt"), "NEEDLE inside", "utf8");
     try {
       await fsp.symlink(outsideDir, path.join(root, "escape"), "junction");
       await fsp.symlink(path.join(root, "real"), path.join(root, "inner"), "junction");
     } catch {
       linkOk = false;
     }
+    try {
+      await fsp.symlink(path.join(outsideDir, "secret.txt"), path.join(root, "leak.txt"), "file");
+      fileLinkOk = true;
+    } catch {
+      fileLinkOk = false;
+    }
     readFile = pick("readFile");
     writeFile = pick("writeFile");
     editFile = pick("editFile");
     listDir = pick("listDir");
+    glob = pick("glob");
+    grep = pick("grep");
   });
 
   after(async () => {
@@ -121,8 +132,60 @@ describe("fs tools: CRLF edits, atomic writes, symlink containment", () => {
       /outside the workspace/,
     );
     await assert.rejects(() => listDir.run({ path: "escape" }), /outside the workspace/);
-    assert.equal(await fsp.readFile(path.join(outsideDir, "secret.txt"), "utf8"), "secret");
+    await assert.rejects(() => grep.run({ pattern: "NEEDLE", path: "escape" }), /outside the workspace/);
+    assert.equal(await fsp.readFile(path.join(outsideDir, "secret.txt"), "utf8"), "NEEDLE secret outside");
     await assert.rejects(() => fsp.access(path.join(outsideDir, "new.txt")));
+  });
+
+  it("glob and grep skip files reachable only through a link that leaves the workspace", async (t) => {
+    if (!linkOk) {
+      t.skip("symlinks/junctions are not available here");
+      return;
+    }
+    const globbed = (await glob.run({ pattern: "**/*.txt" })) as { files: string[]; total: number; truncated: boolean };
+    assert.ok(globbed.files.includes("real/a.txt"), "normal files are still returned");
+    assert.ok(!globbed.files.some((f) => f.startsWith("escape/")), "escaping junction is not traversed: " + globbed.files.join(", "));
+    assert.ok(!globbed.files.includes("leak.txt"), "escaping file link is not returned");
+    assert.equal(globbed.total, globbed.files.length);
+
+    if (fileLinkOk) {
+      const counted = (await glob.run({ pattern: "**/*.txt", limit: 100 })) as { files: string[]; total: number };
+      assert.ok(!counted.files.includes("leak.txt"));
+    }
+
+    const grepped = (await grep.run({ pattern: "NEEDLE" })) as {
+      matches: Array<{ file: string; line: number; text: string }>;
+    };
+    assert.ok(grepped.matches.some((m) => m.file === "real/a.txt"), "normal files are searched");
+    assert.ok(
+      grepped.matches.every((m) => !m.file.startsWith("escape/") && m.file !== "leak.txt"),
+      "escaping links are not searched: " + JSON.stringify(grepped.matches),
+    );
+    assert.ok(
+      grepped.matches.every((m) => !m.text.includes("outside")),
+      "outside file contents never leak into matches",
+    );
+
+    const included = (await grep.run({ pattern: "NEEDLE", include: "escape/**/*.txt" })) as { matches: unknown[] };
+    assert.deepEqual(included.matches, [], "include hitting an escaping junction finds nothing");
+  });
+
+  it("glob and grep honour limits after filtering links", async (t) => {
+    if (!linkOk) {
+      t.skip("symlinks/junctions are not available here");
+      return;
+    }
+    const full = (await glob.run({ pattern: "**/*.txt" })) as { files: string[]; total: number };
+    assert.ok(full.files.length >= 2);
+    const limited = (await glob.run({ pattern: "**/*.txt", limit: 1 })) as {
+      files: string[];
+      total: number;
+      truncated: boolean;
+    };
+    assert.equal(limited.files.length, 1);
+    assert.equal(limited.files[0], full.files[0], "the same first file is returned when limited");
+    assert.equal(limited.total, full.total, "total counts only reachable files");
+    assert.equal(limited.truncated, true);
   });
 
   it("still allows links that stay inside the workspace", async (t) => {
@@ -131,7 +194,7 @@ describe("fs tools: CRLF edits, atomic writes, symlink containment", () => {
       return;
     }
     const res = (await readFile.run({ path: "inner/a.txt" })) as { content: string; path: string };
-    assert.equal(res.content, "inside");
+    assert.equal(res.content, "NEEDLE inside");
     assert.equal(res.path, "inner/a.txt");
   });
 });

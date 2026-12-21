@@ -58,6 +58,23 @@ export function resolveInWorkspace(root: string, input: string, tool: string): s
   return abs;
 }
 
+/**
+ * Resolve a path inside the workspace and follow links: returns the real path
+ * when it stays inside the real workspace root, or null when it escapes or
+ * cannot be resolved (a broken link, for example).
+ */
+async function realInsideWorkspace(root: string, abs: string, cache: { realRoot?: string }): Promise<string | null> {
+  try {
+    if (cache.realRoot === undefined) cache.realRoot = await fsp.realpath(root);
+    const real = await fsp.realpath(abs);
+    const rel = path.relative(cache.realRoot, real);
+    if (rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel)) return null;
+    return real;
+  } catch {
+    return null;
+  }
+}
+
 function assertGlobPattern(pattern: string, tool: string): string {
   const normalized = toGlobPattern(pattern);
   if (
@@ -300,10 +317,22 @@ async function globImpl(root: string, args: unknown) {
     throw new ToolError(`${tool}: ${errorMessage(err)}`);
   }
 
+  // Drop matches that are (or go through) symlinks escaping the workspace.
+  const cache: { realRoot?: string } = {};
+  const valid: string[] = [];
+  const CHUNK = 64;
+  for (let i = 0; i < matches.length; i += CHUNK) {
+    const chunk = matches.slice(i, i + CHUNK);
+    const realPaths = await Promise.all(chunk.map((file) => realInsideWorkspace(root, path.join(root, file), cache)));
+    realPaths.forEach((real, idx) => {
+      if (real !== null) valid.push(chunk[idx]!);
+    });
+  }
+
   return {
-    files: matches.slice(0, limit),
-    total: matches.length,
-    truncated: matches.length > limit,
+    files: valid.slice(0, limit),
+    total: valid.length,
+    truncated: valid.length > limit,
   };
 }
 
@@ -324,18 +353,21 @@ async function grepImpl(root: string, args: unknown) {
   }
 
   const targetAbs = resolveInWorkspace(root, input, tool);
+  const targetReal = await resolveRealInWorkspace(root, targetAbs, tool, input);
   let targetStat;
   try {
-    targetStat = await fsp.stat(targetAbs);
+    targetStat = await fsp.stat(targetReal);
   } catch (err) {
     if (isErrno(err, "ENOENT")) throw new ToolError(`${tool}: path not found: ${input}`);
     throw new ToolError(`${tool}: ${errorMessage(err)}`);
   }
 
   let files: string[];
+  let singleReal: string | null = null;
   try {
     if (targetStat.isFile()) {
       files = [relPath(root, targetAbs)];
+      singleReal = targetReal;
     } else if (targetStat.isDirectory()) {
       const dirRel = relPath(root, targetAbs);
       const prefix = dirRel === "." ? "" : `${dirRel}/`;
@@ -353,12 +385,15 @@ async function grepImpl(root: string, args: unknown) {
 
   const matches: Array<{ file: string; line: number; text: string }> = [];
   let limitReached = false;
+  const realCache: { realRoot?: string } = {};
 
   outer: for (const file of files) {
     const abs = path.join(root, file);
+    const real = singleReal ?? (await realInsideWorkspace(root, abs, realCache));
+    if (real === null) continue; // symlink (or path through one) that escapes the workspace
     let stat;
     try {
-      stat = await fsp.stat(abs);
+      stat = await fsp.stat(real);
     } catch {
       continue;
     }
@@ -366,7 +401,7 @@ async function grepImpl(root: string, args: unknown) {
 
     let buf: Buffer;
     try {
-      buf = await fsp.readFile(abs);
+      buf = await fsp.readFile(real);
     } catch {
       continue;
     }
