@@ -53,6 +53,7 @@ function scripted(replies: Reply[]) {
       model: "claude-sonnet-5-5",
       usage: null,
       messageUuid: null,
+      stoppedEarly: false,
     };
     return result;
   };

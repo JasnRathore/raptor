@@ -107,6 +107,8 @@ interface CliOptions {
   lazyTools?: boolean;
   /** Delete claude.ai conversations this run creates once it is finished with them. */
   deleteConversations?: boolean;
+  /** Stop reading each reply at its first closed exec block and run it right away. */
+  stopAtExec?: boolean;
 }
 
 function parsePercent(name: string): (value: string) => number {
@@ -574,6 +576,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
               ...(sig ? { signal: sig } : {}),
               ...(rec !== null ? { onRawEvent: rec.push } : {}),
               ...(thinking ? { thinking: true } : {}),
+              ...(req.shouldStop ? { shouldStop: req.shouldStop } : {}),
               onTextDelta: (delta) => {
                 sawDelta = true;
                 req.onTextDelta?.(delta);
@@ -681,6 +684,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
             ui: subUi,
             ...(signal ? { signal } : {}),
             onPendingResults: () => {},
+            ...(opts.stopAtExec === true ? { stopAtFirstExec: true } : {}),
           });
         } catch (err) {
           if (
@@ -987,6 +991,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
             ...(signal ? { signal } : {}),
             ...(rec !== null ? { onRawEvent: rec.push } : {}),
             ...(thinking ? { thinking: true } : {}),
+            ...(req.shouldStop ? { shouldStop: req.shouldStop } : {}),
             onMessageStart: () => {
               if (!sawDelta) {
                 ui.startSpinner("Claude is thinking", { hint: "Esc to interrupt", hintDelaySeconds: 3 });
@@ -1063,6 +1068,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
           },
           ui: uiHandlers,
           signal: turnController.signal,
+          ...(opts.stopAtExec === true ? { stopAtFirstExec: true } : {}),
         });
         if (usedCarryOver) carryOver = null;
         toldMode = mode;
@@ -1505,6 +1511,9 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       if (opts.deleteConversations === true) {
         ui.printInfo("Conversations created by this run will be deleted from claude.ai when finished (local session transcripts are kept).");
       }
+      if (opts.stopAtExec === true) {
+        ui.printInfo("Each reply stops streaming at its first complete exec block and the block runs immediately.");
+      }
       if (project !== null) ui.printInfo("Project instructions: " + describeProject(project) + ".");
       {
         const own = rules.rules.filter((r) => r.source !== "built-in");
@@ -1840,6 +1849,11 @@ async function main(argv: string[]): Promise<void> {
     .option(
       "--delete-conversations",
       "delete each claude.ai conversation this run creates once it is finished with it (replaced or compacted chats, sub-agents, and the active chat on exit)",
+      false,
+    )
+    .option(
+      "--stop-at-exec",
+      "stop reading each reply as soon as its first exec block closes and run it right away (later prose or blocks in that reply are skipped)",
       false,
     )
     .showHelpAfterError()

@@ -38,6 +38,7 @@ function scripted(replies: ScriptedReply[]) {
       model: next.model ?? "claude-sonnet-5-5",
       usage: next.usage ?? null,
       messageUuid: next.messageUuid ?? null,
+      stoppedEarly: false,
     };
     return result;
   };
@@ -164,6 +165,105 @@ describe("web turn loop", () => {
     });
     assert.equal(summary.execCalls, 1);
     assert.equal(streamed.join(""), `Example:\n${F}js\nconst a = 1;\n${F}\nBye.ok`);
+  });
+
+  it("stopAtFirstExec runs only the first exec block and ignores later prose and blocks", async () => {
+    const env = makeEnv();
+    const { complete, requests } = scripted([
+      {
+        text:
+          "Intro.\n" +
+          execBlock('text("first")') +
+          "Trailing prose.\n" +
+          execBlock('text("second")'),
+      },
+      { text: "Done." },
+    ]);
+    const streamed: string[] = [];
+    const summary = await runTurn({
+      ...baseOpts,
+      complete,
+      runExec: env.runExec,
+      stopAtFirstExec: true,
+      ui: { onTextDelta: (d) => streamed.push(d) },
+    });
+    assert.equal(summary.stopReason, "end_turn");
+    assert.equal(summary.execCalls, 1);
+    assert.equal(requests.length, 2);
+    assert.equal(streamed.join(""), "Intro.\nDone.", "prose after the block is not shown");
+    assert.equal(
+      requests[1]?.prompt,
+      buildExecResultMessage([{ ok: true, content: "first" }]),
+      "only the first block's result is sent back",
+    );
+  });
+
+  it("stopAtFirstExec offers shouldStop to the transport, which can end the stream when it turns true", async () => {
+    const env = makeEnv();
+    const prompts: string[] = [];
+    const stops: Array<(() => boolean) | undefined> = [];
+    const replies = [
+      `Intro.\n${execBlock('text("first")')}Trailing prose.\n${execBlock('text("second")')}`,
+      "Done.",
+    ];
+    let index = 0;
+    const complete: Complete = async (req) => {
+      prompts.push(req.prompt);
+      stops.push(req.shouldStop);
+      const full = replies[index++] ?? "";
+      let delivered = "";
+      let stoppedEarly = false;
+      for (let offset = 0; offset < full.length; offset += 4) {
+        const piece = full.slice(offset, offset + 4);
+        delivered += piece;
+        req.onTextDelta?.(piece);
+        if (req.shouldStop?.() === true) {
+          stoppedEarly = true;
+          break;
+        }
+      }
+      return {
+        text: delivered,
+        stopReason: stoppedEarly ? null : "end_turn",
+        model: "claude-sonnet-5-5",
+        usage: null,
+        messageUuid: null,
+        stoppedEarly,
+      };
+    };
+    const streamed: string[] = [];
+    const summary = await runTurn({
+      ...baseOpts,
+      complete,
+      runExec: env.runExec,
+      stopAtFirstExec: true,
+      ui: { onTextDelta: (d) => streamed.push(d) },
+    });
+    assert.equal(stops.length, 2);
+    assert.equal(typeof stops[0], "function");
+    assert.equal(typeof stops[1], "function", "shouldStop is offered on plain replies too");
+    assert.equal(summary.stopReason, "end_turn");
+    assert.equal(summary.execCalls, 1);
+    assert.equal(streamed.join(""), "Intro.\nDone.");
+    assert.equal(prompts[1], buildExecResultMessage([{ ok: true, content: "first" }]));
+  });
+
+  it("does not offer shouldStop unless stopAtFirstExec is on", async () => {
+    const env = makeEnv();
+    let offered: (() => boolean) | undefined = () => false;
+    const complete: Complete = async (req) => {
+      offered = req.shouldStop;
+      return {
+        text: "plain",
+        stopReason: "end_turn",
+        model: "claude-sonnet-5-5",
+        usage: null,
+        messageUuid: null,
+        stoppedEarly: false,
+      };
+    };
+    await runTurn({ ...baseOpts, complete, runExec: env.runExec });
+    assert.equal(offered, undefined);
   });
 
   it("stops at max_turns and reports it", async () => {

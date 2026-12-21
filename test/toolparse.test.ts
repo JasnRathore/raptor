@@ -93,6 +93,63 @@ describe("ExecStreamFilter", () => {
     assert.equal(result.endedInExec, false);
   });
 
+  it("with stopAtFirstExec, halts at the first closed exec block and ignores the rest", () => {
+    const out: string[] = [];
+    const filter = new ExecStreamFilter((t) => out.push(t), { stopAtFirstExec: true });
+    filter.push("Before.\n");
+    assert.equal(filter.halted, false, "prose alone does not halt");
+    // The closing fence, trailing prose and a second block all arrive in one delta.
+    filter.push(`${F}exec\ntext(1);\n${F}\nAfter.\n${F}exec\ntext(2);\n${F}\n`);
+    assert.equal(filter.halted, true);
+    assert.equal(out.join(""), "Before.\n", "nothing after the closing fence is streamed");
+    assert.deepEqual(filter.execBlocks, ["text(1);"]);
+    // Later deltas and finish() are ignored without throwing.
+    filter.push("More prose.\n");
+    filter.finish();
+    assert.equal(out.join(""), "Before.\n");
+    assert.deepEqual(filter.execBlocks, ["text(1);"]);
+    assert.equal(filter.endedInsideExec, false);
+  });
+
+  it("with stopAtFirstExec, gives the same result one character at a time", () => {
+    const reply = `Sure.\n${F}exec\ntext(1);\n${F}\nMore.\n${F}exec\ntext(2);\n${F}\n`;
+    const run = (chunks: string[]) => {
+      const out: string[] = [];
+      const filter = new ExecStreamFilter((t) => out.push(t), { stopAtFirstExec: true });
+      for (const chunk of chunks) filter.push(chunk);
+      filter.finish();
+      return { prose: out.join(""), blocks: filter.execBlocks, halted: filter.halted };
+    };
+    const whole = run([reply]);
+    assert.deepEqual(run([...reply]), whole);
+    assert.equal(whole.prose, "Sure.\n");
+    assert.deepEqual(whole.blocks, ["text(1);"]);
+    assert.equal(whole.halted, true);
+  });
+
+  it("with stopAtFirstExec, does not halt on an empty exec block or before the closing fence completes", () => {
+    const filter = new ExecStreamFilter(() => {}, { stopAtFirstExec: true });
+    filter.push(`${F}exec\n\n${F}\n`);
+    assert.equal(filter.halted, false, "an empty exec block is skipped and keeps reading");
+    filter.push(`${F}exec\ntext(1);\n\`\``);
+    assert.equal(filter.halted, false, "the closing fence is not complete without a third backtick");
+    filter.push("`");
+    assert.equal(filter.halted, false, "nor until its newline ends the line");
+    filter.push("\nAfter");
+    assert.equal(filter.halted, true);
+    assert.deepEqual(filter.execBlocks, ["text(1);"]);
+  });
+
+  it("with stopAtFirstExec, reads a reply with no exec block to the end", () => {
+    const out: string[] = [];
+    const filter = new ExecStreamFilter((t) => out.push(t), { stopAtFirstExec: true });
+    filter.push("Just prose.\n");
+    filter.finish();
+    assert.equal(filter.halted, false);
+    assert.equal(out.join(""), "Just prose.\n");
+    assert.deepEqual(filter.execBlocks, []);
+  });
+
   it("flushes dangling fence-prefix text on finish as prose", () => {
     assert.equal(collect(["hello", "``"]).prose, "hello``");
     assert.equal(collect([F]).prose, F);

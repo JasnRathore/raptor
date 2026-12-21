@@ -531,4 +531,62 @@ describe("ClaudeWebClient against a fake claude.ai", () => {
       await fake.close();
     }
   });
+
+  it("stops reading the stream when shouldStop returns true and resolves with the text so far", async () => {
+    const reply = "Start.\n```exec\ntext(1);\n```\nTRAILING PROSE THAT SHOULD NOT BE READ\n";
+    const fake = await startFakeClaude([{ text: reply, textChunkSize: 5, delayMs: 2 }]);
+    try {
+      const client = new ClaudeWebClient({ cookie: "sk-ant-sid01-test", baseUrl: fake.url });
+      const conv = await client.createConversation("org-free-1");
+      const deltas: string[] = [];
+      let polls = 0;
+      const result = await client.streamCompletion({
+        orgId: "org-free-1",
+        conversationId: conv,
+        prompt: "hi",
+        onTextDelta: (d) => deltas.push(d),
+        shouldStop: () => {
+          polls++;
+          return deltas.join("").includes("text(1);\n```\n");
+        },
+      });
+      assert.equal(result.stoppedEarly, true);
+      assert.ok(polls > 0);
+      assert.equal(result.text, deltas.join(""));
+      assert.match(result.text, /^Start\.\n```exec\ntext\(1\);\n```\n/);
+      assert.ok(!result.text.includes("TRAILING PROSE"), "the rest of the reply is never read");
+      assert.equal(result.messageUuid, "msg-uuid-1", "the message uuid from message_start is kept");
+      assert.equal(result.stopReason, null, "stream end events after the stop point are not processed");
+    } finally {
+      await fake.close();
+    }
+  });
+
+  it("reads the whole reply and reports stoppedEarly false without shouldStop or when it stays false", async () => {
+    const reply = "All of it.\n```exec\ntext(1);\n```\nTrailing.\n";
+    const fake = await startFakeClaude([
+      { text: reply, textChunkSize: 6 },
+      { text: reply, textChunkSize: 6 },
+    ]);
+    try {
+      const client = new ClaudeWebClient({ cookie: "sk-ant-sid01-test", baseUrl: fake.url });
+      const conv = await client.createConversation("org-free-1");
+      const plain = await client.streamCompletion({ orgId: "org-free-1", conversationId: conv, prompt: "one" });
+      assert.equal(plain.text, reply);
+      assert.equal(plain.stoppedEarly, false);
+      assert.equal(plain.stopReason, "end_turn");
+
+      const watched = await client.streamCompletion({
+        orgId: "org-free-1",
+        conversationId: conv,
+        prompt: "two",
+        shouldStop: () => false,
+      });
+      assert.equal(watched.text, reply);
+      assert.equal(watched.stoppedEarly, false);
+      assert.equal(watched.stopReason, "end_turn");
+    } finally {
+      await fake.close();
+    }
+  });
 });

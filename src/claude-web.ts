@@ -121,6 +121,8 @@ export interface CompletionResult {
   usage: WebUsage | null;
   /** claude.ai uuid of the assistant message; pass it as `parentMessageUuid` for the next reply. */
   messageUuid: string | null;
+  /** True when the stream was cancelled early because `shouldStop` asked for it. */
+  stoppedEarly: boolean;
 }
 
 export interface CompletionParams {
@@ -132,6 +134,12 @@ export interface CompletionParams {
   parentMessageUuid?: string | null;
   signal?: AbortSignal;
   onTextDelta?: (delta: string) => void;
+  /**
+   * Polled after each streamed event; returning true cancels the connection and
+   * resolves with the reply text received so far (no error). Used to stop at a
+   * complete `exec` block and run it without waiting for the rest of the reply.
+   */
+  shouldStop?: () => boolean;
   onModel?: (model: string) => void;
   onUsage?: (usage: WebUsage) => void;
   /** Called once the stream's `message_start` event has been received. */
@@ -770,6 +778,7 @@ export class ClaudeWebClient {
     let messageUuid: string | null = null;
     let usage: WebUsage | null = null;
     let streamError: ClaudeWebError | null = null;
+    let stoppedEarly = false;
     /** Set when a new text block starts after earlier text that did not end with a newline. */
     let pendingBlockBreak = false;
 
@@ -919,6 +928,15 @@ export class ClaudeWebClient {
       const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
       if (line.length === 0) {
         dispatch();
+        if (!stoppedEarly) {
+          let stop = false;
+          try {
+            stop = params.shouldStop?.() === true;
+          } catch {
+            stop = false;
+          }
+          if (stop) stoppedEarly = true;
+        }
         return;
       }
       if (line.startsWith(":")) return;
@@ -933,18 +951,18 @@ export class ClaudeWebClient {
     };
 
     try {
-      while (streamError === null) {
+      while (streamError === null && !stoppedEarly) {
         const { done, value } = await reader.read();
         if (done) break;
         if (value !== undefined) buffer += decoder.decode(value, { stream: true });
         let nl: number;
-        while (streamError === null && (nl = buffer.indexOf("\n")) >= 0) {
+        while (streamError === null && !stoppedEarly && (nl = buffer.indexOf("\n")) >= 0) {
           const line = buffer.slice(0, nl);
           buffer = buffer.slice(nl + 1);
           processLine(line);
         }
       }
-      if (streamError !== null) {
+      if (stoppedEarly || streamError !== null) {
         try {
           await reader.cancel();
         } catch {
@@ -953,7 +971,7 @@ export class ClaudeWebClient {
       } else {
         buffer += decoder.decode();
         if (buffer.length > 0) processLine(buffer);
-        dispatch();
+        if (!stoppedEarly) dispatch();
       }
     } catch (err) {
       if (signal?.aborted || isAbortError(err)) {
@@ -974,7 +992,7 @@ export class ClaudeWebClient {
     if (signal?.aborted) throw new ClaudeWebError("aborted", "Interrupted.");
     if (streamError !== null) throw streamError;
 
-    return { text, stopReason, model: modelName, usage, messageUuid };
+    return { text, stopReason, model: modelName, usage, messageUuid, stoppedEarly };
   }
 }
 

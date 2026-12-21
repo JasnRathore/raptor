@@ -14,6 +14,11 @@ export interface CompletionRequest {
   signal?: AbortSignal;
   /** Receives raw assistant text deltas (prose and `exec` fences alike). */
   onTextDelta?: (delta: string) => void;
+  /**
+   * Set when the transport supports it: polled during the stream and, once it
+   * returns true, the transport stops reading and resolves with the text so far.
+   */
+  shouldStop?: () => boolean;
 }
 
 /**
@@ -82,6 +87,12 @@ export interface RunTurnOptions {
    * block. Default true.
    */
   nudgeMisfencedCode?: boolean;
+  /**
+   * Stop consuming each reply as soon as its first exec block closes and run it
+   * right away. Later prose or additional exec blocks in that reply are
+   * ignored, and transports that can cancel the stream do so. Default false.
+   */
+  stopAtFirstExec?: boolean;
 }
 
 function abortError(): Error {
@@ -158,13 +169,17 @@ export async function runTurn(opts: RunTurnOptions): Promise<TurnSummary> {
       }
 
       let textStarted = false;
-      const filter = new ExecStreamFilter((prose) => {
-        if (!textStarted) {
-          textStarted = true;
-          ui.onAssistantStart?.();
-        }
-        ui.onTextDelta?.(prose);
-      });
+      const stopAtFirstExec = opts.stopAtFirstExec === true;
+      const filter = new ExecStreamFilter(
+        (prose) => {
+          if (!textStarted) {
+            textStarted = true;
+            ui.onAssistantStart?.();
+          }
+          ui.onTextDelta?.(prose);
+        },
+        stopAtFirstExec ? { stopAtFirstExec: true } : {},
+      );
 
       ui.onRequestStart?.();
       let result: CompletionResult | undefined;
@@ -180,6 +195,7 @@ export async function runTurn(opts: RunTurnOptions): Promise<TurnSummary> {
             raw += delta;
             filter.push(delta);
           },
+          ...(stopAtFirstExec ? { shouldStop: () => filter.halted } : {}),
           ...(opts.signal ? { signal: opts.signal } : {}),
         });
         // Tolerate transports that resolve without streaming deltas.

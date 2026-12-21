@@ -14,6 +14,15 @@
 
 export type ProseSink = (text: string) => void;
 
+export interface ExecStreamFilterOptions {
+  /**
+   * Stop consuming input as soon as the first non-empty `exec` block closes;
+   * `halted` becomes true and later prose or blocks are ignored. Used to stop
+   * reading a reply stream once the block it produced can run.
+   */
+  stopAtFirstExec?: boolean;
+}
+
 const FENCE_RE = /^(\s*)(`{3,})(.*)$/;
 
 /** A closing fence is a line of backticks only, at least as long as the opener. */
@@ -43,6 +52,7 @@ function isFencePrefix(line: string): boolean {
 
 export class ExecStreamFilter {
   private readonly sink: ProseSink;
+  private readonly stopAtFirstExec: boolean;
   private state: "normal" | "exec" | "other" = "normal";
   /** In "normal" state: we already proved this line is prose and are streaming it live. */
   private proseMode = false;
@@ -53,24 +63,31 @@ export class ExecStreamFilter {
   private codeLines: string[] = [];
   private readonly blocks: string[] = [];
   private endedInExec = false;
+  private isHalted = false;
   private finished = false;
 
-  constructor(sink: ProseSink = () => {}) {
+  constructor(sink: ProseSink = () => {}, options: ExecStreamFilterOptions = {}) {
     this.sink = sink;
+    this.stopAtFirstExec = options.stopAtFirstExec === true;
   }
 
   /** Feed a raw assistant text delta. Prose is forwarded to the sink immediately. */
   push(delta: string): void {
     if (this.finished) throw new Error("ExecStreamFilter: push() after finish()");
+    if (this.isHalted) return;
     // claude.ai streams "\n"; normalising CRLF keeps fence detection simple.
     const text = delta.replace(/\r/g, "");
-    for (let i = 0; i < text.length; i++) this.feed(text[i] as string);
+    for (let i = 0; i < text.length; i++) {
+      if (this.isHalted) break;
+      this.feed(text[i] as string);
+    }
   }
 
   /** Flush whatever is left at the end of the reply. Safe to call more than once. */
   finish(): void {
     if (this.finished) return;
     this.finished = true;
+    if (this.isHalted) return;
     if (this.state === "exec") {
       if (this.line.length > 0) {
         // Replies often end right at the closing fence with no trailing newline.
@@ -114,6 +131,11 @@ export class ExecStreamFilter {
     return this.endedInExec;
   }
 
+  /** True once stopAtFirstExec stopped the filter after the first complete exec block. */
+  get halted(): boolean {
+    return this.isHalted;
+  }
+
   private emit(text: string): void {
     if (text.length > 0) this.sink(text);
   }
@@ -123,7 +145,10 @@ export class ExecStreamFilter {
     this.codeLines = [];
     this.fenceLen = 0;
     this.state = "normal";
-    if (code.trim().length > 0) this.blocks.push(code);
+    if (code.trim().length > 0) {
+      this.blocks.push(code);
+      if (this.stopAtFirstExec) this.isHalted = true;
+    }
   }
 
   private feed(ch: string): void {
