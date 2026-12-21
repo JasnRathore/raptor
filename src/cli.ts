@@ -105,6 +105,8 @@ interface CliOptions {
   interactive: boolean;
   /** Send a compact tool index and let the model call tools.describe(...). */
   lazyTools?: boolean;
+  /** Delete claude.ai conversations this run creates once it is finished with them. */
+  deleteConversations?: boolean;
 }
 
 function parsePercent(name: string): (value: string) => number {
@@ -559,6 +561,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         const attemptOnce = async (): Promise<CompletionResult> => {
           if (subConversationId === null) {
             subConversationId = await client.createConversation(account.orgId, activeModel, sig);
+            runConversationIds.add(subConversationId);
           }
           const rec = recorder !== null ? recorder.begin() : null;
           return client
@@ -697,6 +700,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         };
       } finally {
         outerTimeout?.resume();
+        await deleteRunConversation(subConversationId, "sub-agent");
       }
     };
     const runSubagent: RunSubagent = (request, signal) => {
@@ -803,6 +807,25 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
     let carryOver: string | null = null;
     let currentReply = "";
     let currentUserText = "";
+    /** claude.ai conversations created by this run (never conversations resumed from an earlier session). */
+    const runConversationIds = new Set<string>();
+
+    /**
+     * Delete a claude.ai conversation created by this run once it is finished
+     * with, when --delete-conversations is on. Best-effort: a failure only warns
+     * and a 404 means it is already gone. Conversations from earlier runs are
+     * never touched.
+     */
+    const deleteRunConversation = async (id: string | null, what: string): Promise<void> => {
+      if (opts.deleteConversations !== true || id === null || !runConversationIds.delete(id)) return;
+      try {
+        await client.deleteConversation(account.orgId, id);
+        ui.printInfo("Deleted the " + what + " claude.ai conversation.");
+      } catch (err) {
+        if (err instanceof ClaudeWebError && err.status === 404) return;
+        ui.printWarning("Could not delete the " + what + " claude.ai conversation: " + errorText(err));
+      }
+    };
 
     /** Characters sent and received in the current conversation; the basis of the context estimate. */
     let contextChars = 0;
@@ -830,12 +853,16 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
     };
     /** Make a saved session the active one: reattach to its claude.ai conversation when it still exists, otherwise carry its exchanges over as a summary. */
     const attachSession = async (loaded: LoadedSession, restoreModel: boolean): Promise<void> => {
+      const leavingId = conversationId;
       const state = loaded.parsed.state;
       exchanges = loaded.parsed.exchanges.slice(-20);
       pendingExec = state !== null ? [...state.pending] : [];
       carryOver = state !== null ? state.carryOver : null;
       conversationId = null;
       lastMessageUuid = null;
+      if (leavingId !== null && leavingId !== (state !== null && state.orgId === account.orgId ? state.conversationId : null)) {
+        await deleteRunConversation(leavingId, "previous");
+      }
       store.clear();
       let reattached = false;
       let why = "";
@@ -946,6 +973,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
           if (conversationId === null) {
             const id = await client.createConversation(account.orgId, activeModel, signal);
             conversationId = id;
+            runConversationIds.add(id);
             createdThisTurn = true;
             sessionLog({ type: "conversation", conversationId: id, orgId: account.orgId, model: activeModel });
           }
@@ -1064,8 +1092,10 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         // The very first request of a new conversation failed: forget the empty
         // conversation so the next attempt injects the instructions again.
         if (createdThisTurn && !anyCompletedThisTurn) {
+          const unused = conversationId;
           conversationId = null;
           lastMessageUuid = null;
+          await deleteRunConversation(unused, "unused");
         }
         if (usedCarryOver && anyCompletedThisTurn) carryOver = null;
         if (anyCompletedThisTurn) {
@@ -1175,6 +1205,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         return false;
       }
       const before = contextPercent();
+      const previousConversation = conversationId;
       carryOver = summary;
       exchanges = [];
       conversationId = null;
@@ -1186,6 +1217,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         "Compacted the conversation (it was about " + before + "% full). Your next message starts a new claude.ai conversation with the summary.",
         { force: true },
       );
+      await deleteRunConversation(previousConversation, "compacted");
       return true;
     };
 
@@ -1470,6 +1502,9 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
 
       if (initialMode !== "edit") ui.printInfo("Permission mode: " + initialMode + ". " + modeRule(initialMode));
       if (thinking) ui.printInfo("Extended thinking is on (experimental).");
+      if (opts.deleteConversations === true) {
+        ui.printInfo("Conversations created by this run will be deleted from claude.ai when finished (local session transcripts are kept).");
+      }
       if (project !== null) ui.printInfo("Project instructions: " + describeProject(project) + ".");
       {
         const own = rules.rules.filter((r) => r.source !== "built-in");
@@ -1557,6 +1592,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
                 break;
               case "new":
               case "clear": {
+                const previousConversation = conversationId;
                 const summary = buildCarryOverSummary(exchanges);
                 carryOver = summary;
                 exchanges = [];
@@ -1573,6 +1609,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
                     : "Started a new conversation.",
                   { force: true },
                 );
+                await deleteRunConversation(previousConversation, "replaced");
                 break;
               }
               case "continue": {
@@ -1715,6 +1752,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       return summary === null ? 1 : 0;
     } finally {
       process.off("SIGINT", onSigint);
+      await deleteRunConversation(conversationId, "current");
       if (writer !== null) {
         await writer.flush();
         if (writer.wrote) ui.printInfo("Session " + writer.id + " saved. Resume it with: codemode --resume " + writer.id);
@@ -1797,6 +1835,11 @@ async function main(argv: string[]): Promise<void> {
     .option(
       "--lazy-tools",
       "send a compact tool index instead of full declarations; Claude fetches declarations on demand with tools.describe(...)",
+      false,
+    )
+    .option(
+      "--delete-conversations",
+      "delete each claude.ai conversation this run creates once it is finished with it (replaced or compacted chats, sub-agents, and the active chat on exit)",
       false,
     )
     .showHelpAfterError()
