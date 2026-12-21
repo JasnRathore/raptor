@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { defaultWebFetch } from "./node-fetch.js";
 
 export const CLAUDE_WEB_BASE_URL = "https://claude.ai";
 
@@ -412,7 +413,7 @@ export class ClaudeWebClient {
 
   constructor(opts: ClaudeWebClientOptions) {
     this.baseUrl = (opts.baseUrl ?? CLAUDE_WEB_BASE_URL).replace(/\/+$/, "");
-    this.fetchImpl = opts.fetch ?? fetch;
+    this.fetchImpl = opts.fetch ?? defaultWebFetch();
     this.userAgent = opts.userAgent ?? DEFAULT_USER_AGENT;
     this.timezone = resolveTimezone(opts.timezone);
     this.onCookieChange = opts.onCookieChange;
