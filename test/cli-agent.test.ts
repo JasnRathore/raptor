@@ -179,6 +179,41 @@ describe("agent.run sub-agents (fake claude.ai web API)", () => {
     }
   });
 
+  it("keeps the sub-agent's store across its exec calls and separate from the parent's", async () => {
+    const { workspace: ws, home } = await workspace("ws-store");
+    const parentCode = [
+      'store("shared", "parent");',
+      'const r = await tools.agent.run({ prompt: "Use the store" });',
+      "text(JSON.stringify({ report: r.text, parent: load(\"shared\") }));",
+    ].join("\n");
+    const fake = await startFakeClaude([
+      { text: execBlock(parentCode) },
+      { text: execBlock('store("counter", 1); store("shared", "sub"); text("step one");') },
+      {
+        text: execBlock(
+          'const c = load("counter"); store("counter", c + 1); text(`counter=${c}->${load("counter")} shared=${load("shared")}`);',
+        ),
+      },
+      { text: "Sub done." },
+      { text: "Parent done." },
+    ]);
+    try {
+      const result = await runCli(["--no-session", "store isolation"], ws, fake, home);
+      assert.equal(result.code, 0, result.stderr);
+      const completions = fake.completions();
+      assert.equal(completions.length, 5);
+      assert.ok((completions[3]!.body.prompt as string).includes("counter=1->2 shared=sub"));
+      const parentSecond = completions[4]!.body.prompt as string;
+      assert.ok(
+        parentSecond.includes('{"report":"Sub done.","parent":"parent"}'),
+        "the sub-agent's store changes must not leak into the parent's store",
+      );
+      assert.match(result.stdout, /Parent done\./);
+    } finally {
+      await fake.close();
+    }
+  });
+
   it("reports the sub-agent's maxTurns stop reason", async () => {
     const { workspace: ws, home } = await workspace("ws-max");
     const parentCode = [

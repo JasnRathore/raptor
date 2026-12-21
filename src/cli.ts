@@ -611,6 +611,9 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         onInfo: (message) => ui.printInfo("sub-agent: " + message),
       };
 
+      // One store per sub-agent conversation: shared across its exec calls and
+      // separate from the parent's store.
+      const subStore = new Map<string, unknown>();
       const runSubExec = async (code: string, execAbort?: AbortSignal): Promise<ExecResult> => {
         const execController = new AbortController();
         const onOuterAbort = () => execController.abort();
@@ -624,7 +627,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         try {
           return await runExecSandbox(code, {
             tools: subagentTools,
-            store: new Map<string, unknown>(),
+            store: subStore,
             timeoutMs: opts.timeout,
             signal: thisSignal,
             onTimeoutControl: (control) => {
