@@ -8,6 +8,8 @@ import { MODE_NAMES, applyPermissions, describeMode, modeNotice, modeRule, parse
 import { EFFORT_LEVELS, effortGuidance, effortNote, effortNotice, parseEffort, type EffortLevel } from "./effort.js";
 import { describeProject, loadProjectInstructions, projectNotice, type ProjectInstructions } from "./project-instructions.js";
 import { evaluateShell, formatRules, loadRules, type RuleSet } from "./rules.js";
+import { expandCustomCommand, formatCustomCommand, loadCustomCommands, type CustomCommand } from "./commands.js";
+import { expandFileMentions } from "./mentions.js";
 import { formatSnapshotChange, SnapshotStore } from "./snapshots.js";
 import {
   ClaudeWebClient,
@@ -469,6 +471,9 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
     const initialRules = await loadRules(workspaceRoot, paths.home);
     let rules: RuleSet = initialRules.rules;
     let ruleFiles: string[] = initialRules.files;
+    /** Markdown slash commands from ~/.codemode/commands and .codemode/commands (see /commands). */
+    const initialCommands = await loadCustomCommands(workspaceRoot, paths.home);
+    let customCommands = new Map<string, CustomCommand>(initialCommands.commands.map((c) => [c.name, c]));
     /** Workspace snapshots for /undo and /redo (interactive sessions only). */
     const snapshots: SnapshotStore | null = interactive ? await SnapshotStore.open({ workspaceRoot, home: paths.home }) : null;
 
@@ -1033,11 +1038,47 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       for (const line of formatRules(rules, ruleFiles)) ui.printInfo(line, { force: true });
     };
 
+    /** Expand `@file` mentions and send the message. */
+    const sendPreparedMessage = async (raw: string): Promise<TurnSummary | null> => {
+      const expanded = await expandFileMentions(raw, { workspaceRoot });
+      for (const w of expanded.warnings) ui.printWarning(w);
+      for (const m of expanded.included) {
+        ui.printInfo(
+          "Attached " + m.path + " (" + (m.lines === 1 ? "1 line" : m.lines + " lines") + (m.truncated ? ", truncated" : "") + ")",
+        );
+      }
+      return sendUserMessage(expanded.text);
+    };
+
+    const handleCommandsCommand = (arg: string): void => {
+      if (arg.trim().length > 0) {
+        ui.printWarning("Usage: /commands");
+        return;
+      }
+      if (customCommands.size === 0) {
+        ui.printInfo(
+          "No custom commands. Add markdown files to .codemode/commands/ (project) or " + paths.home + "/commands/ (global), then /reload or restart.",
+          { force: true },
+        );
+        return;
+      }
+      ui.printInfo(
+        "Custom commands (" + customCommands.size + "). Type /name args; $ARGUMENTS and $1..$9 in the template are replaced, and @file mentions are attached:",
+        { force: true },
+      );
+      for (const cmd of [...customCommands.values()].sort((a, b) => a.name.localeCompare(b.name))) {
+        ui.printInfo(formatCustomCommand(cmd), { force: true });
+      }
+    };
+
     const handleReloadCommand = async (): Promise<void> => {
       const loaded = await loadProjectInstructions(workspaceRoot, paths.home);
       for (const w of loaded.warnings) ui.printWarning(w);
       const before = project?.hash ?? "";
       project = loaded.project;
+      const loadedCommands = await loadCustomCommands(workspaceRoot, paths.home);
+      for (const w of loadedCommands.warnings) ui.printWarning(w);
+      customCommands = new Map(loadedCommands.commands.map((c) => [c.name, c]));
       if ((project?.hash ?? "") === before) {
         ui.printInfo(
           project === null
@@ -1045,12 +1086,16 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
             : "Project instructions are unchanged (" + describeProject(project) + ").",
           { force: true },
         );
-        return;
+      } else {
+        ui.printInfo(
+          project === null
+            ? "Project instructions removed. Claude is told with your next message."
+            : "Reloaded project instructions: " + describeProject(project) + ". Claude gets them with your next message.",
+          { force: true },
+        );
       }
       ui.printInfo(
-        project === null
-          ? "Project instructions removed. Claude is told with your next message."
-          : "Reloaded project instructions: " + describeProject(project) + ". Claude gets them with your next message.",
+        "Custom commands: " + loadedCommands.commands.length + " loaded from " + (loadedCommands.files.length === 0 ? "no files" : loadedCommands.files.length + " file" + (loadedCommands.files.length === 1 ? "" : "s")) + ".",
         { force: true },
       );
     };
@@ -1229,6 +1274,11 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         for (const w of initialRules.warnings) ui.printWarning(w);
       }
       for (const w of initialProject.warnings) ui.printWarning(w);
+      for (const w of initialCommands.warnings) ui.printWarning(w);
+      if (customCommands.size > 0) {
+        const names = [...customCommands.keys()].sort().map((n) => "/" + n).join(" ");
+        ui.printInfo("Custom commands: " + names + " (/commands lists them).");
+      }
       if (initialEffort !== "medium") ui.printInfo("Effort: " + initialEffort + ".");
 
       {
@@ -1377,6 +1427,9 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
               case "reload":
                 await handleReloadCommand();
                 break;
+              case "commands":
+                handleCommandsCommand(arg);
+                break;
               case "models":
                 handleModelsCommand(arg);
                 break;
@@ -1426,19 +1479,33 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
                 await attachSession(loaded, false);
                 break;
               }
-              default:
+              default: {
+                const custom = customCommands.get(name);
+                if (custom !== undefined) {
+                  await sendPreparedMessage(expandCustomCommand(custom, arg));
+                  break;
+                }
                 ui.printError(`Unknown command: /${name}. Type /help to see the available commands.`);
                 break;
+              }
             }
             continue;
           }
 
-          await sendUserMessage(input);
+          await sendPreparedMessage(input);
         }
         return 0;
       }
 
-      const summary = await sendUserMessage(promptText);
+      let outgoing = promptText;
+      {
+        const oneShotCommand = /^\/([A-Za-z][\w-]*)(?:\s+([\s\S]*))?$/.exec(promptText.trim());
+        if (oneShotCommand !== null) {
+          const custom = customCommands.get((oneShotCommand[1] ?? "").toLowerCase());
+          if (custom !== undefined) outgoing = expandCustomCommand(custom, (oneShotCommand[2] ?? "").trim());
+        }
+      }
+      const summary = await sendPreparedMessage(outgoing);
       return summary === null ? 1 : 0;
     } finally {
       process.off("SIGINT", onSigint);

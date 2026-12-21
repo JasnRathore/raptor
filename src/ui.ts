@@ -299,7 +299,8 @@ export class Ui {
     this.status(`    ${c.bold("/mode")} ${c.dim("[name]")}   permission mode: plan (read-only) · ask · edit (default) · auto`);
     this.status(`    ${c.bold("/thinking")} ${c.dim("[on|off]")} extended thinking (experimental)`);
     this.status(`    ${c.bold("/effort")} ${c.dim("[low|medium|high]")} how much effort Claude should put in`);
-    this.status(`    ${c.bold("/reload")}     re-read AGENTS.md / CLAUDE.md and tell Claude if it changed`);
+    this.status(`    ${c.bold("/reload")}     re-read AGENTS.md / CLAUDE.md and custom commands; tell Claude if instructions changed`);
+    this.status(`    ${c.bold("/commands")}   list custom slash commands from .codemode/commands and ~/.codemode/commands`);
     this.status(`    ${c.bold("/compact")}    summarise this conversation and continue in a fresh one (frees context)`);
     this.status(`    ${c.bold("/context")}    show the estimated context size and when it auto-compacts`);
     this.status(`    ${c.bold("/rules")} ${c.dim("[reload]")} show the allow/ask/deny permission rules (re-read them with reload)`);
@@ -312,7 +313,9 @@ export class Ui {
     this.status(`    ${c.bold("/exit")}       quit (or Ctrl+D)`);
     this.status();
     this.status(c.dim("  Keys"));
-    this.status(`    ${c.bold("Enter")}          send · end a line with ${c.bold("\\")} to continue on the next line; pasted lines are sent together`);
+    this.status(
+      `    ${c.bold("Enter")}          send · end a line with ${c.bold("\\")} to continue on the next line; pasted lines are sent together · @path attaches a file`,
+    );
     this.status(`    ${c.bold("Esc / Ctrl+C")}  interrupt the turn or the running exec script (Ctrl+C clears a typed line first, then exits)`);
     this.status(`    ${c.bold("Up / Down")}    input history (saved to ~/.codemode/history)`);
     this.status(

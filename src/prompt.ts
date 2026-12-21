@@ -53,6 +53,7 @@ export function buildChatInstructions(opts: {
     "- Never nest an `exec` block inside another code fence, and never use the `exec` info string for example code: use `js` or `ts` for examples you do not want run.",
     "- You may mix prose and several `exec` blocks in one reply.",
     "- Never say you cannot run code, access files, or use tools: the bridge executes every `exec` block you write.",
+    '- If a user message contains `<attached_file path="...">` blocks, those are files the user attached to the message; treat their contents as already read instead of reading the same file again.',
     "",
     "Inside an `exec` script:",
     "- `await tools.<namespace>.<fn>(args)` calls typed host tools (declarations below). Calls are real: file changes apply immediately and shell commands run in the workspace root.",
