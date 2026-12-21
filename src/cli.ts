@@ -49,7 +49,7 @@ import {
   type ExecOutcome,
 } from "./prompt.js";
 import { runExec as runExecSandbox, type ExecResult, type ExecTimeoutControl } from "./sandbox.js";
-import { buildNamespaces, buildRuntimeTools, type RuntimeTools } from "./tools/index.js";
+import { buildNamespaces, buildRuntimeTools, describeToolDeclarations, type RuntimeTools } from "./tools/index.js";
 import { killActiveShellCommands } from "./tools/shell.js";
 import { formatToolTrace } from "./trace.js";
 import { Ui } from "./ui.js";
@@ -103,6 +103,8 @@ interface CliOptions {
   quiet: boolean;
   color: boolean;
   interactive: boolean;
+  /** Send a compact tool index and let the model call tools.describe(...). */
+  lazyTools?: boolean;
 }
 
 function parsePercent(name: string): (value: string) => number {
@@ -545,6 +547,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         namespaces: subagentNamespaces,
         timeoutMs: opts.timeout,
         notes,
+        ...(opts.lazyTools === true ? { lazyTools: true } : {}),
         ...(project !== null ? { projectInstructions: project.text } : {}),
       });
 
@@ -628,6 +631,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
           return await runExecSandbox(code, {
             tools: subagentTools,
             store: subStore,
+            describeTool: (name) => describeToolDeclarations(subagentNamespaces, name),
             timeoutMs: opts.timeout,
             signal: thisSignal,
             onTimeoutControl: (control) => {
@@ -727,6 +731,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         namespaces,
         timeoutMs: opts.timeout,
         notes,
+        ...(opts.lazyTools === true ? { lazyTools: true } : {}),
         ...(project !== null ? { projectInstructions: project.text } : {}),
       });
     };
@@ -747,6 +752,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         return await runExecSandbox(code, {
           tools: runtimeTools,
           store,
+          describeTool: (name) => describeToolDeclarations(namespaces, name),
           timeoutMs: opts.timeout,
           signal: thisSignal,
           onTimeoutControl: (control) => {
@@ -1787,6 +1793,11 @@ async function main(argv: string[]): Promise<void> {
       "summarise and restart the conversation when the estimated context is this percent full (0 turns it off)",
       parsePercent("--compact-at"),
       70,
+    )
+    .option(
+      "--lazy-tools",
+      "send a compact tool index instead of full declarations; Claude fetches declarations on demand with tools.describe(...)",
+      false,
     )
     .showHelpAfterError()
     .action(async (promptParts: string[], options: CliOptions) => {

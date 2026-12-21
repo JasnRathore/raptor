@@ -1,4 +1,4 @@
-import { renderToolDeclarations, type ToolNamespace } from "./tools/index.js";
+import { renderToolDeclarations, renderToolIndex, type ToolNamespace } from "./tools/index.js";
 
 /** Fallback when the account payload does not list a model; the CLI prefers the account's own list. */
 export const DEFAULT_MODEL = "claude-sonnet-5-5";
@@ -24,10 +24,12 @@ export function buildChatInstructions(opts: {
   notes?: string[];
   /** The user's AGENTS.md / CLAUDE.md text, already combined. Omitted when there is none. */
   projectInstructions?: string;
+  /** Send a compact tool index instead of full declarations; the model fetches details with tools.describe(...). */
+  lazyTools?: boolean;
 }): string {
   const platform = opts.platform ?? process.platform;
   const timeoutMs = opts.timeoutMs ?? 180_000;
-  const declarations = renderToolDeclarations(opts.namespaces);
+  const declarations = opts.lazyTools === true ? renderToolIndex(opts.namespaces) : renderToolDeclarations(opts.namespaces);
   const notes = opts.notes ?? [];
   const hasTool = (namespace: string, tool: string): boolean =>
     opts.namespaces.some((ns) => ns.name === namespace && ns.tools.some((t) => t.name === tool));
@@ -58,6 +60,11 @@ export function buildChatInstructions(opts: {
     '- If a user message contains `<attached_file path="...">` blocks, those are files the user attached to the message; treat their contents as already read instead of reading the same file again.',
     "",
     "Inside an `exec` script:",
+    ...(opts.lazyTools === true
+      ? [
+          "- Lazy tool declarations: the block at the end lists only namespaces and tool names. Before calling tools in a namespace for the first time, call `tools.describe(\"<namespace>\")` (or `tools.describe(\"<namespace>.<fn>\")`) to fetch its full TypeScript declarations and descriptions.",
+        ]
+      : []),
     "- `await tools.<namespace>.<fn>(args)` calls typed host tools (declarations below). Calls are real: file changes apply immediately and shell commands run in the workspace root.",
     "- `text(...parts)` sends output back to you. ONLY what you pass to `text()` (or return from the script) comes back to you; raw tool payloads stay out of your context, so filter and summarize in code. Non-string values are JSON-formatted; arguments are joined with spaces.",
     "- `store(key, value)` and `load(key)` keep values across exec calls in this session without spending context tokens.",

@@ -330,6 +330,41 @@ describe("sandbox exec", () => {
     assert.equal(store.size, 4);
   });
 
+  it("exposes tools.describe backed by the host describeTool callback", async () => {
+    const seen: string[] = [];
+    const res = await runExec(
+      `const docs = tools.describe("git");
+       let unavailable = "";
+       try { tools.describe("nope"); } catch (err) { unavailable = err.message; }
+       text(docs, "|", unavailable);`,
+      {
+        tools: mathTools(),
+        describeTool: (name) => {
+          seen.push(name);
+          if (name === "git") return "declare namespace tools { namespace git { function status(): Promise<unknown>; } }";
+          throw new ToolError(`tools.describe: unknown namespace or tool "${name}"`);
+        },
+      },
+    );
+    assert.equal(res.isError, false);
+    assert.equal(
+      res.output,
+      'declare namespace tools { namespace git { function status(): Promise<unknown>; } } | tools.describe: unknown namespace or tool "nope"',
+    );
+    assert.deepEqual(seen, ["git", "nope"]);
+
+    const badArg = await runExec(`tools.describe(42);`, {
+      tools: mathTools(),
+      describeTool: () => "x",
+    });
+    assert.equal(badArg.isError, true);
+    assert.match(badArg.error ?? "", /tools\.describe\(name\): name must be a string/);
+
+    const missing = await runExec(`tools.describe("git");`, { tools: mathTools() });
+    assert.equal(missing.isError, true);
+    assert.match(missing.error ?? "", /tools\.describe is not available in this sandbox/);
+  });
+
   it("supports timers inside the sandbox", async () => {
     const res = await runExec(
       `const waited = await new Promise((resolve) => setTimeout(() => resolve("done"), 20)); text(waited);`,

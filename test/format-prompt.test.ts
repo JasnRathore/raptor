@@ -58,6 +58,7 @@ describe("prompt and tool catalog", () => {
     assert.match(declarations, /function fetch\(args: \{ url: string/);
     assert.match(declarations, /function user\(args: \{ question: string/);
     assert.match(declarations, /function run\(args: \{ prompt: string/);
+    assert.match(declarations, /function describe\(name: string\): string;/);
     assert.ok(declarations.trimEnd().endsWith("}"));
   });
 
@@ -87,6 +88,20 @@ describe("prompt and tool catalog", () => {
     assert.ok(!bareInstructions.includes("tools.web.fetch"));
     assert.ok(!bareInstructions.includes("tools.ask.user"));
     assert.ok(!bareInstructions.includes("`shell.run`"));
+  });
+
+  it("sends a compact tool index instead of full declarations in lazy mode", () => {
+    const instructions = buildChatInstructions({ workspaceRoot: "D:\\work", platform: "win32", namespaces, lazyTools: true });
+    assert.ok(instructions.includes("Lazy tool declarations"));
+    assert.ok(instructions.includes('tools.describe("<namespace>")'));
+    assert.ok(instructions.includes("function describe(name: string): string;"));
+    assert.ok(instructions.includes("// git: status, diff, log"));
+    assert.ok(instructions.includes("// fs: readFile, writeFile, editFile, listDir, glob, grep"));
+    assert.ok(instructions.includes("// agent: run"));
+    assert.ok(!instructions.includes("namespace git {"), "full declarations are left out");
+    assert.ok(!instructions.includes("function status(): Promise<"), "full signatures are left out");
+    assert.ok(!instructions.includes("declare namespace tools {\n  namespace"), "only the index is embedded");
+    assert.ok(!buildChatInstructions({ workspaceRoot: "D:\\work", namespaces }).includes("Lazy tool declarations"));
   });
 
   it("wraps the first message with instructions and the user message", () => {

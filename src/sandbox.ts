@@ -28,6 +28,8 @@ export interface SandboxOptions {
   timeoutMs?: number;
   /** Cap on what is returned to the model. */
   maxOutputChars?: number;
+  /** Backing implementation for the sandbox's `tools.describe(name)` helper (returns declarations for one namespace or tool). */
+  describeTool?: (name: string) => string;
   /** Called before the script starts with a handle that can pause and resume its wall-clock timeout. */
   onTimeoutControl?: (control: ExecTimeoutControl) => void;
   /** Called after a timeout fires, before the result is returned (e.g. to kill spawned shell commands). */
@@ -227,8 +229,16 @@ export async function runExec(code: string, opts: SandboxOptions): Promise<ExecR
   const timers = new Map<number, ReturnType<typeof setTimeout>>();
   const intervals = new Map<number, ReturnType<typeof setInterval>>();
 
+  const wrappedTools: Record<string, unknown> = wrapTools(opts.tools, emit, () => closed);
+  wrappedTools["describe"] = (name: unknown): string => {
+    if (closed) throw new Error("Interrupted.");
+    if (typeof name !== "string") throw new Error('tools.describe(name): name must be a string such as "git" or "git.status"');
+    if (opts.describeTool === undefined) throw new Error("tools.describe is not available in this sandbox");
+    return opts.describeTool(name);
+  };
+
   const sandbox: Record<string, unknown> = {
-    tools: wrapTools(opts.tools, emit, () => closed),
+    tools: wrappedTools,
     text: (...parts: unknown[]) => {
       outputChunks.push(parts.map(formatPart).join(" "));
     },
