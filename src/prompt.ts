@@ -188,3 +188,36 @@ export function buildMisfenceNudge(): string {
     "If you meant to run it, send it again in an `exec` block. If it was only an example for the user, say so in one short sentence and do not repeat it.",
   ].join("\n");
 }
+
+/** Sent in the old conversation to get a handoff summary before it is replaced by a new one. */
+export function buildCompactionRequest(): string {
+  return [
+    "[codemode] This conversation has grown long, so it will be restarted as a new one. Write a handoff summary for yourself now.",
+    "Reply in plain text only: do not use an exec block or any tool in this reply.",
+    "Cover: the user's overall goal; what has been done so far (files changed, commands that mattered, their results); decisions and constraints the user gave; the current state and exactly what remains; and anything the next conversation must know (paths, names, gotchas, failing tests).",
+    "Be specific and concise, about 500 words at most.",
+  ].join("\n");
+}
+
+export const COMPACTION_SUMMARY_MAX_CHARS = 8_000;
+
+/** Wrap the summary Claude wrote so it can seed the next conversation. Null when there is nothing to carry. */
+export function buildCompactionSummary(summary: string, storeKeys: string[] = []): string | null {
+  const body = summary.replace(/<\/?previous_conversation_summary>/g, "").trim();
+  if (body.length === 0) return null;
+  const clipped =
+    body.length > COMPACTION_SUMMARY_MAX_CHARS
+      ? body.slice(0, COMPACTION_SUMMARY_MAX_CHARS) + "\n[summary cut off: " + (body.length - COMPACTION_SUMMARY_MAX_CHARS) + " more characters]"
+      : body;
+  const lines = [
+    "<previous_conversation_summary>",
+    "The previous claude.ai conversation grew long, so you wrote this handoff summary at its end. Treat it as background; re-read files instead of trusting details that may have changed since.",
+    "",
+    clipped,
+  ];
+  if (storeKeys.length > 0) {
+    lines.push("", "store() still holds these keys from earlier scripts: " + storeKeys.slice(0, 40).join(", ") + ".");
+  }
+  lines.push("", "Continue seamlessly and do not mention this summary unless it is relevant.", "</previous_conversation_summary>");
+  return lines.join("\n");
+}

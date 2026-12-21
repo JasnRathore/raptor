@@ -36,6 +36,8 @@ import {
   DEFAULT_MODEL,
   buildCarryOverSummary,
   buildChatInstructions,
+  buildCompactionRequest,
+  buildCompactionSummary,
   type ConversationExchange,
   type ExecOutcome,
 } from "./prompt.js";
@@ -84,6 +86,8 @@ interface CliOptions {
   thinking?: boolean;
   /** Effort hint: low, medium or high (--effort). */
   effort?: string;
+  /** Auto-compact when the estimated context is this percent full; 0 turns it off. */
+  compactAt?: number;
   model?: string;
   maxTurns: number;
   timeout: number;
@@ -92,6 +96,14 @@ interface CliOptions {
   quiet: boolean;
   color: boolean;
   interactive: boolean;
+}
+
+function parsePercent(name: string): (value: string) => number {
+  return (value: string): number => {
+    const n = Number(value);
+    if (!Number.isFinite(n) || n < 0 || n > 95) throw new Error(name + " must be a number from 0 to 95 (0 turns it off), got: " + value);
+    return n;
+  };
 }
 
 function parsePositiveInt(flag: string): (value: string) => number {
@@ -570,6 +582,9 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
     let currentReply = "";
     let currentUserText = "";
 
+    /** Characters sent and received in the current conversation; the basis of the context estimate. */
+    let contextChars = 0;
+
     // ---- local session transcript (--continue, --resume, /sessions, /resume) ----
     const sessions = opts.session === false ? null : SessionStore.forHome(paths.home, workspaceRoot);
     let writer: SessionWriter | null = sessions !== null ? sessions.create(activeModel) : null;
@@ -588,6 +603,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         mode: toldMode,
         effort: toldEffort,
         project: toldProject,
+        contextChars,
       });
     };
     /** Make a saved session the active one: reattach to its claude.ai conversation when it still exists, otherwise carry its exchanges over as a summary. */
@@ -616,6 +632,9 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         }
       }
       if (!reattached && carryOver === null) carryOver = buildCarryOverSummary(exchanges);
+      contextChars = reattached
+        ? (state?.contextChars ?? exchanges.reduce((n, e) => n + e.user.length + e.assistant.length, 0))
+        : 0;
       if (restoreModel && state !== null && state.model.length > 0 && account.models.some((m) => m.id === state.model)) {
         activeModel = state.model;
       }
@@ -738,6 +757,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
           try {
             const result = await attemptOnce();
             anyCompletedThisTurn = true;
+            contextChars += req.prompt.length + result.text.length;
             if (result.messageUuid !== null && result.messageUuid.length > 0) {
               lastMessageUuid = result.messageUuid;
             } else if (conversationId !== null) {
@@ -881,9 +901,84 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       return true;
     };
 
+    const contextWindowOf = (): number => account.models.find((m) => m.id === activeModel)?.contextWindow ?? 200_000;
+    const estimatedTokens = (): number => Math.round(contextChars / 3.5);
+    const contextPercent = (): number => Math.round((estimatedTokens() / contextWindowOf()) * 100);
+    const compactAtPercent = opts.compactAt ?? 70;
+    const kTokens = (n: number): string => (n >= 1000 ? String(Math.round(n / 100) / 10) + "k" : String(n));
+
+    /**
+     * Ask Claude for a handoff summary in the current conversation, then drop the
+     * conversation: the next message starts a new one seeded with the summary.
+     * If the summary cannot be had, fall back to the local exchange summary.
+     */
+    const compactConversation = async (auto: boolean): Promise<boolean> => {
+      if (conversationId === null) {
+        if (!auto) ui.printInfo("Nothing to compact yet: there is no conversation.", { force: true });
+        return false;
+      }
+      const EXEC_FENCE = new RegExp("^" + "`".repeat(3) + "exec", "m");
+      const compactController = new AbortController();
+      controller = compactController;
+      ui.startSpinner("Summarising the conversation", { hint: "Esc to interrupt", hintDelaySeconds: 3 });
+      let written: string | null = null;
+      let interrupted = false;
+      try {
+        const reply = await client.streamCompletion({
+          orgId: account.orgId,
+          conversationId,
+          prompt: buildCompactionRequest(),
+          model: activeModel,
+          parentMessageUuid: lastMessageUuid,
+          signal: compactController.signal,
+        });
+        const body = reply.text.trim();
+        if (body.length > 0 && !EXEC_FENCE.test(body)) written = body;
+        else ui.printWarning("Claude's summary was empty or tried to run code; using a shorter local summary instead.");
+      } catch (err) {
+        if (compactController.signal.aborted) interrupted = true;
+        else ui.printWarning("Could not get a summary from Claude (" + errorText(err) + "); using a shorter local summary instead.");
+      } finally {
+        controller = null;
+        ui.stopSpinner();
+      }
+      if (interrupted) {
+        ui.printWarning("Interrupted. The conversation was not compacted.");
+        return false;
+      }
+      const summary =
+        written !== null ? buildCompactionSummary(written, [...store.keys()]) : buildCarryOverSummary(exchanges);
+      if (summary === null) {
+        ui.printInfo("Nothing to summarise yet.", { force: true });
+        return false;
+      }
+      const before = contextPercent();
+      carryOver = summary;
+      exchanges = [];
+      conversationId = null;
+      lastMessageUuid = null;
+      contextChars = 0;
+      sessionLog({ type: "compact", summaryChars: summary.length });
+      saveState();
+      ui.printInfo(
+        "Compacted the conversation (it was about " + before + "% full). Your next message starts a new claude.ai conversation with the summary.",
+        { force: true },
+      );
+      return true;
+    };
+
+    const autoCompactIfNeeded = async (): Promise<void> => {
+      if (compactAtPercent <= 0 || conversationId === null || pendingExec.length > 0) return;
+      const pct = contextPercent();
+      if (pct < compactAtPercent) return;
+      ui.printInfo("The conversation is about " + pct + "% full; compacting it before your message.", { force: true });
+      await compactConversation(true);
+    };
+
     /** Run one user message; on an auth failure in interactive mode, sign in again and retry once. */
     const sendUserMessage = async (text: string): Promise<TurnSummary | null> => {
       lastTurnError = null;
+      await autoCompactIfNeeded();
       const first = await handleMessage(text);
       if (first === null && isAuthError(lastTurnError) && reader !== null && !quitRequested) {
         if (await relogin()) return handleMessage(text);
@@ -1158,6 +1253,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
                 conversationId = null;
                 lastMessageUuid = null;
                 store.clear();
+                contextChars = 0;
                 sessionLog({ type: "new" });
                 saveState();
                 ui.printInfo(
@@ -1198,6 +1294,18 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
                 } catch (err) {
                   ui.printError(`Could not remove ${paths.file}: ${errorText(err)}`);
                 }
+                break;
+              }
+              case "compact":
+                await compactConversation(false);
+                break;
+              case "context": {
+                ui.printInfo(
+                  "Context: about " + kTokens(estimatedTokens()) + " of " + kTokens(contextWindowOf()) + " tokens (" + contextPercent() + "%), estimated from message sizes; claude.ai does not report token counts. " +
+                    (compactAtPercent > 0 ? "Auto-compacts at " + compactAtPercent + "%." : "Auto-compaction is off.") +
+                    " /compact summarises now.",
+                  { force: true },
+                );
                 break;
               }
               case "reload":
@@ -1341,6 +1449,12 @@ async function main(argv: string[]): Promise<void> {
     )
     .option("--thinking", "turn on extended thinking (experimental; see /thinking)", false)
     .option("--effort <level>", "effort hint for Claude: low, medium or high (default medium)")
+    .option(
+      "--compact-at <percent>",
+      "summarise and restart the conversation when the estimated context is this percent full (0 turns it off)",
+      parsePercent("--compact-at"),
+      70,
+    )
     .showHelpAfterError()
     .action(async (promptParts: string[], options: CliOptions) => {
       const code = await runCli(promptParts, options);

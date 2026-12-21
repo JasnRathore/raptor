@@ -26,6 +26,8 @@ export interface SessionState {
   effort?: string;
   /** Hash of the project instructions the conversation was last told about; absent when it was told none. */
   project?: string;
+  /** Characters sent and received in the current conversation, for the context estimate. */
+  contextChars?: number;
 }
 
 export type SessionEvent =
@@ -35,6 +37,7 @@ export type SessionEvent =
   | { type: "exec"; code: string }
   | { type: "exec_result"; ok: boolean; ms: number; output: string }
   | { type: "new" }
+  | { type: "compact"; summaryChars: number }
   | ({ type: "state" } & SessionState);
 
 export interface SessionHeader {
@@ -126,6 +129,9 @@ function parseState(raw: Record<string, unknown>): SessionState | null {
     ...(nonEmpty(raw["mode"]) !== null ? { mode: nonEmpty(raw["mode"]) as string } : {}),
     ...(nonEmpty(raw["effort"]) !== null ? { effort: nonEmpty(raw["effort"]) as string } : {}),
     ...(nonEmpty(raw["project"]) !== null ? { project: nonEmpty(raw["project"]) as string } : {}),
+    ...(typeof raw["contextChars"] === "number" && Number.isFinite(raw["contextChars"]) && raw["contextChars"] >= 0
+      ? { contextChars: raw["contextChars"] }
+      : {}),
   };
 }
 
@@ -177,6 +183,7 @@ export function parseSession(text: string): ParsedSession {
         break;
       }
       case "new":
+      case "compact":
         exchanges = [];
         break;
       case "state": {

@@ -300,6 +300,8 @@ export class Ui {
     this.status(`    ${c.bold("/thinking")} ${c.dim("[on|off]")} extended thinking (experimental)`);
     this.status(`    ${c.bold("/effort")} ${c.dim("[low|medium|high]")} how much effort Claude should put in`);
     this.status(`    ${c.bold("/reload")}     re-read AGENTS.md / CLAUDE.md and tell Claude if it changed`);
+    this.status(`    ${c.bold("/compact")}    summarise this conversation and continue in a fresh one (frees context)`);
+    this.status(`    ${c.bold("/context")}    show the estimated context size and when it auto-compacts`);
     this.status(`    ${c.bold("/model")} ${c.dim("[id]")} switch the claude.ai model (no id lists the models on your plan)`);
     this.status(`    ${c.bold("/diff")}       show workspace changes (git diff --stat) and how to undo them`);
     this.status(`    ${c.bold("/usage")}      show the claude.ai usage snapshot from the last reply`);
