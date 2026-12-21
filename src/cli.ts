@@ -38,11 +38,14 @@ import {
   type WebUsage,
 } from "./claude-web.js";
 import {
+  ACCOUNT_NAME_RE,
   clearConfig,
   getConfigPaths,
   loadConfig,
   loadHistory,
+  removeAccount,
   resolveCookie,
+  saveAccount,
   saveConfigCookie,
   saveHistory,
   type ConfigPaths,
@@ -53,6 +56,7 @@ import { ensureTuiRuntime } from "./tui-runtime.js";
 import type { TuiApp } from "./tui.js";
 import {
   DEFAULT_MODEL,
+  buildAccountHandoff,
   buildCarryOverSummary,
   buildChatInstructions,
   buildCompactionRequest,
@@ -430,6 +434,9 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       savedAtLogin = login.saved;
     }
     let activeCred: ResolvedCredential = cred;
+    const startCred: ResolvedCredential = cred;
+    /** Name of the saved /account in use, or null for the default (startup) credential. */
+    let activeAccountName: string | null = null;
     let loggedOut = false;
 
     // ---- client + account --------------------------------------------------
@@ -442,6 +449,16 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       saveChain = saveChain
         .then(async () => {
           if (loggedOut) return;
+          if (activeAccountName !== null) {
+            // A named account rotated its key: keep it in its own slot, never over the default session.
+            try {
+              await saveAccount(paths, activeAccountName, header);
+              if (opts.verbose) ui.printInfo("claude.ai rotated the session key for account " + activeAccountName + "; saved the new one.");
+            } catch {
+              /* best effort */
+            }
+            return;
+          }
           const source = activeCred.source;
           const mayWrite = source === "config" || savedAtLogin;
           try {
@@ -1221,6 +1238,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       const login = await loginWithReader({ reader, ui, paths, baseUrl });
       if (login === null) return false;
       activeCred = login.credential;
+      activeAccountName = null;
       savedAtLogin = savedAtLogin || login.saved;
       loggedOut = false;
       lastSavedKey = activeCred.sessionKey;
@@ -1238,6 +1256,161 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       }
       client = next;
       return true;
+    };
+
+    // ---- multiple claude.ai accounts (/account) ---------------------------
+    const accountEntries = async (): Promise<Array<{ name: string; key: string }>> => {
+      const cfg = await loadConfig(paths);
+      return Object.entries(cfg?.accounts ?? {})
+        .map(([name, key]) => ({ name, key }))
+        .sort((a, b) => a.name.localeCompare(b.name));
+    };
+
+    /** The next account to try: saved accounts in name order after the current one, then the default credential. */
+    const nextAccountName = async (): Promise<string | null> => {
+      const names = (await accountEntries()).filter((e) => e.key !== activeCred.sessionKey).map((e) => e.name);
+      const idx = activeAccountName === null ? -1 : names.findIndex((n) => n.localeCompare(activeAccountName as string) > 0);
+      const rotated = idx <= 0 ? names : [...names.slice(idx), ...names.slice(0, idx)];
+      const candidates = rotated.filter((n) => n !== activeAccountName);
+      if (activeAccountName !== null && resolveCookie(process.env, await loadConfig(paths)) !== null) candidates.push("default");
+      return candidates[0] ?? null;
+    };
+
+    /**
+     * Move the session to another claude.ai account. The old chat lives under the
+     * old account and cannot be opened from the new one, so the recent exchanges
+     * are carried over as a transcript that seeds a fresh conversation.
+     */
+    const switchAccount = async (target: string): Promise<boolean> => {
+      let cookie: string;
+      let key: string;
+      let name: string | null;
+      let source: ResolvedCredential["source"] = "login";
+      if (target.toLowerCase() === "default") {
+        const fresh = resolveCookie(process.env, await loadConfig(paths)) ?? startCred;
+        cookie = fresh.cookie;
+        key = fresh.sessionKey;
+        source = fresh.source;
+        name = null;
+      } else {
+        const entry = (await accountEntries()).find((e) => e.name.toLowerCase() === target.toLowerCase());
+        if (entry === undefined) {
+          ui.printError('No saved account named "' + target + '". /account lists them.');
+          return false;
+        }
+        cookie = "sessionKey=" + entry.key;
+        key = entry.key;
+        name = entry.name;
+      }
+      if (name === activeAccountName) {
+        ui.printInfo("Already using that account.", { force: true });
+        return false;
+      }
+
+      let armed = false;
+      const next = new ClaudeWebClient({
+        cookie,
+        ...(baseUrl ? { baseUrl } : {}),
+        onCookieChange: (header) => {
+          if (armed) persistRotation(header);
+        },
+      });
+      let nextAccount: WebAccount;
+      try {
+        await next.warmUp();
+        nextAccount = await next.getAccount();
+      } catch (err) {
+        ui.printError(describeWebError(err));
+        return false;
+      }
+
+      const handoff = buildAccountHandoff(exchanges);
+      await deleteRunConversation(conversationId, "replaced");
+      client = next;
+      account = nextAccount;
+      activeCred = { cookie, source, sessionKey: key };
+      activeAccountName = name;
+      lastSavedKey = key;
+      armed = true;
+      persistRotation(next.cookieHeader);
+      if (!account.models.some((m) => m.id === activeModel)) activeModel = pickDefaultModel(account.models) ?? DEFAULT_MODEL;
+      carryOver = handoff ?? carryOver;
+      conversationId = null;
+      lastMessageUuid = null;
+      contextChars = 0;
+      lastUsage = null;
+      lastUsageWarning = null;
+      sessionLog({ type: "new" });
+      saveState();
+      ui.updateChrome({ model: activeModel, contextPercent: contextPercent() });
+      ui.printInfo(
+        "Switched to " + (name ?? "default") + " (" + account.email + " · " + account.plan + "). The next message starts a new conversation seeded with the recent thread.",
+        { force: true },
+      );
+      return true;
+    };
+
+    const handleAccountCommand = async (arg: string): Promise<void> => {
+      const [subRaw = "", nameArg = ""] = arg.split(/\s+/).filter((p) => p.length > 0);
+      const sub = subRaw.toLowerCase();
+      if (sub === "" || sub === "list") {
+        const entries = await accountEntries();
+        ui.printInfo("Current: " + (activeAccountName ?? "default") + " · " + account.email + " · " + account.plan, { force: true });
+        if (entries.length === 0) ui.printInfo("No saved accounts. Add one with /account add <name>.", { force: true });
+        for (const e of entries) ui.printInfo("  " + e.name + (e.name === activeAccountName ? "  (current)" : ""), { force: true });
+        ui.printInfo("/account use <name|default> · next · add <name> · remove <name>", { force: true });
+      } else if (sub === "use" || sub === "switch") {
+        if (nameArg === "") ui.printError("Usage: /account use <name|default>");
+        else await switchAccount(nameArg);
+      } else if (sub === "next") {
+        const target = await nextAccountName();
+        if (target === null) ui.printInfo("There is no other account to switch to. Add one with /account add <name>.", { force: true });
+        else await switchAccount(target);
+      } else if (sub === "add") {
+        if (!ACCOUNT_NAME_RE.test(nameArg) || nameArg.toLowerCase() === "default") {
+          ui.printError('Usage: /account add <name> (letters, digits, ".", "_" or "-", max 32 characters, not "default").');
+          return;
+        }
+        if (reader === null) {
+          ui.printError("/account add needs an interactive session.");
+          return;
+        }
+        const answer = await reader.question(ui.promptForSessionKey(), { mask: true, kind: "secret" });
+        if (answer === null || answer.trim().length === 0) {
+          ui.printInfo("Cancelled.", { force: true });
+          return;
+        }
+        const normalized = normalizeCookieInput(answer.trim());
+        if (sessionKeyOf(normalized).length === 0) {
+          ui.printError("That does not look like a claude.ai sessionKey (expected a value starting with sk-ant-sid01-…).");
+          return;
+        }
+        try {
+          const probe = new ClaudeWebClient({ cookie: normalized, ...(baseUrl ? { baseUrl } : {}) });
+          await probe.warmUp();
+          const info = await probe.getAccount();
+          await saveAccount(paths, nameArg, normalized);
+          ui.printInfo("Saved " + nameArg + " (" + info.email + " · " + info.plan + "). /account use " + nameArg + " switches to it.", { force: true });
+        } catch (err) {
+          ui.printError(describeWebError(err));
+        }
+      } else if (sub === "remove" || sub === "rm") {
+        if (nameArg === "") {
+          ui.printError("Usage: /account remove <name>");
+          return;
+        }
+        try {
+          const removed = await removeAccount(paths, nameArg);
+          ui.printInfo(
+            removed ? "Removed " + nameArg + ". Switching is unaffected for this session." : 'No saved account named "' + nameArg + '".',
+            { force: true },
+          );
+        } catch (err) {
+          ui.printError("Could not update " + paths.file + ": " + errorText(err));
+        }
+      } else {
+        ui.printError("Usage: /account [list] · use <name|default> · next · add <name> · remove <name>");
+      }
     };
 
     const contextWindowOf = (): number => account.models.find((m) => m.id === activeModel)?.contextWindow ?? 200_000;
@@ -1328,6 +1501,24 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         const first = await handleMessage(text, attachmentPaths);
         if (first === null && isAuthError(lastTurnError) && reader !== null && !quitRequested) {
           if (await relogin()) return await handleMessage(text, attachmentPaths);
+        }
+        if (
+          first === null &&
+          lastTurnError instanceof ClaudeWebError &&
+          lastTurnError.kind === "rate_limit" &&
+          reader !== null &&
+          !quitRequested
+        ) {
+          const target = await nextAccountName();
+          if (target !== null) {
+            const answer = await reader.question(
+              `  This account hit its usage limit. Switch to ${target} and continue? ${ui.c.bold("y")}es · ${ui.c.bold("N")}o › `,
+              { remember: false, kind: "confirm" },
+            );
+            if (answer !== null && /^y(es)?$/i.test(answer.trim()) && (await switchAccount(target))) {
+              return await handleMessage(text, attachmentPaths);
+            }
+          }
         }
         return first;
       } finally {
@@ -1824,6 +2015,9 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
                 break;
               case "diff":
                 await showWorkspaceDiff(ui, workspaceRoot);
+                break;
+              case "account":
+                await handleAccountCommand(arg);
                 break;
               case "logout": {
                 try {

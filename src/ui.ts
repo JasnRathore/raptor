@@ -329,7 +329,8 @@ export class Ui {
     this.status(`    ${c.bold("/model")} ${c.dim("[id]")} switch the claude.ai model (no id lists the models on your plan)`);
     this.status(`    ${c.bold("/diff")}       show workspace changes (git diff --stat) and how to undo them`);
     this.status(`    ${c.bold("/usage")}      show the claude.ai usage snapshot from the last reply`);
-    this.status(`    ${c.bold("/logout")}     delete the saved session from this machine (the current session keeps working)`);
+    this.status(`    ${c.bold("/account")}    list / add <name> / use <name> / next / remove <name>: switch claude.ai accounts and carry the thread over`);
+    this.status(`    ${c.bold("/logout")}     delete the saved session and accounts from this machine (the current session keeps working)`);
     this.status(`    ${c.bold("/exit")}       quit (or Ctrl+D)`);
     this.status();
     this.status(c.dim("  Keys"));

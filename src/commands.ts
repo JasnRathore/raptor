@@ -24,6 +24,7 @@ export const BUILTIN_COMMAND_NAMES: readonly string[] = [
   "models",
   "diff",
   "logout",
+  "account",
   "rules",
   "undo",
   "redo",

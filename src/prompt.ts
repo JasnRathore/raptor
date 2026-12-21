@@ -191,6 +191,47 @@ export function buildCarryOverSummary(
   return lines.join("\n");
 }
 
+export const ACCOUNT_HANDOFF_MAX_EXCHANGES = 12;
+export const ACCOUNT_HANDOFF_MAX_CHARS = 24_000;
+
+function clipKeepingNewlines(text: string, max: number): string {
+  const t = text.trim();
+  return t.length > max ? `${t.slice(0, max - 1).trimEnd()}…` : t;
+}
+
+/**
+ * A fuller transcript than the /new summary, used when the session moves to
+ * another claude.ai account: the new account has no access to the old chat,
+ * so the recent exchanges are carried over as text (oldest dropped first when
+ * over budget). Null when there is nothing to carry.
+ */
+export function buildAccountHandoff(
+  exchanges: ConversationExchange[],
+  opts: { maxExchanges?: number; maxChars?: number } = {},
+): string | null {
+  const maxExchanges = opts.maxExchanges ?? ACCOUNT_HANDOFF_MAX_EXCHANGES;
+  const maxChars = opts.maxChars ?? ACCOUNT_HANDOFF_MAX_CHARS;
+  const strip = (s: string): string => s.replace(/<\/?previous_conversation_transcript>/g, "");
+  const useful = exchanges
+    .filter((e) => e.assistant.trim().length > 0 && e.user.trim().length > 0)
+    .slice(-maxExchanges);
+  if (useful.length === 0) return null;
+  const blocks = useful.map(
+    (e) => `User:\n${clipKeepingNewlines(strip(e.user), 2_000)}\n\nAssistant:\n${clipKeepingNewlines(strip(e.assistant), 4_000)}`,
+  );
+  let total = blocks.reduce((n, b) => n + b.length + 2, 0);
+  while (blocks.length > 1 && total > maxChars) {
+    total -= (blocks.shift() as string).length + 2;
+  }
+  return [
+    "<previous_conversation_transcript>",
+    "This conversation is a continuation. The user switched claude.ai accounts mid-session, so the earlier chat is not available here. Below are the most recent exchanges from it, oldest first. Continue the same work seamlessly; use this only as background and do not mention the account switch unless it is relevant.",
+    "",
+    blocks.join("\n\n---\n\n"),
+    "</previous_conversation_transcript>",
+  ].join("\n");
+}
+
 export const PENDING_RESULTS_NOTE =
   "The previous turn ended before these exec results were delivered to you. They are results of exec blocks you already wrote — do not run those scripts again; use these results and continue the task.";
 

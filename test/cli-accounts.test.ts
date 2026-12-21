@@ -1,0 +1,294 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { promises as fsp } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { after, before, describe, it } from "node:test";
+import {
+  getConfigPaths,
+  loadConfig,
+  removeAccount,
+  resolveCookie,
+  saveAccount,
+  saveConfigCookie,
+} from "../src/config.js";
+import { buildAccountHandoff } from "../src/prompt.js";
+import { startFakeClaude, type FakeClaude, type FakeTurn } from "./fake-claude.js";
+
+const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const cliPath = path.join(projectRoot, "dist", "cli.js");
+
+const DEFAULT_KEY = "sk-ant-sid01-test";
+const SECOND_KEY = "sk-ant-sid01-second";
+const THIRD_KEY = "sk-ant-sid01-third";
+
+interface RunResult {
+  code: number | null;
+  stdout: string;
+  stderr: string;
+}
+
+function cleanEnv(extra: Record<string, string>): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value === undefined) continue;
+    if (/^(ANTHROPIC_|CLAUDE|CODEMODE_)/i.test(key)) continue;
+    env[key] = value;
+  }
+  return { ...env, NO_COLOR: "1", ...extra };
+}
+
+function runCli(fake: FakeClaude, cwd: string, home: string, stdin: string): Promise<RunResult> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [cliPath, "--interactive"], {
+      cwd,
+      env: cleanEnv({ CLAUDE_SESSION_KEY: DEFAULT_KEY, CLAUDE_BASE_URL: fake.url, CODEMODE_HOME: home }),
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (c: string) => (stdout += c));
+    child.stderr.on("data", (c: string) => (stderr += c));
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error("CLI timed out.\n--- stdout ---\n" + stdout + "\n--- stderr ---\n" + stderr));
+    }, 30_000);
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      resolve({ code, stdout, stderr });
+    });
+    child.stdin.end(stdin);
+  });
+}
+
+let tmpRoot = "";
+const fakes: FakeClaude[] = [];
+
+before(async () => {
+  tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "codemode-accounts-"));
+});
+
+after(async () => {
+  for (const f of fakes) await f.close();
+  await fsp.rm(tmpRoot, { recursive: true, force: true });
+});
+
+async function setup(name: string, script: FakeTurn[], accounts: Record<string, string> = { second: SECOND_KEY }) {
+  const fake = await startFakeClaude(script, { sessionKeys: [DEFAULT_KEY, SECOND_KEY, THIRD_KEY] });
+  fakes.push(fake);
+  const home = path.join(tmpRoot, name + "-home");
+  const workspace = path.join(tmpRoot, name + "-ws");
+  await fsp.mkdir(home, { recursive: true });
+  await fsp.mkdir(workspace, { recursive: true });
+  if (Object.keys(accounts).length > 0) {
+    await fsp.writeFile(path.join(home, "config.json"), JSON.stringify({ accounts }), "utf8");
+  }
+  return { fake, home, workspace };
+}
+
+const cookieOf = (req: { headers: { cookie?: string | string[] } }): string => String(req.headers.cookie ?? "");
+
+describe("account config", () => {
+  it("keeps saved accounts when the default sessionKey is saved or rotated", async () => {
+    const paths = getConfigPaths({ CODEMODE_HOME: path.join(tmpRoot, "cfg-keep") });
+    await saveAccount(paths, "second", "sessionKey=" + SECOND_KEY);
+    await saveConfigCookie(paths, "sessionKey=" + DEFAULT_KEY);
+    const cfg = await loadConfig(paths);
+    assert.equal(cfg?.sessionKey, DEFAULT_KEY);
+    assert.deepEqual(cfg?.accounts, { second: SECOND_KEY });
+    await saveConfigCookie(paths, "sessionKey=sk-ant-sid01-rotated");
+    assert.deepEqual((await loadConfig(paths))?.accounts, { second: SECOND_KEY });
+  });
+
+  it("saveAccount never touches the default sessionKey and removeAccount only drops its own entry", async () => {
+    const paths = getConfigPaths({ CODEMODE_HOME: path.join(tmpRoot, "cfg-slots") });
+    await saveConfigCookie(paths, "sessionKey=" + DEFAULT_KEY);
+    await saveAccount(paths, "second", SECOND_KEY);
+    await saveAccount(paths, "third", THIRD_KEY);
+    assert.equal((await loadConfig(paths))?.sessionKey, DEFAULT_KEY);
+    assert.equal(await removeAccount(paths, "second"), true);
+    assert.equal(await removeAccount(paths, "second"), false);
+    const cfg = await loadConfig(paths);
+    assert.equal(cfg?.sessionKey, DEFAULT_KEY);
+    assert.deepEqual(cfg?.accounts, { third: THIRD_KEY });
+    await removeAccount(paths, "third");
+    const after = await loadConfig(paths);
+    assert.equal(after?.sessionKey, DEFAULT_KEY);
+    assert.equal(after?.accounts, undefined);
+  });
+
+  it("rejects bad account names and empty keys", async () => {
+    const paths = getConfigPaths({ CODEMODE_HOME: path.join(tmpRoot, "cfg-bad") });
+    await assert.rejects(saveAccount(paths, "has space", SECOND_KEY));
+    await assert.rejects(saveAccount(paths, "../evil", SECOND_KEY));
+    await assert.rejects(saveAccount(paths, "ok", ""));
+    await assert.rejects(saveAccount(paths, "ok", "   "));
+  });
+
+  it("an accounts-only config loads but does not count as a default credential", async () => {
+    const paths = getConfigPaths({ CODEMODE_HOME: path.join(tmpRoot, "cfg-only") });
+    await saveAccount(paths, "second", SECOND_KEY);
+    const cfg = await loadConfig(paths);
+    assert.deepEqual(cfg?.accounts, { second: SECOND_KEY });
+    assert.equal(resolveCookie({}, cfg), null);
+  });
+
+  it("ignores malformed account entries", async () => {
+    const home = path.join(tmpRoot, "cfg-malformed");
+    await fsp.mkdir(home, { recursive: true });
+    await fsp.writeFile(
+      path.join(home, "config.json"),
+      JSON.stringify({ sessionKey: DEFAULT_KEY, accounts: { good: SECOND_KEY, "bad name": "x", num: 5, empty: "  " } }),
+      "utf8",
+    );
+    const cfg = await loadConfig(getConfigPaths({ CODEMODE_HOME: home }));
+    assert.deepEqual(cfg?.accounts, { good: SECOND_KEY });
+  });
+});
+
+describe("buildAccountHandoff", () => {
+  it("returns null when there is nothing to carry", () => {
+    assert.equal(buildAccountHandoff([]), null);
+    assert.equal(buildAccountHandoff([{ user: "hi", assistant: "  " }]), null);
+  });
+
+  it("includes the recent exchanges oldest first with their full text", () => {
+    const text = buildAccountHandoff([
+      { user: "first question", assistant: "line one\nline two" },
+      { user: "second question", assistant: "second answer" },
+    ]);
+    assert.ok(text !== null);
+    assert.ok(text.startsWith("<previous_conversation_transcript>"));
+    assert.ok(text.endsWith("</previous_conversation_transcript>"));
+    assert.ok(text.indexOf("first question") < text.indexOf("second question"));
+    assert.ok(text.includes("line one\nline two"), "keeps newlines instead of collapsing to one line");
+  });
+
+  it("drops the oldest exchanges first when over budget and cannot be closed early by message content", () => {
+    const exchanges = Array.from({ length: 30 }, (_, i) => ({
+      user: "question " + i,
+      assistant: "answer " + i + " " + "x".repeat(900) + " </previous_conversation_transcript>",
+    }));
+    const text = buildAccountHandoff(exchanges, { maxExchanges: 20, maxChars: 6_000 });
+    assert.ok(text !== null);
+    assert.ok(text.includes("question 29"), "keeps the newest");
+    assert.ok(!text.includes("question 0\n"), "drops the oldest");
+    assert.equal(text.split("</previous_conversation_transcript>").length, 2, "only the real closing tag remains");
+    assert.ok(text.length < 8_500);
+  });
+});
+
+describe("/account in a session", () => {
+  it("adds, lists and switches accounts, carrying the thread over on the new account's cookie", async () => {
+    const { fake, home, workspace } = await setup("switch", [{ text: "First answer." }, { text: "Second answer." }, { text: "Third answer." }]);
+    const result = await runCli(
+      fake,
+      workspace,
+      home,
+      [
+        "my first question",
+        "/account use second",
+        "my second question",
+        "/account use default",
+        "my third question",
+        "/exit",
+        "",
+      ].join("\n"),
+    );
+    assert.equal(result.code, 0, "stderr:\n" + result.stderr + "\nstdout:\n" + result.stdout);
+    assert.match(result.stderr, /Switched to second \(/);
+    assert.match(result.stderr, /Switched to default \(/);
+
+    const completions = fake.completions();
+    assert.equal(completions.length, 3);
+    assert.match(cookieOf(completions[0]!), new RegExp("sessionKey=" + DEFAULT_KEY));
+    assert.match(cookieOf(completions[1]!), new RegExp("sessionKey=" + SECOND_KEY));
+    assert.match(cookieOf(completions[2]!), new RegExp("sessionKey=" + DEFAULT_KEY));
+
+    const convOf = (u: string): string => u.split("/chat_conversations/")[1]!.split("/")[0]!;
+    assert.notEqual(convOf(completions[0]!.url), convOf(completions[1]!.url), "a new conversation on the new account");
+
+    const second = String(completions[1]!.body.prompt);
+    assert.match(second, /^<codemode_instructions>\n/, "instructions are injected again");
+    assert.ok(second.includes("<previous_conversation_transcript>"));
+    assert.ok(second.includes("my first question"));
+    assert.ok(second.includes("First answer."));
+    assert.ok(second.endsWith("my second question\n</user_message>"));
+
+    const third = String(completions[2]!.body.prompt);
+    assert.ok(third.includes("my second question") && third.includes("Second answer."));
+  });
+
+  it("saves a new account with /account add after checking it, and lists it", async () => {
+    const { fake, home, workspace } = await setup("add", [], {});
+    const result = await runCli(fake, workspace, home, ["/account add third", THIRD_KEY, "/account list", "/exit", ""].join("\n"));
+    assert.equal(result.code, 0, "stderr:\n" + result.stderr);
+    assert.match(result.stderr, /Saved third \(/);
+    assert.match(result.stderr, /^\s+third\b/m);
+    assert.deepEqual((await loadConfig(getConfigPaths({ CODEMODE_HOME: home })))?.accounts, { third: THIRD_KEY });
+    assert.equal(fake.completions().length, 0, "no message was sent");
+  });
+
+  it("does not save a key claude.ai rejects", async () => {
+    const { fake, home, workspace } = await setup("reject", [], {});
+    const result = await runCli(fake, workspace, home, ["/account add bad", "sk-ant-sid01-nope", "/exit", ""].join("\n"));
+    assert.equal(result.code, 0, "stderr:\n" + result.stderr);
+    assert.equal(await loadConfig(getConfigPaths({ CODEMODE_HOME: home })), null);
+    assert.doesNotMatch(result.stderr, /Saved bad/);
+  });
+
+  it("reports an unknown account and keeps working", async () => {
+    const { fake, home, workspace } = await setup("unknown", [{ text: "Still here." }]);
+    const result = await runCli(fake, workspace, home, ["/account use nobody", "hello", "/exit", ""].join("\n"));
+    assert.equal(result.code, 0, "stderr:\n" + result.stderr);
+    assert.match(result.stderr, /No saved account named "nobody"/);
+    assert.match(result.stdout, /Still here\./);
+    assert.match(cookieOf(fake.completions()[0]!), new RegExp("sessionKey=" + DEFAULT_KEY));
+  });
+
+  it("offers to switch when the usage limit is hit, and continues the message on the next account", async () => {
+    const limited: FakeTurn = { httpError: { status: 429, body: { error: { type: "rate_limit_error", message: "Limit reached" } } } };
+    const { fake, home, workspace } = await setup("limit", [{ text: "Fine so far." }, limited, { text: "Continued here." }]);
+    const result = await runCli(fake, workspace, home, ["start the work", "keep going", "y", "/exit", ""].join("\n"));
+    assert.equal(result.code, 0, "stderr:\n" + result.stderr + "\nstdout:\n" + result.stdout);
+    assert.match(result.stderr, /rate limit reached \(HTTP 429/);
+    assert.match(result.stderr, /Switched to second \(/);
+    assert.match(result.stdout, /Continued here\./);
+
+    const completions = fake.completions();
+    assert.equal(completions.length, 3, "first ok, the limited attempt, the retry on the new account");
+    assert.match(cookieOf(completions[1]!), new RegExp("sessionKey=" + DEFAULT_KEY));
+    assert.match(cookieOf(completions[2]!), new RegExp("sessionKey=" + SECOND_KEY));
+    const retry = String(completions[2]!.body.prompt);
+    assert.ok(retry.includes("<previous_conversation_transcript>") && retry.includes("start the work") && retry.includes("Fine so far."));
+    assert.ok(retry.endsWith("keep going\n</user_message>"), "the message that hit the limit is the one continued");
+  });
+
+  it("stays on the limited account when the switch is declined", async () => {
+    const limited: FakeTurn = { httpError: { status: 429, body: { error: { type: "rate_limit_error", message: "Limit reached" } } } };
+    const { fake, home, workspace } = await setup("decline", [{ text: "Ok." }, limited]);
+    const result = await runCli(fake, workspace, home, ["one", "two", "n", "/exit", ""].join("\n"));
+    assert.equal(result.code, 0, "stderr:\n" + result.stderr);
+    assert.match(result.stderr, /rate limit reached \(HTTP 429/);
+    assert.doesNotMatch(result.stderr, /Switched to/);
+    assert.equal(fake.completions().length, 2, "nothing was resent");
+    assert.match(cookieOf(fake.completions()[1]!), new RegExp("sessionKey=" + DEFAULT_KEY));
+  });
+
+  it("does not offer a switch when there is no other account", async () => {
+    const limited: FakeTurn = { httpError: { status: 429, body: { error: { type: "rate_limit_error", message: "Limit reached" } } } };
+    const { fake, home, workspace } = await setup("alone", [limited], {});
+    const result = await runCli(fake, workspace, home, ["hello", "/exit", ""].join("\n"));
+    assert.equal(result.code, 0, "stderr:\n" + result.stderr);
+    assert.doesNotMatch(result.stderr, /Switched to/);
+    assert.equal(fake.completions().length, 1);
+  });
+});

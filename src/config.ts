@@ -8,6 +8,21 @@ export interface StoredConfig {
   sessionKey?: string;
   /** Alternative: a full Cookie header. */
   cookie?: string;
+  /** Named accounts for /account switching: name to sessionKey. */
+  accounts?: Record<string, string>;
+}
+
+export const ACCOUNT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$/;
+
+function parseAccounts(raw: unknown): Record<string, string> | null {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const out: Record<string, string> = {};
+  for (const [name, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!ACCOUNT_NAME_RE.test(name) || typeof value !== "string") continue;
+    const key = value.trim();
+    if (key.length > 0) out[name] = key;
+  }
+  return Object.keys(out).length > 0 ? out : null;
 }
 
 export interface ConfigPaths {
@@ -88,7 +103,9 @@ function parseStored(raw: string): StoredConfig | null {
     const cookie = typeof obj["cookie"] === "string" ? obj["cookie"].trim() : "";
     if (sessionKey.length > 0) out.sessionKey = sessionKey;
     if (cookie.length > 0) out.cookie = cookie;
-    return out.sessionKey !== undefined || out.cookie !== undefined ? out : null;
+    const accounts = parseAccounts(obj["accounts"]);
+    if (accounts !== null) out.accounts = accounts;
+    return out.sessionKey !== undefined || out.cookie !== undefined || out.accounts !== undefined ? out : null;
   } catch {
     return null;
   }
@@ -158,18 +175,54 @@ export async function saveHistory(paths: ConfigPaths, entries: string[], limit =
   }
 }
 
-/** Save the sessionKey found in `cookie` to `config.json` (mode 0600). */
-export async function saveConfigCookie(paths: ConfigPaths, cookie: string): Promise<void> {
-  const key = sessionKeyOf(normalizeCookieInput(cookie));
-  if (key.length === 0) throw new Error("There is no sessionKey to save.");
+async function readRawConfig(paths: ConfigPaths): Promise<Record<string, unknown>> {
+  try {
+    const json: unknown = JSON.parse(await fsp.readFile(paths.file, "utf8"));
+    return json !== null && typeof json === "object" && !Array.isArray(json) ? (json as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+async function writeRawConfig(paths: ConfigPaths, value: Record<string, unknown>): Promise<void> {
   await fsp.mkdir(paths.home, { recursive: true, mode: 0o700 });
-  await fsp.writeFile(paths.file, `${JSON.stringify({ sessionKey: key }, null, 2)}\n`, {
-    encoding: "utf8",
-    mode: 0o600,
-  });
+  await fsp.writeFile(paths.file, `${JSON.stringify(value, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
   try {
     await fsp.chmod(paths.file, 0o600);
   } catch {
     /* best effort (Windows ignores POSIX modes) */
   }
+}
+
+/** Save the sessionKey found in `cookie` to `config.json` (mode 0600). Saved accounts are kept. */
+export async function saveConfigCookie(paths: ConfigPaths, cookie: string): Promise<void> {
+  const key = sessionKeyOf(normalizeCookieInput(cookie));
+  if (key.length === 0) throw new Error("There is no sessionKey to save.");
+  const accounts = parseAccounts((await readRawConfig(paths))["accounts"]);
+  await writeRawConfig(paths, { sessionKey: key, ...(accounts !== null ? { accounts } : {}) });
+}
+
+/** Save (or replace) a named account's sessionKey without touching the default session. */
+export async function saveAccount(paths: ConfigPaths, name: string, cookie: string): Promise<void> {
+  if (!ACCOUNT_NAME_RE.test(name)) throw new Error("Account names use letters, digits, '.', '_' or '-' (max 32 characters).");
+  const key = sessionKeyOf(normalizeCookieInput(cookie));
+  if (key.length === 0) throw new Error("There is no sessionKey to save.");
+  const raw = await readRawConfig(paths);
+  const accounts = parseAccounts(raw["accounts"]) ?? {};
+  accounts[name] = key;
+  const sessionKey = typeof raw["sessionKey"] === "string" ? raw["sessionKey"] : "";
+  await writeRawConfig(paths, { ...(sessionKey.length > 0 ? { sessionKey } : {}), accounts });
+}
+
+/** Forget a named account. Returns true when it existed. */
+export async function removeAccount(paths: ConfigPaths, name: string): Promise<boolean> {
+  const raw = await readRawConfig(paths);
+  const accounts = parseAccounts(raw["accounts"]);
+  if (accounts === null || accounts[name] === undefined) return false;
+  delete accounts[name];
+  const sessionKey = typeof raw["sessionKey"] === "string" ? raw["sessionKey"] : "";
+  const next: Record<string, unknown> = { ...(sessionKey.length > 0 ? { sessionKey } : {}) };
+  if (Object.keys(accounts).length > 0) next["accounts"] = accounts;
+  await writeRawConfig(paths, next);
+  return true;
 }
