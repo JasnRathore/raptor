@@ -64,7 +64,7 @@ export function buildChatInstructions(opts: {
     "- `console.log(...)` is shown to the user, not returned to you. It is used as a fallback only if you neither call `text()` nor return a value.",
     "- Standard JS built-ins are available (JSON, Math, Date, Promise, Map, Set, RegExp, URL, TextEncoder, timers). There are no imports, require, process, fs, or network APIs; use tools.* instead.",
     `- The script is an async function body: top-level \`await\` and \`return value\` are allowed. Uncaught errors and timeouts (${timeoutMs} ms for the whole script) come back to you as an error result.`,
-    "- Keep `text()` output concise (it is capped at about 40,000 characters).",
+    "- Keep `text()` output concise (it is capped at about 40,000 characters). When a script's output is larger, the bridge truncates it and stashes the full text in `store()` under the key named in the truncation notice; call `load(<that key>)` in a later exec script to inspect or summarise it without spending context.",
     "",
     "# How to work",
     "",

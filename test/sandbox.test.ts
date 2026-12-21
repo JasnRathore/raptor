@@ -276,9 +276,58 @@ describe("sandbox exec", () => {
     );
   });
 
-  it("truncates oversized output", async () => {
-    const res = await runExec(`text("x".repeat(500));`, { tools: mathTools(), maxOutputChars: 100 });
-    assert.match(res.output, /output truncated: 400 more characters/);
+  it("truncates oversized output and stashes the full text in store()", async () => {
+    const store = new Map<string, unknown>();
+    const full = "x".repeat(400) + "END";
+    const res = await runExec(`text("x".repeat(400) + "END");`, { tools: mathTools(), maxOutputChars: 100, store });
+    assert.equal(res.isError, false);
+    assert.ok(res.output.startsWith("x".repeat(100)), "keeps the head of the output");
+    assert.match(res.output, /output truncated: 303 more characters/);
+    assert.match(res.output, /403-character output is in store\(\) under "__output_1"/);
+    assert.match(res.output, /load\("__output_1"\) in a later exec script/);
+    assert.equal(store.get("__output_1"), full);
+
+    const next = await runExec(`const all = load("__output_1"); text(all.length, all.slice(-3));`, {
+      tools: mathTools(),
+      store,
+    });
+    assert.equal(next.output, "403 END");
+
+    // A returned value (not just text()) goes through the same truncation path.
+    const viaReturn = await runExec(`return "r".repeat(150);`, { tools: mathTools(), maxOutputChars: 100, store });
+    assert.match(viaReturn.output, /load\("__output_2"\)/);
+    assert.equal(store.get("__output_2"), "r".repeat(150));
+  });
+
+  it("picks fresh stash keys, reuses an identical stash and leaves small output unstashed", async () => {
+    const store = new Map<string, unknown>();
+    store.set("__output_1", "user value");
+    const first = await runExec(`text("a".repeat(150));`, { tools: mathTools(), maxOutputChars: 100, store });
+    assert.match(first.output, /load\("__output_2"\)/);
+    assert.equal(store.get("__output_1"), "user value", "a user key is never overwritten");
+    assert.equal(store.get("__output_2"), "a".repeat(150));
+
+    const again = await runExec(`text("a".repeat(150));`, { tools: mathTools(), maxOutputChars: 100, store });
+    assert.match(again.output, /load\("__output_2"\)/);
+    assert.equal(store.size, 2, "an identical oversized output reuses its stash");
+
+    const other = await runExec(`text("b".repeat(150));`, { tools: mathTools(), maxOutputChars: 100, store });
+    assert.match(other.output, /load\("__output_3"\)/);
+    assert.equal(store.get("__output_3"), "b".repeat(150));
+
+    // Output produced before a thrown error is still truncated and stashed.
+    const failed = await runExec(`text("e".repeat(150)); throw new Error("boom");`, {
+      tools: mathTools(),
+      maxOutputChars: 100,
+      store,
+    });
+    assert.equal(failed.isError, true);
+    assert.match(failed.output, /load\("__output_4"\)/);
+    assert.equal(store.get("__output_4"), "e".repeat(150));
+
+    const small = await runExec(`text("ok");`, { tools: mathTools(), maxOutputChars: 100, store });
+    assert.equal(small.output, "ok");
+    assert.equal(store.size, 4);
   });
 
   it("supports timers inside the sandbox", async () => {

@@ -438,8 +438,30 @@ export async function runExec(code: string, opts: SandboxOptions): Promise<ExecR
   }
 
   if (output.length > maxOutputChars) {
-    const omitted = output.length - maxOutputChars;
-    output = `${output.slice(0, maxOutputChars)}\n... [output truncated: ${omitted} more characters]`;
+    const fullOutput = output;
+    const omitted = fullOutput.length - maxOutputChars;
+    // Stash the full text in the session store under a fresh key so the model
+    // can load and filter it in a later script instead of losing it. Reuse an
+    // identical earlier stash (the model may re-emit it) and never overwrite a
+    // key the model stored itself.
+    let stashKey = "";
+    for (let n = 1; ; n++) {
+      const candidate = `__output_${n}`;
+      if (!store.has(candidate)) {
+        store.set(candidate, fullOutput);
+        stashKey = candidate;
+        break;
+      }
+      if (store.get(candidate) === fullOutput) {
+        stashKey = candidate;
+        break;
+      }
+    }
+    const quoted = JSON.stringify(stashKey);
+    output =
+      `${fullOutput.slice(0, maxOutputChars)}\n... [output truncated: ${omitted} more characters; ` +
+      `the full ${fullOutput.length}-character output is in store() under ${quoted} — ` +
+      `call load(${quoted}) in a later exec script to inspect or summarise it]`;
   }
 
   const durationMs = Date.now() - startedAt;
