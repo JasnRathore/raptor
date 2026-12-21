@@ -5,6 +5,8 @@ import { Command, InvalidArgumentError } from "commander";
 import { runTurn, type CompletionRequest, type TurnSummary, type TurnUi } from "./agent.js";
 import { createShellApprover, createWriteApprover } from "./approval.js";
 import { createUserAsker } from "./ask.js";
+import { ToolError } from "./tools/types.js";
+import type { RunSubagent, SubagentRequest, SubagentResult } from "./tools/agent.js";
 import { MODE_NAMES, applyPermissions, describeMode, modeNotice, modeRule, parseMode, type PermissionMode } from "./permissions.js";
 import { EFFORT_LEVELS, effortGuidance, effortNote, effortNotice, parseEffort, type EffortLevel } from "./effort.js";
 import { describeProject, loadProjectInstructions, projectNotice, type ProjectInstructions } from "./project-instructions.js";
@@ -47,7 +49,7 @@ import {
   type ExecOutcome,
 } from "./prompt.js";
 import { runExec as runExecSandbox, type ExecResult, type ExecTimeoutControl } from "./sandbox.js";
-import { buildNamespaces, buildRuntimeTools } from "./tools/index.js";
+import { buildNamespaces, buildRuntimeTools, type RuntimeTools } from "./tools/index.js";
 import { killActiveShellCommands } from "./tools/shell.js";
 import { formatToolTrace } from "./trace.js";
 import { Ui } from "./ui.js";
@@ -517,10 +519,193 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       onWaitEnd: () => execTimeout?.resume(),
     });
 
+    /**
+     * `tools.agent.run` implementation: a fresh claude.ai conversation with its
+     * own conversation id / message uuid thread and its own store, using the
+     * same host tools (minus `agent`, so sub-agents cannot recurse), permission
+     * wrapper and timeout, but silent prose (only its final reply comes back).
+     * Runs are serialized so nested exec/timeout state and prompts never collide.
+     */
+    let subagentQueue: Promise<unknown> = Promise.resolve();
+    const runSubagentOnce = async (request: SubagentRequest, signal?: AbortSignal): Promise<SubagentResult> => {
+      if (signal?.aborted) throw new ToolError("agent.run: interrupted");
+
+      const subagentNamespaces = namespaces.filter((ns) => ns.name !== "agent");
+      const subagentTools: RuntimeTools = {};
+      for (const [nsName, fns] of Object.entries(runtimeTools)) {
+        if (nsName !== "agent") subagentTools[nsName] = fns;
+      }
+      const notes: string[] = [
+        "You are a sub-agent spawned by another codemode agent for one self-contained task. You have the same tools except tools.agent. When the task is done, finish with a concise plain-text report and no exec block: it is returned to the parent agent, not shown directly to the user.",
+      ];
+      if (mode !== "edit") notes.push(describeMode(mode));
+      if (effort !== "medium") notes.push(effortNote(effort));
+      const instructions = buildChatInstructions({
+        workspaceRoot,
+        namespaces: subagentNamespaces,
+        timeoutMs: opts.timeout,
+        notes,
+        ...(project !== null ? { projectInstructions: project.text } : {}),
+      });
+
+      let subConversationId: string | null = null;
+      let subLastUuid: string | null = null;
+      const complete = async (req: CompletionRequest): Promise<CompletionResult> => {
+        const sig = req.signal;
+        let sawDelta = false;
+        const attemptOnce = async (): Promise<CompletionResult> => {
+          if (subConversationId === null) {
+            subConversationId = await client.createConversation(account.orgId, activeModel, sig);
+          }
+          const rec = recorder !== null ? recorder.begin() : null;
+          return client
+            .streamCompletion({
+              orgId: account.orgId,
+              conversationId: subConversationId,
+              prompt: req.prompt,
+              model: activeModel,
+              parentMessageUuid: subLastUuid,
+              ...(sig ? { signal: sig } : {}),
+              ...(rec !== null ? { onRawEvent: rec.push } : {}),
+              ...(thinking ? { thinking: true } : {}),
+              onTextDelta: (delta) => {
+                sawDelta = true;
+                req.onTextDelta?.(delta);
+              },
+            })
+            .finally(() => rec?.end());
+        };
+        for (let attempt = 0; ; attempt++) {
+          sawDelta = false;
+          try {
+            const result = await attemptOnce();
+            if (result.messageUuid !== null && result.messageUuid.length > 0) {
+              subLastUuid = result.messageUuid;
+            } else if (subConversationId !== null) {
+              try {
+                const uuid = await client.latestAssistantMessageUuid(account.orgId, subConversationId, sig);
+                if (uuid !== null) subLastUuid = uuid;
+              } catch {
+                /* best effort: the next request falls back to the previous parent */
+              }
+            }
+            if (result.usage !== null) lastUsage = result.usage;
+            return result;
+          } catch (err) {
+            const delay = !sawDelta && !sig?.aborted ? retryDelayMs(err, attempt) : null;
+            if (delay === null || attempt >= MAX_REQUEST_ATTEMPTS - 1) throw err;
+            await abortableSleep(delay, sig);
+          }
+        }
+      };
+
+      let currentReply = "";
+      const subUi: TurnUi = {
+        onRequestStart: () => {
+          currentReply = "";
+        },
+        onTextDelta: (delta) => {
+          currentReply += delta;
+        },
+        onWarning: (message) => ui.printWarning("sub-agent: " + message),
+        onInfo: (message) => ui.printInfo("sub-agent: " + message),
+      };
+
+      const runSubExec = async (code: string, execAbort?: AbortSignal): Promise<ExecResult> => {
+        const execController = new AbortController();
+        const onOuterAbort = () => execController.abort();
+        if (execAbort?.aborted) execController.abort();
+        else execAbort?.addEventListener("abort", onOuterAbort, { once: true });
+        const thisSignal = execController.signal;
+        let timeoutControl: ExecTimeoutControl | null = null;
+        const prevSignal = execSignal;
+        const prevTimeout = execTimeout;
+        execSignal = thisSignal;
+        try {
+          return await runExecSandbox(code, {
+            tools: subagentTools,
+            store: new Map<string, unknown>(),
+            timeoutMs: opts.timeout,
+            signal: thisSignal,
+            onTimeoutControl: (control) => {
+              timeoutControl = control;
+              execTimeout = control;
+            },
+            onTimeout: () => {
+              killActiveShellCommands();
+              execController.abort();
+            },
+            onAbort: () => killActiveShellCommands(),
+            onEvent: (event) => {
+              if (event.type === "log") {
+                ui.printLog(event.line);
+              } else if (event.type === "tool-end") {
+                if ((event.name === "fs.editFile" || event.name === "fs.writeFile") && event.ok) {
+                  turnTouchedFiles = true;
+                }
+                ui.printToolTrace(formatToolTrace(event));
+              }
+            },
+          });
+        } finally {
+          execAbort?.removeEventListener("abort", onOuterAbort);
+          if (execSignal === thisSignal) execSignal = prevSignal;
+          execTimeout = prevTimeout;
+        }
+      };
+
+      // Model round-trips of the sub-agent should not eat the outer script's
+      // wall-clock timeout while it waits on `agent.run`.
+      const outerTimeout = execTimeout;
+      outerTimeout?.pause();
+      try {
+        let summary: TurnSummary;
+        try {
+          summary = await runTurn({
+            complete,
+            prompt: request.prompt,
+            instructions,
+            firstMessage: true,
+            maxTurns: request.maxTurns,
+            runExec: runSubExec,
+            ui: subUi,
+            ...(signal ? { signal } : {}),
+            onPendingResults: () => {},
+          });
+        } catch (err) {
+          if (
+            signal?.aborted ||
+            (err instanceof ClaudeWebError && err.kind === "aborted") ||
+            (err instanceof Error && err.name === "AbortError")
+          ) {
+            throw new ToolError("agent.run: interrupted");
+          }
+          throw new ToolError("agent.run: sub-agent failed: " + describeWebError(err));
+        }
+        return {
+          text: currentReply.trim(),
+          stopReason: summary.stopReason,
+          requests: summary.requests,
+          execCalls: summary.execCalls,
+        };
+      } finally {
+        outerTimeout?.resume();
+      }
+    };
+    const runSubagent: RunSubagent = (request, signal) => {
+      const result = subagentQueue.then(() => runSubagentOnce(request, signal));
+      subagentQueue = result.then(
+        () => undefined,
+        () => undefined,
+      );
+      return result;
+    };
+
     const namespaces = buildNamespaces({
       workspaceRoot,
       approveShell: approver,
       askUser,
+      runSubagent,
       getSignal,
     });
     const runtimeTools = applyPermissions(buildRuntimeTools(namespaces), {

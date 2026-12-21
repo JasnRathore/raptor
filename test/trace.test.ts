@@ -296,6 +296,39 @@ describe("formatToolTrace", () => {
     );
   });
 
+  it("formats agent.run calls", () => {
+    assert.equal(
+      formatToolTrace({
+        name: "agent.run",
+        args: { prompt: "Inspect the parser\nThen report" },
+        ok: true,
+        ms: 1800,
+        result: { text: "report", stopReason: "end_turn", requests: 2, execCalls: 1 },
+      }).text,
+      "agent Inspect the parser · 2 requests · 1 exec",
+    );
+    assert.equal(
+      formatToolTrace({
+        name: "agent.run",
+        args: { prompt: "Keep going" },
+        ok: true,
+        ms: 500,
+        result: { text: "", stopReason: "max_turns", requests: 1, execCalls: 1 },
+      }).text,
+      "agent Keep going · 1 request · 1 exec · max_turns",
+    );
+    assert.equal(
+      formatToolTrace({
+        name: "agent.run",
+        args: { prompt: "x".repeat(120) },
+        ok: false,
+        ms: 5,
+        error: "agent.run: interrupted",
+      }).text,
+      `agent ${"x".repeat(79)}… — agent.run: interrupted`,
+    );
+  });
+
   it("marks failed calls with the reason", () => {
     const trace = formatToolTrace({
       name: "fs.readFile",

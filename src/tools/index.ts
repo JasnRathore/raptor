@@ -1,3 +1,4 @@
+import { createAgentNamespace, type RunSubagent } from "./agent.js";
 import { createAskNamespace, type AskUser } from "./ask.js";
 import { createFsNamespace } from "./fs.js";
 import { createGitNamespace } from "./git.js";
@@ -13,6 +14,8 @@ export interface ToolRuntimeOptions {
   approveShell: (command: string) => Promise<boolean>;
   /** Asks the user a question from inside an exec script (`tools.ask.user`). */
   askUser: AskUser;
+  /** Runs a self-contained sub-agent task (`tools.agent.run`). */
+  runSubagent: RunSubagent;
   /** Abort signal for the current turn (interrupts running shell commands). */
   getSignal?: () => AbortSignal | undefined;
 }
@@ -31,6 +34,10 @@ export function buildNamespaces(opts: ToolRuntimeOptions): ToolNamespace[] {
     }),
     createWebNamespace({ ...(opts.getSignal ? { getSignal: opts.getSignal } : {}) }),
     createAskNamespace({ askUser: opts.askUser }),
+    createAgentNamespace({
+      runSubagent: opts.runSubagent,
+      ...(opts.getSignal ? { getSignal: opts.getSignal } : {}),
+    }),
   ];
 }
 

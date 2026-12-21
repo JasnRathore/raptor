@@ -40,6 +40,7 @@ describe("prompt and tool catalog", () => {
     workspaceRoot: "D:\\work",
     approveShell: async () => false,
     askUser: async () => ({ status: "answered", answer: "ok" }),
+    runSubagent: async () => ({ text: "ok", stopReason: "end_turn", requests: 1, execCalls: 0 }),
   });
 
   it("renders compact declarations for every tool", () => {
@@ -50,11 +51,13 @@ describe("prompt and tool catalog", () => {
     assert.match(declarations, /namespace git \{/);
     assert.match(declarations, /namespace web \{/);
     assert.match(declarations, /namespace ask \{/);
+    assert.match(declarations, /namespace agent \{/);
     assert.match(declarations, /function readFile\(args:/);
     assert.match(declarations, /function run\(args: \{ command: string/);
     assert.match(declarations, /function status\(\): Promise</);
     assert.match(declarations, /function fetch\(args: \{ url: string/);
     assert.match(declarations, /function user\(args: \{ question: string/);
+    assert.match(declarations, /function run\(args: \{ prompt: string/);
     assert.ok(declarations.trimEnd().endsWith("}"));
   });
 
@@ -70,6 +73,20 @@ describe("prompt and tool catalog", () => {
     assert.match(instructions, /`store\(key, value\)`/);
     assert.match(instructions, /`load\(key\)`/);
     assert.match(instructions, /no `exec` block/);
+  });
+
+  it("only documents tools that are actually declared", () => {
+    const withoutAgent = namespaces.filter((ns) => ns.name !== "agent");
+    const instructions = buildChatInstructions({ workspaceRoot: "D:\\work", namespaces: withoutAgent });
+    assert.ok(!instructions.includes("tools.agent.run"));
+    assert.ok(!instructions.includes("namespace agent {"));
+    assert.ok(instructions.includes("tools.ask.user"));
+    const bare = namespaces.filter((ns) => ns.name === "fs");
+    const bareInstructions = buildChatInstructions({ workspaceRoot: "D:\\work", namespaces: bare });
+    assert.ok(!bareInstructions.includes("tools.git.status"));
+    assert.ok(!bareInstructions.includes("tools.web.fetch"));
+    assert.ok(!bareInstructions.includes("tools.ask.user"));
+    assert.ok(!bareInstructions.includes("`shell.run`"));
   });
 
   it("wraps the first message with instructions and the user message", () => {

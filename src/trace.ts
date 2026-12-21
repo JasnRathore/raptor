@@ -226,6 +226,21 @@ export function formatToolTrace(event: ToolTraceEvent): ToolTrace {
       }
       break;
     }
+    case "agent.run": {
+      const prompt = str(args, "prompt") ?? "";
+      text = `agent ${firstLine(prompt, 80)}`;
+      if (event.ok && result !== null) {
+        const parts: string[] = [];
+        const requests = typeof result["requests"] === "number" ? (result["requests"] as number) : 0;
+        const execs = typeof result["execCalls"] === "number" ? (result["execCalls"] as number) : 0;
+        parts.push(`${requests} request${requests === 1 ? "" : "s"}`);
+        parts.push(`${execs} exec${execs === 1 ? "" : "s"}`);
+        const stopReason = str(result, "stopReason");
+        if (stopReason !== undefined && stopReason !== "end_turn") parts.push(stopReason);
+        stats = parts.join(" · ");
+      }
+      break;
+    }
     default: {
       text = event.name;
       break;
