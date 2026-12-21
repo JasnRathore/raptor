@@ -54,10 +54,15 @@ const STRIPPED_ENV_KEYS = [
   "CLAUDE_COOKIE",
 ];
 
-function childEnv(): NodeJS.ProcessEnv {
+/** Environment for child processes: credentials the model never needs are removed. */
+export function scrubbedEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
   for (const key of STRIPPED_ENV_KEYS) delete env[key];
   return env;
+}
+
+function childEnv(): NodeJS.ProcessEnv {
+  return scrubbedEnv();
 }
 
 export function runShellCommand(opts: {

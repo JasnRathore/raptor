@@ -1,4 +1,5 @@
 import { createFsNamespace } from "./fs.js";
+import { createGitNamespace } from "./git.js";
 import { createShellNamespace } from "./shell.js";
 import type { RuntimeTools, ToolNamespace } from "./types.js";
 
@@ -18,6 +19,10 @@ export function buildNamespaces(opts: ToolRuntimeOptions): ToolNamespace[] {
     createShellNamespace({
       workspaceRoot: opts.workspaceRoot,
       approve: opts.approveShell,
+      ...(opts.getSignal ? { getSignal: opts.getSignal } : {}),
+    }),
+    createGitNamespace({
+      workspaceRoot: opts.workspaceRoot,
       ...(opts.getSignal ? { getSignal: opts.getSignal } : {}),
     }),
   ];

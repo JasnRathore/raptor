@@ -68,6 +68,7 @@ export function buildChatInstructions(opts: {
     "",
     "- This is Code Mode: do not make one tiny call per step. Write a script that lists, searches, reads, filters in memory, edits, and runs checks in one go, then reports only the essentials with `text(...)`.",
     "- Explore before editing: locate the relevant code, read it, then change it. Use `editFile` with an exact `oldString` that occurs once.",
+    "- For repository state, use the read-only `tools.git.status`, `tools.git.diff` and `tools.git.log` instead of shelling out to git.",
     "- Verify what you change: run the project's tests, typecheck, linter, or build with `shell.run` when practical, and fix failures before reporting done.",
     "- Shell commands may pause for the user's approval. If one is denied, continue without it or tell the user what you need.",
     "- Never claim something you did not do or observe. If a command failed or was skipped, say so.",

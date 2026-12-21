@@ -69,6 +69,18 @@ export function countLineDelta(oldText: string, newText: string): { added: numbe
   return { added: b.length - lcs, removed: a.length - lcs };
 }
 
+/** Count added and removed lines in a unified diff, ignoring file headers. */
+export function countDiffLines(diff: string): { added: number; removed: number } {
+  let added = 0;
+  let removed = 0;
+  for (const line of diff.split(/\r?\n/)) {
+    if (line.startsWith("+++") || line.startsWith("---")) continue;
+    if (line.startsWith("+")) added++;
+    else if (line.startsWith("-")) removed++;
+  }
+  return { added, removed };
+}
+
 /**
  * Turn one sandbox `tool-end` event into a compact, readable action line:
  * `read src/parse.ts`, `edit src/parse.ts +3 −1`, `write out/result.txt (new, 2 lines)`,
@@ -137,6 +149,55 @@ export function formatToolTrace(event: ToolTraceEvent): ToolTrace {
         stats = parts.join(" · ");
       } else {
         stats = formatDuration(event.ms);
+      }
+      break;
+    }
+    case "git.status": {
+      text = "git status";
+      if (event.ok && result !== null) {
+        const parts: string[] = [];
+        if (result["detached"] === true) parts.push("detached");
+        else if (typeof result["branch"] === "string") parts.push(result["branch"] as string);
+        if (result["clean"] === true) {
+          parts.push("clean");
+        } else {
+          const staged = Array.isArray(result["staged"]) ? result["staged"].length : 0;
+          const unstaged = Array.isArray(result["unstaged"]) ? result["unstaged"].length : 0;
+          const untracked = Array.isArray(result["untracked"]) ? result["untracked"].length : 0;
+          const conflicted = Array.isArray(result["conflicted"]) ? result["conflicted"].length : 0;
+          if (staged + unstaged > 0) parts.push(`${staged + unstaged} changed`);
+          if (untracked > 0) parts.push(`${untracked} untracked`);
+          if (conflicted > 0) parts.push(`${conflicted} conflicted`);
+        }
+        stats = parts.join(" · ");
+      }
+      break;
+    }
+    case "git.diff": {
+      const shown = ["git diff"];
+      if (args?.["staged"] === true) shown.push("--staged");
+      if (typeof args?.["ref"] === "string" && args["ref"].length > 0) shown.push(clip(args["ref"] as string, 40));
+      if (typeof args?.["path"] === "string" && args["path"].length > 0) shown.push(clip(args["path"] as string, 60));
+      text = shown.join(" ");
+      if (event.ok && result !== null && typeof result["diff"] === "string") {
+        const diff = result["diff"] as string;
+        if (diff.length === 0) {
+          stats = "no changes";
+        } else {
+          const { added, removed } = countDiffLines(diff);
+          stats = `+${added} −${removed}${result["truncated"] === true ? " (truncated)" : ""}`;
+        }
+      }
+      break;
+    }
+    case "git.log": {
+      const shown = ["git log"];
+      if (typeof args?.["ref"] === "string" && args["ref"].length > 0) shown.push(clip(args["ref"] as string, 40));
+      if (typeof args?.["path"] === "string" && args["path"].length > 0) shown.push(clip(args["path"] as string, 60));
+      text = shown.join(" ");
+      if (event.ok && result !== null && Array.isArray(result["commits"])) {
+        const n = result["commits"].length;
+        stats = `${n} commit${n === 1 ? "" : "s"}`;
       }
       break;
     }

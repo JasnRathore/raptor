@@ -161,6 +161,32 @@ function filterResult(tool: string, result: unknown, rules: RuleSet): unknown {
     const hidden = r["entries"].length - kept.length;
     return hidden > 0 ? { ...r, entries: kept, hiddenByRules: hidden } : result;
   }
+  if (tool === "git.status") {
+    let hidden = 0;
+    const filterList = (value: unknown): unknown => {
+      if (!Array.isArray(value)) return value;
+      return value.filter((item) => {
+        const p =
+          typeof item === "string"
+            ? item
+            : item !== null && typeof item === "object"
+              ? (item as Record<string, unknown>)["path"]
+              : undefined;
+        if (typeof p === "string" && denied(p)) {
+          hidden++;
+          return false;
+        }
+        return true;
+      });
+    };
+    const staged = filterList(r["staged"]);
+    const unstaged = filterList(r["unstaged"]);
+    const untracked = filterList(r["untracked"]);
+    const conflicted = filterList(r["conflicted"]);
+    if (hidden === 0) return result;
+    const clean = [staged, unstaged, untracked, conflicted].every((l) => !Array.isArray(l) || l.length === 0);
+    return { ...r, staged, unstaged, untracked, conflicted, clean, hiddenByRules: hidden };
+  }
   return result;
 }
 
@@ -196,6 +222,12 @@ export function applyPermissions(tools: RuntimeTools, opts: PermissionOptions): 
           } else if (isWrite && root !== undefined) {
             writeVerdict = evaluatePath(rules, "write", await subjectPaths(root, argString(args, "path", ""), full));
             if (writeVerdict?.action === "deny") throw blocked(full, writeVerdict);
+          } else if ((full === "git.diff" || full === "git.log") && root !== undefined) {
+            const pathArg = argString(args, "path", "");
+            if (pathArg.length > 0) {
+              const verdict = evaluatePath(rules, "read", await subjectPaths(root, pathArg, full));
+              if (verdict?.action === "deny") throw blocked(full, verdict);
+            }
           } else if (full === SHELL_TOOL) {
             const verdict = evaluateShell(rules, argString(args, "command", ""));
             if (verdict?.action === "deny") throw blocked(full, verdict);

@@ -252,6 +252,7 @@ describe("applyPermissions with rules", () => {
     const base: RuntimeTools = {
       fs: { readFile: make("fs.readFile"), writeFile: make("fs.writeFile"), editFile: make("fs.editFile"), listDir: make("fs.listDir"), grep: make("fs.grep"), glob: make("fs.glob") },
       shell: { run: make("shell.run") },
+      git: { status: make("git.status"), diff: make("git.diff"), log: make("git.log") },
     };
     const tools = applyPermissions(base, {
       getMode: () => mode,
@@ -352,5 +353,59 @@ describe("applyPermissions with rules", () => {
     const clean = harness("edit", rules, true, { "fs.glob": { files: ["a.ts"], total: 1, truncated: false } });
     const untouched = (await clean.tools["fs"]!["glob"]!({ pattern: "*" })) as Record<string, unknown>;
     assert.equal("hiddenByRules" in untouched, false);
+  });
+
+  it("hides denied paths from git.status and blocks denied git paths", async () => {
+    const rules = set({ deny: ["read(.env*)", "read(secret/**)"] });
+    const h = harness("auto", rules, true, {
+      "git.status": {
+        branch: "main",
+        detached: false,
+        commit: "abc",
+        upstream: null,
+        ahead: 0,
+        behind: 0,
+        staged: [{ path: ".env", status: "M" }],
+        unstaged: [{ path: "ok.txt", status: "M" }],
+        untracked: [".env.local", "secret/plan.txt", "new.txt"],
+        conflicted: [],
+        clean: false,
+        truncated: false,
+      },
+    });
+    const status = (await h.tools["git"]!["status"]!()) as Record<string, unknown>;
+    assert.deepEqual(status["staged"], []);
+    assert.deepEqual(status["unstaged"], [{ path: "ok.txt", status: "M" }]);
+    assert.deepEqual(status["untracked"], ["new.txt"]);
+    assert.equal(status["clean"], false);
+    assert.equal(status["hiddenByRules"], 3);
+
+    const allHidden = harness("edit", rules, true, {
+      "git.status": {
+        branch: "main",
+        detached: false,
+        commit: "abc",
+        upstream: null,
+        ahead: 0,
+        behind: 0,
+        staged: [],
+        unstaged: [{ path: ".env", status: "M" }],
+        untracked: [],
+        conflicted: [],
+        clean: false,
+        truncated: false,
+      },
+    });
+    const cleaned = (await allHidden.tools["git"]!["status"]!()) as Record<string, unknown>;
+    assert.equal(cleaned["clean"], true);
+    assert.equal(cleaned["hiddenByRules"], 1);
+    assert.deepEqual(cleaned["unstaged"], []);
+
+    const blocked = harness("edit", rules);
+    await assert.rejects(() => blocked.tools["git"]!["diff"]!({ path: ".env" }), /blocked by your permission rule "deny read\(\.env\*\)"/);
+    await assert.rejects(() => blocked.tools["git"]!["log"]!({ path: "secret/a.txt" }), /blocked/);
+    assert.deepEqual(blocked.calls, []);
+    await blocked.tools["git"]!["diff"]!({ path: "src/a.ts" });
+    assert.deepEqual(blocked.calls, ["git.diff"]);
   });
 });

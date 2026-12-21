@@ -1,6 +1,23 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { countLineDelta, formatToolTrace } from "../src/trace.js";
+import { countDiffLines, countLineDelta, formatToolTrace } from "../src/trace.js";
+
+describe("countDiffLines", () => {
+  it("counts added and removed lines, ignoring file headers", () => {
+    const diff = [
+      "diff --git a/a.txt b/a.txt",
+      "--- a/a.txt",
+      "+++ b/a.txt",
+      "@@ -1,2 +1,2 @@",
+      " same",
+      "-old",
+      "+new",
+      "+extra",
+    ].join("\n");
+    assert.deepEqual(countDiffLines(diff), { added: 2, removed: 1 });
+    assert.deepEqual(countDiffLines(""), { added: 0, removed: 0 });
+  });
+});
 
 describe("countLineDelta", () => {
   it("counts changed lines between two snippets", () => {
@@ -133,6 +150,83 @@ describe("formatToolTrace", () => {
         result: { exitCode: null, timedOut: false, aborted: true },
       }).text,
       "shell sleep 30 · interrupted · 500ms",
+    );
+  });
+
+  it("formats git status, diff and log calls", () => {
+    assert.equal(
+      formatToolTrace({
+        name: "git.status",
+        args: {},
+        ok: true,
+        ms: 5,
+        result: {
+          branch: "main",
+          detached: false,
+          staged: [{ path: "a.txt", status: "M" }],
+          unstaged: [{ path: "b.txt", status: "M" }],
+          untracked: ["c.txt"],
+          conflicted: [],
+          clean: false,
+        },
+      }).text,
+      "git status · main · 2 changed · 1 untracked",
+    );
+    assert.equal(
+      formatToolTrace({ name: "git.status", args: {}, ok: true, ms: 5, result: { branch: "main", detached: false, clean: true } }).text,
+      "git status · main · clean",
+    );
+    assert.equal(
+      formatToolTrace({ name: "git.status", args: {}, ok: true, ms: 5, result: { branch: null, detached: true, clean: true } }).text,
+      "git status · detached · clean",
+    );
+    assert.equal(
+      formatToolTrace({ name: "git.status", args: {}, ok: false, ms: 5, error: "git.status: not a git repository" }).text,
+      "git status — git.status: not a git repository",
+    );
+    assert.equal(
+      formatToolTrace({
+        name: "git.diff",
+        args: { staged: true, ref: "HEAD~1", path: "src/a.ts" },
+        ok: true,
+        ms: 4,
+        result: { diff: "--- a/src/a.ts\n+++ b/src/a.ts\n-old\n+new\n+more\n", truncated: false },
+      }).text,
+      "git diff --staged HEAD~1 src/a.ts · +2 −1",
+    );
+    assert.equal(
+      formatToolTrace({ name: "git.diff", args: {}, ok: true, ms: 4, result: { diff: "", truncated: false } }).text,
+      "git diff · no changes",
+    );
+    assert.equal(
+      formatToolTrace({
+        name: "git.diff",
+        args: { path: "big.txt" },
+        ok: true,
+        ms: 4,
+        result: { diff: "-a\n+b\n", truncated: true },
+      }).text,
+      "git diff big.txt · +1 −1 (truncated)",
+    );
+    assert.equal(
+      formatToolTrace({
+        name: "git.log",
+        args: { limit: 2 },
+        ok: true,
+        ms: 8,
+        result: { commits: [{ hash: "a" }, { hash: "b" }] },
+      }).text,
+      "git log · 2 commits",
+    );
+    assert.equal(
+      formatToolTrace({
+        name: "git.log",
+        args: { ref: "main", path: "a.txt" },
+        ok: true,
+        ms: 8,
+        result: { commits: [{ hash: "a" }] },
+      }).text,
+      "git log main a.txt · 1 commit",
     );
   });
 

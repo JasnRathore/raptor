@@ -43,8 +43,10 @@ describe("prompt and tool catalog", () => {
     assert.match(declarations, /^declare namespace tools \{/);
     assert.match(declarations, /namespace fs \{/);
     assert.match(declarations, /namespace shell \{/);
+    assert.match(declarations, /namespace git \{/);
     assert.match(declarations, /function readFile\(args:/);
     assert.match(declarations, /function run\(args: \{ command: string/);
+    assert.match(declarations, /function status\(\): Promise</);
     assert.ok(declarations.trimEnd().endsWith("}"));
   });
 
