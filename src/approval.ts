@@ -1,9 +1,12 @@
 import type { LineReader } from "./input.js";
+import type { Verdict } from "./rules.js";
 import type { Ui } from "./ui.js";
 
 export interface ShellApprovalOptions {
   /** Allow every command without asking (`--yes`, or permission mode auto). A function is checked on every command. */
   autoApprove: boolean | (() => boolean);
+  /** The user's rules for a command: allow skips the prompt, ask forces it in every mode, deny refuses. */
+  shellVerdict?: (command: string) => Verdict | null;
   /** The reader to ask on, or null when running non-interactively (deny by default). */
   reader: LineReader | null;
   ui: Ui;
@@ -82,19 +85,28 @@ export function createShellApprover(opts: ShellApprovalOptions): ShellApprover {
   let sessionAllowAll = false;
   const allowedPrefixes: string[] = [];
 
-  const denyNonInteractive = (command: string): false => {
+  const denyNonInteractive = (command: string, forcedBy: string | null): false => {
     ui.printWarning(
-      `shell command denied (running non-interactively without --yes): ${command}`,
+      forcedBy === null
+        ? `shell command denied (running non-interactively without --yes): ${command}`
+        : `shell command denied (your rule ${forcedBy} needs approval and this run is non-interactive): ${command}`,
     );
     return false;
   };
 
   const approveNow = async (command: string, signal: AbortSignal | undefined): Promise<boolean> => {
+    const verdict = opts.shellVerdict?.(command) ?? null;
+    if (verdict?.action === "deny") {
+      ui.printWarning(`shell command blocked by your rule ${verdict.rule.text}: ${command}`);
+      return false;
+    }
+    if (verdict?.action === "allow") return true;
+    const forced = verdict?.action === "ask";
     const auto = typeof opts.autoApprove === "function" ? opts.autoApprove() : opts.autoApprove;
-    if (auto || sessionAllowAll) return true;
-    if (allowedPrefixes.some((prefix) => commandMatchesPrefix(command, prefix))) return true;
+    if (!forced && (auto || sessionAllowAll)) return true;
+    if (!forced && allowedPrefixes.some((prefix) => commandMatchesPrefix(command, prefix))) return true;
     const reader = opts.reader;
-    if (reader === null) return denyNonInteractive(command);
+    if (reader === null) return denyNonInteractive(command, forced && verdict !== null ? verdict.rule.text : null);
     if (signal?.aborted) return false;
 
     const cwd = opts.cwd ?? process.cwd();
@@ -106,6 +118,7 @@ export function createShellApprover(opts: ShellApprovalOptions): ShellApprover {
     const resumeSpinner = ui.suspendSpinner();
     opts.onWaitStart?.();
     try {
+      if (forced && verdict !== null) ui.printInfo("  (your rule: " + verdict.rule.text + ")", { force: true });
       ui.printShellApprovalRequest(command, cwd);
       const prompt =
         `  Allow? ${c.bold("y")}es · ${c.bold("n")}o · ${c.bold("a")}lways allow "${prefixLabel}" · ` +
@@ -173,6 +186,8 @@ export interface WriteRequest {
   path: string;
   /** Lines to show before asking: "- old", "+ new" for edits. */
   preview: string[];
+  /** True when a user rule (not the permission mode) asks for this approval: "all changes" does not apply. */
+  forced?: boolean;
 }
 
 export type WriteApprover = (request: WriteRequest) => Promise<boolean>;
@@ -198,11 +213,13 @@ export function createWriteApprover(opts: WriteApprovalOptions): WriteApprover {
   let allowAll = false;
 
   const approveNow = async (request: WriteRequest, signal: AbortSignal | undefined): Promise<boolean> => {
-    if (allowAll) return true;
+    if (allowAll && request.forced !== true) return true;
     const reader = opts.reader;
     if (reader === null) {
       ui.printWarning(
-        "file change denied (permission mode ask, running non-interactively): " + request.tool + " " + request.path,
+        request.forced === true
+          ? "file change denied (your ask rule needs approval and this run is non-interactive): " + request.tool + " " + request.path
+          : "file change denied (permission mode ask, running non-interactively): " + request.tool + " " + request.path,
       );
       return false;
     }
@@ -214,7 +231,9 @@ export function createWriteApprover(opts: WriteApprovalOptions): WriteApprover {
       ui.printInfo("  " + request.tool + " " + request.path, { force: true });
       for (const line of request.preview) ui.printInfo("    " + line, { force: true });
       const prompt =
-        "  Apply? " + c.bold("y") + "es \u00b7 " + c.bold("n") + "o \u00b7 " + c.bold("a") + "ll changes this session \u00b7 " + c.bold("q") + "uit \u203a ";
+        request.forced === true
+          ? "  Apply? " + c.bold("y") + "es \u00b7 " + c.bold("n") + "o \u00b7 " + c.bold("q") + "uit \u203a "
+          :        "  Apply? " + c.bold("y") + "es \u00b7 " + c.bold("n") + "o \u00b7 " + c.bold("a") + "ll changes this session \u00b7 " + c.bold("q") + "uit \u203a ";
 
       for (;;) {
         const outcome = await ask(reader, prompt, signal);
@@ -226,7 +245,7 @@ export function createWriteApprover(opts: WriteApprovalOptions): WriteApprover {
         const choice = outcome.answer.trim().toLowerCase();
         if (choice === "y" || choice === "yes") return true;
         if (choice === "n" || choice === "no") return false;
-        if (choice === "a" || choice === "all" || choice === "always") {
+        if (request.forced !== true && (choice === "a" || choice === "all" || choice === "always")) {
           allowAll = true;
           ui.printInfo("  File changes will be applied without asking for the rest of this session.");
           return true;
@@ -235,7 +254,9 @@ export function createWriteApprover(opts: WriteApprovalOptions): WriteApprover {
           opts.onQuit();
           return false;
         }
-        ui.printInfo("  Please answer y (yes), n (no), a (all changes this session), or q (quit).");
+        ui.printInfo(
+          "  Please answer y (yes), n (no), " + (request.forced === true ? "or q (quit)." : "a (all changes this session), or q (quit)."),
+        );
       }
     } finally {
       opts.onWaitEnd?.();

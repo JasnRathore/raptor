@@ -7,6 +7,7 @@ import { createShellApprover, createWriteApprover } from "./approval.js";
 import { MODE_NAMES, applyPermissions, describeMode, modeNotice, modeRule, parseMode, type PermissionMode } from "./permissions.js";
 import { EFFORT_LEVELS, effortGuidance, effortNote, effortNotice, parseEffort, type EffortLevel } from "./effort.js";
 import { describeProject, loadProjectInstructions, projectNotice, type ProjectInstructions } from "./project-instructions.js";
+import { evaluateShell, formatRules, loadRules, type RuleSet } from "./rules.js";
 import {
   ClaudeWebClient,
   ClaudeWebError,
@@ -463,9 +464,14 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
     let project: ProjectInstructions | null = initialProject.project;
     /** Hash of the project instructions the current conversation was last told about. */
     let toldProject = project?.hash ?? "";
+    /** allow / ask / deny rules from ~/.codemode/permissions.json and the workspace (see /rules). */
+    const initialRules = await loadRules(workspaceRoot, paths.home);
+    let rules: RuleSet = initialRules.rules;
+    let ruleFiles: string[] = initialRules.files;
 
     const approver = createShellApprover({
       autoApprove: () => mode === "auto",
+      shellVerdict: (command) => evaluateShell(rules, command),
       reader,
       ui,
       cwd: workspaceRoot,
@@ -500,6 +506,8 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
     const runtimeTools = applyPermissions(buildRuntimeTools(namespaces), {
       getMode: () => mode,
       approveWrite: writeApprover,
+      workspaceRoot,
+      getRules: () => rules,
     });
     /** Rebuilt for every new conversation so it reflects the mode and effort in force at that moment. */
     const buildInstructions = (): string => {
@@ -986,6 +994,24 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       return first;
     };
 
+    const handleRulesCommand = async (arg: string): Promise<void> => {
+      const wanted = arg.trim().toLowerCase();
+      if (wanted === "reload") {
+        const loaded = await loadRules(workspaceRoot, paths.home);
+        for (const w of loaded.warnings) ui.printWarning(w);
+        rules = loaded.rules;
+        ruleFiles = loaded.files;
+        const own = rules.rules.filter((r) => r.source !== "built-in").length;
+        ui.printInfo("Reloaded permission rules: " + own + " rule" + (own === 1 ? "" : "s") + " from " + (ruleFiles.length === 0 ? "no files" : ruleFiles.length + " file" + (ruleFiles.length === 1 ? "" : "s")) + ".", { force: true });
+        return;
+      }
+      if (wanted.length > 0) {
+        ui.printWarning("Usage: /rules [reload]");
+        return;
+      }
+      for (const line of formatRules(rules, ruleFiles)) ui.printInfo(line, { force: true });
+    };
+
     const handleReloadCommand = async (): Promise<void> => {
       const loaded = await loadProjectInstructions(workspaceRoot, paths.home);
       for (const w of loaded.warnings) ui.printWarning(w);
@@ -1173,6 +1199,14 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       if (initialMode !== "edit") ui.printInfo("Permission mode: " + initialMode + ". " + modeRule(initialMode));
       if (thinking) ui.printInfo("Extended thinking is on (experimental).");
       if (project !== null) ui.printInfo("Project instructions: " + describeProject(project) + ".");
+      {
+        const own = rules.rules.filter((r) => r.source !== "built-in");
+        if (own.length > 0) {
+          const n = (a: string): number => own.filter((r) => r.action === a).length;
+          ui.printInfo("Permission rules: " + n("deny") + " deny, " + n("ask") + " ask, " + n("allow") + " allow (/rules lists them).");
+        }
+        for (const w of initialRules.warnings) ui.printWarning(w);
+      }
       for (const w of initialProject.warnings) ui.printWarning(w);
       if (initialEffort !== "medium") ui.printInfo("Effort: " + initialEffort + ".");
 
@@ -1296,6 +1330,9 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
                 }
                 break;
               }
+              case "rules":
+                await handleRulesCommand(arg);
+                break;
               case "compact":
                 await compactConversation(false);
                 break;

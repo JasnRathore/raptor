@@ -119,7 +119,7 @@ describe("compaction (fake claude.ai web API)", () => {
     assert.equal(completions.length, 2);
     assert.equal(createRequests(fake).length, 1);
     assert.ok(!result.stderr.includes("Compacted"));
-    assert.match(result.stderr, /./);
+    assert.equal(result.stdout, "a\nb\n");
   });
 
   it("/compact summarises on demand and the next message carries the summary", async () => {

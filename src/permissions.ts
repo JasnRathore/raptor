@@ -1,4 +1,8 @@
+import { promises as fsp } from "node:fs";
+import path from "node:path";
 import type { WriteRequest } from "./approval.js";
+import { evaluatePath, evaluateShell, type RuleSet, type Verdict } from "./rules.js";
+import { resolveRealInWorkspace } from "./tools/fsutil.js";
 import { ToolError, type RuntimeTools } from "./tools/types.js";
 
 /**
@@ -88,14 +92,83 @@ export function describeWrite(tool: string, args: unknown): WriteRequest {
 
 export interface PermissionOptions {
   getMode: () => PermissionMode;
-  /** Asked for file changes in "ask" mode. */
+  /** Asked for file changes in "ask" mode, and for any file change an ask rule matches. */
   approveWrite: (request: WriteRequest) => Promise<boolean>;
+  /** Workspace root, needed to apply path rules. */
+  workspaceRoot?: string;
+  /** Current rules; read on every call so /rules reload takes effect at once. */
+  getRules?: () => RuleSet;
+}
+
+function argString(args: unknown, key: string, fallback: string): string {
+  if (args !== null && typeof args === "object") {
+    const v = (args as Record<string, unknown>)[key];
+    if (typeof v === "string") return v;
+  }
+  return fallback;
+}
+
+/** The workspace-relative POSIX paths a tool argument refers to: as written, and where a link really leads. */
+async function subjectPaths(root: string, input: string, tool: string): Promise<string[]> {
+  if (input.length === 0 || input.includes("\0")) return [];
+  const out = new Set<string>();
+  const addRelativeTo = (base: string, abs: string): void => {
+    const rel = path.relative(base, abs);
+    if (rel === "" || rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel)) return;
+    out.add(rel.split(path.sep).join("/"));
+  };
+  const lexical = path.resolve(root, input);
+  addRelativeTo(root, lexical);
+  try {
+    const realRoot = await fsp.realpath(root);
+    addRelativeTo(realRoot, await resolveRealInWorkspace(root, lexical, tool, input));
+  } catch {
+    /* outside the workspace or unreadable: the tool reports that itself */
+  }
+  return [...out];
+}
+
+function blocked(tool: string, verdict: Verdict): ToolError {
+  return new ToolError(
+    tool + ' was blocked by your permission rule "' + verdict.rule.text + '" (' + verdict.rule.source + "). Do not try again; tell the user or take another approach.",
+  );
+}
+
+/** Remove results a read rule forbids (grep and glob hits, directory entries) and say how many were hidden. */
+function filterResult(tool: string, result: unknown, rules: RuleSet): unknown {
+  if (result === null || typeof result !== "object") return result;
+  const r = result as Record<string, unknown>;
+  const denied = (rel: string): boolean => evaluatePath(rules, "read", [rel])?.action === "deny";
+  if (tool === "fs.glob" && Array.isArray(r["files"])) {
+    const kept = r["files"].filter((f) => typeof f !== "string" || !denied(f));
+    const hidden = r["files"].length - kept.length;
+    return hidden > 0 ? { ...r, files: kept, hiddenByRules: hidden } : result;
+  }
+  if (tool === "fs.grep" && Array.isArray(r["matches"])) {
+    const kept = r["matches"].filter((m) => {
+      const file = m !== null && typeof m === "object" ? (m as Record<string, unknown>)["file"] : undefined;
+      return typeof file !== "string" || !denied(file);
+    });
+    const hidden = r["matches"].length - kept.length;
+    return hidden > 0 ? { ...r, matches: kept, hiddenByRules: hidden } : result;
+  }
+  if (tool === "fs.listDir" && Array.isArray(r["entries"])) {
+    const base = typeof r["path"] === "string" && r["path"] !== "." ? r["path"] + "/" : "";
+    const kept = r["entries"].filter((e) => {
+      const name = e !== null && typeof e === "object" ? (e as Record<string, unknown>)["name"] : undefined;
+      return typeof name !== "string" || !denied(base + name);
+    });
+    const hidden = r["entries"].length - kept.length;
+    return hidden > 0 ? { ...r, entries: kept, hiddenByRules: hidden } : result;
+  }
+  return result;
 }
 
 /**
- * Wrap the runtime tools so the current mode is enforced on every call, at
- * call time (the mode can change between turns). Shell approval itself stays
- * in the shell approver; this only blocks shell in plan mode.
+ * Wrap the runtime tools so the current mode and rules are enforced on every
+ * call, at call time (both can change between turns). Order: plan mode, then
+ * deny rules (every mode), then ask rules (always prompt), then the mode. Shell
+ * approval itself stays in the shell approver, which also consults the rules.
  */
 export function applyPermissions(tools: RuntimeTools, opts: PermissionOptions): RuntimeTools {
   const wrapped: RuntimeTools = {};
@@ -111,14 +184,44 @@ export function applyPermissions(tools: RuntimeTools, opts: PermissionOptions): 
             full + ' is disabled: permission mode is "plan" (read-only). Describe the change you would make instead of making it; the user can switch modes with /mode.',
           );
         }
-        if (mode === "ask" && isWrite) {
-          const request = describeWrite(full, args);
-          const ok = await opts.approveWrite(request);
-          if (!ok) {
-            throw new ToolError(full + " was denied by the user (permission mode: ask). Continue without it or explain what you need.");
+
+        const rules = opts.getRules?.() ?? null;
+        const root = opts.workspaceRoot;
+        let writeVerdict: Verdict | null = null;
+        if (rules !== null) {
+          if ((full === "fs.readFile" || full === "fs.listDir") && root !== undefined) {
+            const subject = await subjectPaths(root, argString(args, "path", full === "fs.listDir" ? "." : ""), full);
+            const verdict = evaluatePath(rules, "read", subject);
+            if (verdict?.action === "deny") throw blocked(full, verdict);
+          } else if (isWrite && root !== undefined) {
+            writeVerdict = evaluatePath(rules, "write", await subjectPaths(root, argString(args, "path", ""), full));
+            if (writeVerdict?.action === "deny") throw blocked(full, writeVerdict);
+          } else if (full === SHELL_TOOL) {
+            const verdict = evaluateShell(rules, argString(args, "command", ""));
+            if (verdict?.action === "deny") throw blocked(full, verdict);
           }
         }
-        return fn(args);
+
+        if (isWrite) {
+          if (writeVerdict?.action === "ask") {
+            const request = describeWrite(full, args);
+            request.preview.unshift("(your rule: " + writeVerdict.rule.text + ")");
+            request.forced = true;
+            if (!(await opts.approveWrite(request))) {
+              throw new ToolError(
+                full + " was denied by the user (your rule " + writeVerdict.rule.text + "). Continue without it or explain what you need.",
+              );
+            }
+          } else if (mode === "ask" && writeVerdict?.action !== "allow") {
+            const ok = await opts.approveWrite(describeWrite(full, args));
+            if (!ok) {
+              throw new ToolError(full + " was denied by the user (permission mode: ask). Continue without it or explain what you need.");
+            }
+          }
+        }
+
+        const result = await fn(args);
+        return rules !== null ? filterResult(full, result, rules) : result;
       };
     }
     wrapped[namespace] = group;

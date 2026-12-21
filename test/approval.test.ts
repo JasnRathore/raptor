@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { PassThrough } from "node:stream";
 import { describe, it } from "node:test";
-import { commandMatchesPrefix, commandPrefix, createShellApprover } from "../src/approval.js";
+import { commandMatchesPrefix, commandPrefix, createShellApprover, createWriteApprover } from "../src/approval.js";
 import { LineReader } from "../src/input.js";
 import { Ui } from "../src/ui.js";
 
@@ -313,5 +313,91 @@ describe("shell approval prompts", () => {
     assert.equal(commandMatchesPrefix("npmx test", "npm"), false);
     assert.equal(commandMatchesPrefix("npm-test", "npm"), false);
     assert.equal(commandMatchesPrefix("anything", ""), false);
+  });
+});
+
+describe("write approval prompts", () => {
+  function setupWrite(options: { reader?: LineReader | null } = {}) {
+    const input = new PassThrough();
+    const err = new PassThrough();
+    let written = "";
+    err.on("data", (chunk: Buffer) => {
+      written += chunk.toString();
+    });
+    const promptOut = new PassThrough();
+    (promptOut as PassThrough & { isTTY?: boolean }).isTTY = true;
+    let prompts = "";
+    promptOut.on("data", (chunk: Buffer) => {
+      prompts += chunk.toString();
+    });
+    const reader = options.reader === undefined ? new LineReader({ input, output: promptOut }) : options.reader;
+    const ui = new Ui({ out: new PassThrough(), err, color: false });
+    let quits = 0;
+    const approver = createWriteApprover({
+      reader,
+      ui,
+      getSignal: () => undefined,
+      onQuit: () => {
+        quits++;
+      },
+    });
+    return {
+      input,
+      reader,
+      approver,
+      get output() {
+        return written;
+      },
+      get prompts() {
+        return prompts;
+      },
+      get quits() {
+        return quits;
+      },
+    };
+  }
+
+  it("a rule-forced request does not offer or accept 'a' (all changes)", async () => {
+    const env = setupWrite();
+    const pending = env.approver({ tool: "fs.writeFile", path: "package.json", preview: ["+ {}"], forced: true });
+    env.input.write("a\n");
+    env.input.write("y\n");
+    assert.equal(await pending, true);
+    const asked = env.prompts.match(/Apply\?/g) ?? [];
+    assert.equal(asked.length, 2, "an invalid 'a' re-prompts instead of allowing everything");
+    assert.ok(!env.prompts.includes("all changes"), "the prompt does not offer all changes");
+    assert.match(env.output, /Please answer y \(yes\), n \(no\), or q \(quit\)\./);
+    env.reader?.close();
+  });
+
+  it("'a' on a mode prompt does not silently approve a later rule-forced change", async () => {
+    const env = setupWrite();
+    const first = env.approver({ tool: "fs.writeFile", path: "a.txt", preview: ["+ a"] });
+    env.input.write("a\n");
+    assert.equal(await first, true);
+    assert.match(env.prompts, /all changes this session/);
+
+    const second = env.approver({ tool: "fs.writeFile", path: "package.json", preview: ["+ {}"], forced: true });
+    env.input.write("n\n");
+    assert.equal(await second, false, "the forced change is still asked and can be denied");
+    assert.equal((env.prompts.match(/Apply\?/g) ?? []).length, 2);
+    env.reader?.close();
+  });
+
+  it("denies a rule-forced change non-interactively with a message naming the rule", async () => {
+    const env = setupWrite({ reader: null });
+    assert.equal(await env.approver({ tool: "fs.writeFile", path: ".env", preview: [], forced: true }), false);
+    assert.match(env.output, /file change denied \(your ask rule needs approval and this run is non-interactive\): fs\.writeFile \.env/);
+  });
+
+  it("'q' at a write prompt asks the host to quit", async () => {
+    const env = setupWrite();
+    const pending = env.approver({ tool: "fs.editFile", path: "a.ts", preview: ["- old", "+ new"] });
+    env.input.write("q\n");
+    assert.equal(await pending, false);
+    assert.equal(env.quits, 1);
+    assert.match(env.output, /- old/);
+    assert.match(env.output, /\+ new/);
+    env.reader?.close();
   });
 });
