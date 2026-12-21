@@ -76,6 +76,10 @@ export function buildChatInstructions(opts: {
     "# How to work",
     "",
     "- This is Code Mode: do not make one tiny call per step. Write a script that lists, searches, reads, filters in memory, edits, and runs checks in one go, then reports only the essentials with `text(...)`.",
+    "- Every reply spends the user's claude.ai usage limit (free plans have rolling 5-hour and 7-day caps). Work economically: batch tool calls into one `exec` script, keep `text()` output small, and do not make extra requests only to confirm what a result already shows.",
+    ...(hasTool("agent", "run")
+      ? ["- `tools.agent.run` sub-agents spend the same usage limit and add another conversation to the user's claude.ai history, so delegate only when a separate context is worth the extra requests."]
+      : []),
     "- Explore before editing: locate the relevant code, read it, then change it. Use `editFile` with an exact `oldString` that occurs once.",
     ...(hasTool("git", "status") && hasTool("git", "diff") && hasTool("git", "log")
       ? ["- For repository state, use the read-only `tools.git.status`, `tools.git.diff` and `tools.git.log` instead of shelling out to git."]

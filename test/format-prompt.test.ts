@@ -109,6 +109,19 @@ describe("prompt and tool catalog", () => {
     assert.ok(!buildChatInstructions({ workspaceRoot: "D:\\work", namespaces }).includes("Lazy tool declarations"));
   });
 
+  it("tells the model that replies and sub-agents spend the user's usage limit", () => {
+    const instructions = buildChatInstructions({ workspaceRoot: "D:\\work", namespaces });
+    assert.ok(instructions.includes("Every reply spends the user's claude.ai usage limit"));
+    assert.ok(instructions.includes("Work economically: batch tool calls"));
+    assert.ok(instructions.includes("`tools.agent.run` sub-agents spend the same usage limit"));
+    const withoutAgent = buildChatInstructions({
+      workspaceRoot: "D:\\work",
+      namespaces: namespaces.filter((ns) => ns.name !== "agent"),
+    });
+    assert.ok(withoutAgent.includes("Every reply spends the user's claude.ai usage limit"));
+    assert.ok(!withoutAgent.includes("sub-agents spend the same usage limit"), "no sub-agent line without the tool");
+  });
+
   it("wraps the first message with instructions and the user message", () => {
     const first = buildFirstMessage("INSTRUCTIONS", "do the thing");
     assert.equal(
