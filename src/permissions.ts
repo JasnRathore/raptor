@@ -1,6 +1,6 @@
 import { promises as fsp } from "node:fs";
 import path from "node:path";
-import type { WriteRequest } from "./approval.js";
+import type { ApprovalDecision, WriteRequest } from "./approval.js";
 import { evaluatePath, evaluateShell, type RuleSet, type Verdict } from "./rules.js";
 import { resolveRealInWorkspace } from "./tools/fsutil.js";
 import { ToolError, type RuntimeTools } from "./tools/types.js";
@@ -67,6 +67,12 @@ function asString(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
 
+function denialAdvice(decision: ApprovalDecision): string {
+  return typeof decision === "string"
+    ? "The user said: " + decision
+    : "Continue without it or explain what you need.";
+}
+
 /** What to show the user before approving a file change. Tolerates malformed arguments. */
 export function describeWrite(tool: string, args: unknown): WriteRequest {
   const o = (args !== null && typeof args === "object" ? args : {}) as Record<string, unknown>;
@@ -93,7 +99,7 @@ export function describeWrite(tool: string, args: unknown): WriteRequest {
 export interface PermissionOptions {
   getMode: () => PermissionMode;
   /** Asked for file changes in "ask" mode, and for any file change an ask rule matches. */
-  approveWrite: (request: WriteRequest) => Promise<boolean>;
+  approveWrite: (request: WriteRequest) => Promise<ApprovalDecision>;
   /** Workspace root, needed to apply path rules. */
   workspaceRoot?: string;
   /** Current rules; read on every call so /rules reload takes effect at once. */
@@ -283,15 +289,16 @@ export function applyPermissions(tools: RuntimeTools, opts: PermissionOptions): 
             const request = describeWrite(full, args);
             request.preview.unshift("(your rule: " + writeVerdict.rule.text + ")");
             request.forced = true;
-            if (!(await opts.approveWrite(request))) {
+            const decision = await opts.approveWrite(request);
+            if (decision !== true) {
               throw new ToolError(
-                full + " was denied by the user (your rule " + writeVerdict.rule.text + "). Continue without it or explain what you need.",
+                full + " was denied by the user (your rule " + writeVerdict.rule.text + "). " + denialAdvice(decision),
               );
             }
           } else if (mode === "ask" && writeVerdict?.action !== "allow") {
-            const ok = await opts.approveWrite(describeWrite(full, args));
-            if (!ok) {
-              throw new ToolError(full + " was denied by the user (permission mode: ask). Continue without it or explain what you need.");
+            const decision = await opts.approveWrite(describeWrite(full, args));
+            if (decision !== true) {
+              throw new ToolError(full + " was denied by the user (permission mode: ask). " + denialAdvice(decision));
             }
           }
         }

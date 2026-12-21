@@ -31,7 +31,7 @@ export interface SessionState {
 }
 
 export type SessionEvent =
-  | { type: "user"; text: string; attachments?: string[] }
+  | { type: "user"; text: string; attachments?: string[]; steered?: boolean }
   | { type: "exchange"; user: string; assistant: string }
   | { type: "conversation"; conversationId: string; orgId: string; model: string }
   | { type: "exec"; code: string }
@@ -129,7 +129,8 @@ function parseState(raw: Record<string, unknown>): SessionState | null {
       if (item === null || typeof item !== "object") continue;
       const o = item as Record<string, unknown>;
       if (typeof o["ok"] === "boolean" && typeof o["content"] === "string") {
-        pending.push({ ok: o["ok"], content: o["content"] });
+        const userNote = nonEmpty(o["userNote"]);
+        pending.push({ ok: o["ok"], content: o["content"], ...(userNote !== null ? { userNote } : {}) });
       }
     }
   }
@@ -190,7 +191,8 @@ export function parseSession(text: string): ParsedSession {
       case "user": {
         userMessages++;
         const t = str(ev["text"]);
-        sawAssistant = false;
+        // A message sent mid-task belongs to the turn that is already running.
+        if (ev["steered"] !== true) sawAssistant = false;
         if (t !== null) history.push({ kind: "user", text: t });
         if (title === "" && t !== null) title = oneLine(t, TITLE_CLIP);
         break;

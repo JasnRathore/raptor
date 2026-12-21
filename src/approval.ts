@@ -23,7 +23,16 @@ export interface ShellApprovalOptions {
   onQuit: () => void;
 }
 
-export type ShellApprover = (command: string) => Promise<boolean>;
+/** true = approved; false = denied; a string = denied, with the reason the user typed for Claude. */
+export type ApprovalDecision = boolean | string;
+
+export type ShellApprover = (command: string) => Promise<ApprovalDecision>;
+
+/** The reason in an answer like "n use pnpm instead" or "no, not that file", else null. */
+export function denialReason(answer: string): string | null {
+  const match = /^\s*no?(?:\s*[,:;]\s*|\s+)(\S[\s\S]*)$/i.exec(answer);
+  return match === null ? null : (match[1] as string).trim();
+}
 
 /**
  * The prefix remembered by "always": the command's first token (e.g. `npm` for
@@ -70,7 +79,7 @@ export function createShellApprover(opts: ShellApprovalOptions): ShellApprover {
     return false;
   };
 
-  const approveNow = async (command: string, signal: AbortSignal | undefined): Promise<boolean> => {
+  const approveNow = async (command: string, signal: AbortSignal | undefined): Promise<ApprovalDecision> => {
     const verdict = opts.shellVerdict?.(command) ?? null;
     if (verdict?.action === "deny") {
       ui.printWarning(`shell command blocked by your rule ${verdict.rule.text}: ${command}`);
@@ -98,7 +107,7 @@ export function createShellApprover(opts: ShellApprovalOptions): ShellApprover {
       ui.printShellApprovalRequest(command, cwd);
       const prompt =
         `  Allow? ${c.bold("y")}es · ${c.bold("n")}o · ${c.bold("a")}lways allow "${prefixLabel}" · ` +
-        `${c.bold("s")}ession · ${c.bold("q")}uit › `;
+        `${c.bold("s")}ession · ${c.bold("q")}uit · ${c.bold("n <why>")} › `;
 
       for (;;) {
         const outcome = await ask(reader, prompt, signal, { remember: false, kind: "approval" });
@@ -111,6 +120,8 @@ export function createShellApprover(opts: ShellApprovalOptions): ShellApprover {
 
         if (choice === "y" || choice === "yes") return true;
         if (choice === "n" || choice === "no") return false;
+        const reason = denialReason(outcome.answer);
+        if (reason !== null) return reason;
         if (choice === "a" || choice === "always") {
           if (prefix.length > 0) {
             if (!allowedPrefixes.includes(prefix)) allowedPrefixes.push(prefix);
@@ -145,7 +156,7 @@ export function createShellApprover(opts: ShellApprovalOptions): ShellApprover {
   // signal is captured now, not when the queued turn comes: a script can end
   // (or time out) before its queued approval ever gets to prompt.
   let queue: Promise<unknown> = Promise.resolve();
-  return (command: string): Promise<boolean> => {
+  return (command: string): Promise<ApprovalDecision> => {
     const signal = opts.getSignal();
     const result = queue.then(() => approveNow(command, signal));
     queue = result.then(
@@ -166,7 +177,7 @@ export interface WriteRequest {
   forced?: boolean;
 }
 
-export type WriteApprover = (request: WriteRequest) => Promise<boolean>;
+export type WriteApprover = (request: WriteRequest) => Promise<ApprovalDecision>;
 
 export interface WriteApprovalOptions {
   /** The reader to ask on, or null when running non-interactively (deny). */
@@ -188,7 +199,7 @@ export function createWriteApprover(opts: WriteApprovalOptions): WriteApprover {
   const c = ui.c;
   let allowAll = false;
 
-  const approveNow = async (request: WriteRequest, signal: AbortSignal | undefined): Promise<boolean> => {
+  const approveNow = async (request: WriteRequest, signal: AbortSignal | undefined): Promise<ApprovalDecision> => {
     if (allowAll && request.forced !== true) return true;
     const reader = opts.reader;
     if (reader === null) {
@@ -208,8 +219,8 @@ export function createWriteApprover(opts: WriteApprovalOptions): WriteApprover {
       for (const line of request.preview) ui.printInfo("    " + line, { force: true });
       const prompt =
         request.forced === true
-          ? "  Apply? " + c.bold("y") + "es \u00b7 " + c.bold("n") + "o \u00b7 " + c.bold("q") + "uit \u203a "
-          :        "  Apply? " + c.bold("y") + "es \u00b7 " + c.bold("n") + "o \u00b7 " + c.bold("a") + "ll changes this session \u00b7 " + c.bold("q") + "uit \u203a ";
+          ? "  Apply? " + c.bold("y") + "es \u00b7 " + c.bold("n") + "o \u00b7 " + c.bold("q") + "uit \u00b7 " + c.bold("n <why>") + " \u203a "
+          :        "  Apply? " + c.bold("y") + "es \u00b7 " + c.bold("n") + "o \u00b7 " + c.bold("a") + "ll changes this session \u00b7 " + c.bold("q") + "uit \u00b7 " + c.bold("n <why>") + " \u203a ";
 
       for (;;) {
         const outcome = await ask(reader, prompt, signal, { remember: false, kind: "write-approval" });
@@ -221,6 +232,8 @@ export function createWriteApprover(opts: WriteApprovalOptions): WriteApprover {
         const choice = outcome.answer.trim().toLowerCase();
         if (choice === "y" || choice === "yes") return true;
         if (choice === "n" || choice === "no") return false;
+        const reason = denialReason(outcome.answer);
+        if (reason !== null) return reason;
         if (request.forced !== true && (choice === "a" || choice === "all" || choice === "always")) {
           allowAll = true;
           ui.printInfo("  File changes will be applied without asking for the rest of this session.");
@@ -241,7 +254,7 @@ export function createWriteApprover(opts: WriteApprovalOptions): WriteApprover {
   };
 
   let queue: Promise<unknown> = Promise.resolve();
-  return (request: WriteRequest): Promise<boolean> => {
+  return (request: WriteRequest): Promise<ApprovalDecision> => {
     const signal = opts.getSignal();
     const result = queue.then(() => approveNow(request, signal));
     queue = result.then(

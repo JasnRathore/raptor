@@ -71,6 +71,8 @@ export function runShellCommand(opts: {
   timeoutMs: number;
   /** Aborting kills the command tree and resolves with `aborted: true`. */
   signal?: AbortSignal;
+  /** Called with each piece of stdout or stderr as it arrives. */
+  onOutput?: (chunk: string) => void;
 }): Promise<ShellRunResult> {
   if (opts.signal?.aborted) {
     return Promise.resolve({
@@ -120,6 +122,7 @@ export function runShellCommand(opts: {
 
     const append = (chunk: Buffer, stream: "stdout" | "stderr") => {
       const text = chunk.toString("utf8");
+      opts.onOutput?.(text);
       if (stream === "stdout") {
         if (stdout.length + text.length > MAX_STREAM_CHARS) truncated = true;
         stdout = (stdout + text).slice(0, MAX_STREAM_CHARS);
@@ -161,7 +164,9 @@ export function runShellCommand(opts: {
 
 export function createShellNamespace(opts: {
   workspaceRoot: string;
-  approve: (command: string) => Promise<boolean>;
+  approve: (command: string) => Promise<boolean | string>;
+  /** Output of a running command, as it arrives (for a live preview). */
+  onOutput?: (chunk: string) => void;
   /** Signal for the current turn, so an interrupt stops a running command. */
   getSignal?: () => AbortSignal | undefined;
 }): ToolNamespace {
@@ -182,9 +187,10 @@ export function createShellNamespace(opts: {
         );
 
         const approved = await opts.approve(command);
-        if (!approved) {
+        if (approved !== true) {
+          const reason = typeof approved === "string" ? `\nThe user said: ${approved}` : "";
           throw new ToolError(
-            `${tool}: the user did not approve this command, so it was not run: ${command}`,
+            `${tool}: the user did not approve this command, so it was not run: ${command}${reason}`,
           );
         }
         const signal = opts.getSignal?.();
@@ -197,6 +203,7 @@ export function createShellNamespace(opts: {
           command,
           timeoutMs,
           ...(signal ? { signal } : {}),
+          ...(opts.onOutput ? { onOutput: opts.onOutput } : {}),
         });
         return {
           exitCode: result.exitCode,

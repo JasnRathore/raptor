@@ -56,7 +56,7 @@ import {
   type ConfigPaths,
   type ResolvedCredential,
 } from "./config.js";
-import { LineReader, stripLineContinuation, type PromptReader } from "./input.js";
+import { LineReader, canSteer, stripLineContinuation, type PromptReader } from "./input.js";
 import { ensureTuiRuntime } from "./tui-runtime.js";
 import type { TuiApp } from "./tui.js";
 import {
@@ -820,6 +820,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
     const namespaces = buildNamespaces({
       workspaceRoot,
       approveShell: approver,
+      onShellOutput: (chunk) => ui.showOutput(chunk),
       askUser,
       runSubagent,
       getSignal,
@@ -1073,6 +1074,17 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       anyCompletedThisTurn = false;
       lastTurnError = null;
       turnTouchedFiles = false;
+      /** Messages the user typed during this turn that were handed to Claude mid-task. */
+      const steered: string[] = [];
+      const steer = (): string[] => {
+        const lines = (reader?.takeQueued(canSteer) ?? []).map((l) => l.trim()).filter((l) => l.length > 0);
+        for (const line of lines) {
+          steered.push(line);
+          sessionLog({ type: "user", text: line, steered: true });
+          ui.printInfo("↳ Sent to Claude mid-task: " + clipText(line.replace(/\s+/g, " "), 80), { force: true });
+        }
+        return lines;
+      };
       currentReply = "";
       currentUserText = text;
       let preparedAttachments: PreparedAttachments = { attachments: [], files: [], included: [], warnings: [] };
@@ -1207,6 +1219,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
           firstMessage,
           maxTurns: opts.maxTurns,
           runExec,
+          steer,
           pending: pendingExec,
           onPendingResults: (outcomes) => {
             pendingExec = outcomes;
@@ -1224,8 +1237,9 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         toldProject = project?.hash ?? "";
         const reply = currentReply.trim();
         if (reply.length > 0) {
-          exchanges.push({ user: text, assistant: reply });
-          sessionLog({ type: "exchange", user: text, assistant: reply });
+          const asked = [text, ...steered].join("\n\n");
+          exchanges.push({ user: asked, assistant: reply });
+          sessionLog({ type: "exchange", user: asked, assistant: reply });
           if (exchanges.length > 20) exchanges = exchanges.slice(-20);
         }
         const warning = usageWarning(summary.usage);
@@ -1919,7 +1933,13 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       controller = abort;
       ui.startSpinner("Running command", { hint: "Esc to interrupt", hintDelaySeconds: 0 });
       try {
-        const result = await runShellCommand({ workspaceRoot, command, timeoutMs: 600_000, signal: abort.signal });
+        const result = await runShellCommand({
+          workspaceRoot,
+          command,
+          timeoutMs: 600_000,
+          signal: abort.signal,
+          onOutput: (chunk) => ui.showOutput(chunk),
+        });
         ui.stopSpinner();
         const output = [result.stdout, result.stderr].filter((s) => s.length > 0).join("\n").trimEnd();
         const status = result.aborted ? "interrupted" : result.timedOut ? "timed out" : "exit " + result.exitCode;
@@ -1944,6 +1964,10 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         commands: () => [...BUILTIN_COMMAND_NAMES, ...customCommands.keys()],
       });
       reader.onCycleMode = cycleMode;
+      if (reader instanceof LineReader) {
+        const lineReader = reader;
+        ui.typedAhead = () => lineReader.typedAhead;
+      }
       reader.onInterrupt = () => {
         if (controller) controller.abort();
         else reader?.close();

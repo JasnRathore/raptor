@@ -83,6 +83,11 @@ export interface RunTurnOptions {
    * empty array once everything has been delivered.
    */
   onPendingResults?: (outcomes: ExecOutcome[]) => void;
+  /**
+   * Messages the user typed while the turn was running. Asked for between tool
+   * calls, so they reach the model with the exec results at no extra request.
+   */
+  steer?: () => string[];
   ui?: TurnUi;
   signal?: AbortSignal;
   /**
@@ -315,6 +320,11 @@ export async function runTurn(opts: RunTurnOptions): Promise<TurnSummary> {
 
       unsent = outcomes;
       throwIfAborted(opts.signal);
+      // Only when another request follows, or the message would be stranded.
+      const typed = step + 1 < opts.maxTurns ? (opts.steer?.() ?? []) : [];
+      const last = outcomes[outcomes.length - 1];
+      // Kept on the outcome, so it is still delivered if this next request fails.
+      if (typed.length > 0 && last !== undefined) last.userNote = typed.join("\n\n");
       prompt = buildExecResultMessage(outcomes);
     }
 

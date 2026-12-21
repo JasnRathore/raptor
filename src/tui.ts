@@ -444,6 +444,7 @@ export class TuiUi extends Ui {
   }
 
   override stopSpinner(): void {
+    this.clearLivePreview();
     if (!this.uiSpinnerActive) return;
     const wasVisible = this.uiSpinnerTimer !== undefined || !this.uiSpinnerSuspended;
     this.uiSpinnerActive = false;
@@ -486,6 +487,8 @@ export class TuiUi extends Ui {
       if (detail !== undefined && detail.length > 0) parts.push(detail);
       if (elapsedSec >= 1 && this.uiSpinnerOpts.showElapsed !== false) parts.push(`${elapsedSec}s`);
       if (elapsedSec >= (this.uiSpinnerOpts.hintDelaySeconds ?? 3)) parts.push(this.uiSpinnerOpts.hint ?? "Esc to interrupt");
+      const output = this.livePreview(120);
+      if (output.length > 0) parts.push(output);
       this.host.statusLine.content = styled([chunk(` ${frame} ${parts.join(" · ")}`, { fg: THEME.dim })]);
     } else {
       this.host.statusLine.content = styled([chunk(` ${this.hint ?? DEFAULT_IDLE_HINT}`, { fg: THEME.faint })]);
@@ -637,6 +640,12 @@ export class TuiReader implements PromptReader {
       this.history.reset();
       pending.resolve(null);
     }
+  }
+
+  takeQueued(accept: (line: string) => boolean): string[] {
+    const taken: string[] = [];
+    while (this.queue.length > 0 && accept(this.queue[0] as string)) taken.push(this.queue.shift() as string);
+    return taken;
   }
 
   close(): void {

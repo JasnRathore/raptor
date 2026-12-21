@@ -44,6 +44,11 @@ export interface PromptReader {
   question(prompt: string, opts?: QuestionOptions): Promise<string | null>;
   /** Cancel the question currently waiting (if any) without closing the reader. */
   cancelPending(): void;
+  /**
+   * Remove and return the messages typed ahead while a turn runs, oldest first,
+   * stopping at the first one `accept` rejects so their order is kept.
+   */
+  takeQueued(accept: (line: string) => boolean): string[];
   close(): void;
   /** History entries (oldest first, newlines as "\n") collected so far. Empty without a terminal. */
   getHistory(): string[];
@@ -72,6 +77,15 @@ const WRITE_OUTPUT_SYMBOL = Object.getOwnPropertySymbols(readline.Interface.prot
 const TTY_WRITE_SYMBOL = Object.getOwnPropertySymbols(readline.Interface.prototype).find(
   (sym) => sym.description === "_ttyWrite",
 );
+
+/**
+ * Whether a message typed while a turn runs can go to Claude mid-task. Commands,
+ * `@file` mentions and continued lines need the full message handling, so they wait.
+ */
+export function canSteer(line: string): boolean {
+  const t = line.trim();
+  return !t.startsWith("/") && !t.startsWith("!") && !/(^|\s)@\S/.test(t) && !stripLineContinuation(line).continues;
+}
 
 /** Split a trailing odd run of backslashes as a line-continuation marker. */
 export function stripLineContinuation(line: string): { text: string; continues: boolean } {
@@ -342,6 +356,19 @@ export class LineReader implements PromptReader {
     pending.resolve(null);
   }
 
+  /** Piped input is a script of later turns, so only lines typed at a terminal are handed over. */
+  takeQueued(accept: (line: string) => boolean): string[] {
+    const taken: string[] = [];
+    if (this.rl === null) return taken;
+    while (this.queued.length > 0 && accept(this.queued[0] as string)) taken.push(this.queued.shift() as string);
+    return taken;
+  }
+
+  /** What has been typed, but not submitted, while no question is waiting. */
+  get typedAhead(): string {
+    return this.pending === null ? (this.rl?.line ?? "") : "";
+  }
+
   // ---- non-terminal backend ----------------------------------------------
 
   private onData(chunk: string): void {
@@ -421,7 +448,10 @@ export class LineReader implements PromptReader {
 
   private questionWithReadline(prompt: string, opts: QuestionOptions): Promise<string | null> {
     const rl = this.rl;
-    const queuedLine = this.queued.shift();
+    // A message typed ahead is for Claude: it never answers an approval or another question.
+    const kind = opts.kind ?? "main";
+    const gate = kind === "approval" || kind === "write-approval" || kind === "ask";
+    const queuedLine = gate ? undefined : this.queued.shift();
     if (queuedLine !== undefined) {
       // Echo a queued line (e.g. pasted ahead of time) as if it had been typed.
       const shown = opts.mask === true ? "*".repeat(queuedLine.replace(/\n/g, "").length) : queuedLine;
@@ -432,7 +462,19 @@ export class LineReader implements PromptReader {
     if (this.pending !== null) {
       return Promise.reject(new Error("LineReader.question() called while another question is pending"));
     }
-    return new Promise((resolve) => {
+    // A half-typed message must not become part of an approval's answer: set it
+    // aside and put it back once the question is answered.
+    let draft = "";
+    if (gate && rl.line.length > 0) {
+      draft = rl.line;
+      rl.write(null, { ctrl: true, name: "e" });
+      rl.write(null, { ctrl: true, name: "u" });
+    }
+    return new Promise((done) => {
+      const resolve = (line: string | null): void => {
+        done(line);
+        if (draft.length > 0 && !this.closed) rl.write(draft);
+      };
       this.pending = { resolve, opts, prompt };
       rl.setPrompt(prompt);
       rl.prompt();

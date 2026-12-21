@@ -226,6 +226,31 @@ export class Ui {
 
   // ---- spinner -------------------------------------------------------------
 
+  /** What the user has typed while a task runs, shown on the spinner line (which would otherwise erase it). */
+  typedAhead: (() => string) | null = null;
+  private outputTail = "";
+
+  /** Feed output of a running shell command; its latest line shows next to the spinner. */
+  showOutput(chunk: string): void {
+    this.outputTail = (this.outputTail + chunk).slice(-2_000);
+  }
+
+  /** The text shown after the spinner's status: what is being typed, else the latest output line. */
+  protected livePreview(max: number): string {
+    const typed = this.typedAhead?.() ?? "";
+    if (typed.length > 0) return "› " + (typed.length > max ? "…" + typed.slice(-max) : typed);
+    const lines = this.outputTail.replace(/\x1b\[[0-9;?]*[ -\/]*[@-~]/g, "").split(/[\r\n]+/);
+    let last = "";
+    for (let i = lines.length - 1; i >= 0 && last.length === 0; i--) {
+      last = (lines[i] as string).replace(/[\x00-\x1f\x7f]+/g, " ").trim();
+    }
+    return last.length > max ? last.slice(0, max - 1) + "…" : last;
+  }
+
+  protected clearLivePreview(): void {
+    this.outputTail = "";
+  }
+
   /**
    * Begin (or update the label of) a one-line spinner on stderr. Calling it
    * while a spinner is already running changes the phase text without losing
@@ -248,6 +273,7 @@ export class Ui {
   }
 
   stopSpinner(): void {
+    this.clearLivePreview();
     if (!this.spinnerActive) return;
     const wasVisible = this.spinnerTimer !== undefined;
     this.spinnerActive = false;
@@ -301,7 +327,12 @@ export class Ui {
     if (elapsedSec >= 1 && this.spinnerOpts.showElapsed !== false) parts.push(`${elapsedSec}s`);
     const hintDelay = this.spinnerOpts.hintDelaySeconds ?? 3;
     if (elapsedSec >= hintDelay) parts.push(this.spinnerOpts.hint ?? "Esc to interrupt");
-    this.err.write(`\r\x1b[2K${this.c.dim(`${frame} ${parts.join(" · ")}`)}`);
+    let line = `${frame} ${parts.join(" · ")}`;
+    // Kept to one terminal row: a wrapped spinner line could not be erased.
+    const room = ((this.err as NodeJS.WriteStream).columns ?? 80) - line.length - 5;
+    const preview = room > 8 ? this.livePreview(room) : "";
+    if (preview.length > 0) line += " · " + preview;
+    this.err.write(`\r\x1b[2K${this.c.dim(line)}`);
     this.errAtLineStart = true;
   }
 
@@ -382,7 +413,7 @@ export class Ui {
     this.status(`    ${c.bold("Esc / Ctrl+C")}  interrupt the turn or the running exec script (Ctrl+C clears a typed line first, then exits)`);
     this.status(`    ${c.bold("Up / Down")}    input history (saved to ~/.codemode/history)`);
     this.status(
-      `    ${c.bold("y / n / a / s / q")}  shell approval: yes · no · always allow that command prefix · whole session · quit`,
+      `    ${c.bold("y / n / a / s / q")}  shell approval: yes · no · always allow that command prefix · whole session · quit; "n <why>" tells Claude why not`,
     );
     this.status();
   }

@@ -12,7 +12,9 @@ export type { RuntimeTools, ToolNamespace, ToolSpec } from "./types.js";
 
 export interface ToolRuntimeOptions {
   workspaceRoot: string;
-  approveShell: (command: string) => Promise<boolean>;
+  approveShell: (command: string) => Promise<boolean | string>;
+  /** Output of a running shell command, as it arrives. */
+  onShellOutput?: (chunk: string) => void;
   /** Asks the user a question from inside an exec script (`tools.ask.user`). */
   askUser: AskUser;
   /** Runs a self-contained sub-agent task (`tools.agent.run`). */
@@ -27,6 +29,7 @@ export function buildNamespaces(opts: ToolRuntimeOptions): ToolNamespace[] {
     createShellNamespace({
       workspaceRoot: opts.workspaceRoot,
       approve: opts.approveShell,
+      ...(opts.onShellOutput ? { onOutput: opts.onShellOutput } : {}),
       ...(opts.getSignal ? { getSignal: opts.getSignal } : {}),
     }),
     createGitNamespace({

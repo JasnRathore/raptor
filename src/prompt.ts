@@ -143,13 +143,20 @@ export function buildFirstMessage(instructions: string, userMessage: string): st
 export interface ExecOutcome {
   ok: boolean;
   content: string;
+  /** Something the user typed while the script ran; sent right after its result. */
+  userNote?: string;
 }
+
+export const STEER_NOTE = "The user typed this while you were working. Take it into account from here on:";
 
 /** The message the bridge sends after running the exec blocks of one reply. */
 export function buildExecResultMessage(outcomes: ExecOutcome[]): string {
   const parts: string[] = [];
   for (const outcome of outcomes) {
     parts.push(`<exec_result status="${outcome.ok ? "ok" : "error"}">\n${outcome.content}\n</exec_result>`);
+    if (outcome.userNote !== undefined) {
+      parts.push(`${STEER_NOTE}\n<user_message>\n${outcome.userNote}\n</user_message>`);
+    }
   }
   return parts.join("\n\n");
 }
