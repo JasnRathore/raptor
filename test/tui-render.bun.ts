@@ -478,3 +478,25 @@ test("transcript caps visible entries and close dumps the retained scrollback", 
     await h.close();
   }
 });
+
+test("a replayed history is shown, and PageUp/PageDown scroll through it", async () => {
+  const h = await makeHarness({ height: 20 });
+  try {
+    const { app, setup } = h;
+    app.ui.printHistory([
+      { kind: "user", text: "the first question" },
+      ...Array.from({ length: 30 }, (_, i) => ({ kind: "assistant" as const, text: "reply line " + i })),
+    ]);
+    const bottom = await h.frame();
+    assert.match(bottom, /reply line 29/);
+    assert.doesNotMatch(bottom, /the first question/);
+    for (let i = 0; i < 10; i++) setup.mockInput.pressKey("\x1b[5~");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.match(await h.frame(), /› the first question/);
+    for (let i = 0; i < 10; i++) setup.mockInput.pressKey("\x1b[6~");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.match(await h.frame(), /reply line 29/);
+  } finally {
+    await h.close();
+  }
+});

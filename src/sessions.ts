@@ -36,6 +36,10 @@ export type SessionEvent =
   | { type: "conversation"; conversationId: string; orgId: string; model: string }
   | { type: "exec"; code: string }
   | { type: "exec_result"; ok: boolean; ms: number; output: string }
+  /** Prose from one model reply, saved as it ends so interrupted turns keep their text. */
+  | { type: "assistant"; text: string }
+  /** The one-line trace of a host tool call, as it was shown. */
+  | { type: "tool"; ok: boolean; text: string }
   | { type: "new" }
   | { type: "compact"; summaryChars: number }
   | ({ type: "state" } & SessionState);
@@ -47,7 +51,17 @@ export interface SessionHeader {
   model: string;
 }
 
+/** One thing that was on screen, for replaying a resumed session. */
+export type HistoryItem =
+  | { kind: "user" | "assistant"; text: string }
+  | { kind: "exec"; code: string }
+  | { kind: "tool"; ok: boolean; text: string }
+  | { kind: "result"; ok: boolean; ms: number; output: string }
+  | { kind: "break"; reason: "new" | "compact" };
+
 export interface ParsedSession {
+  /** Everything recorded, across /new and /compact. */
+  history: HistoryItem[];
   header: SessionHeader | null;
   /** Completed exchanges of the current conversation (reset by a "new" event). */
   exchanges: ConversationExchange[];
@@ -146,6 +160,9 @@ export function parseSession(text: string): ParsedSession {
   let title = "";
   let userMessages = 0;
   let updatedAt = "";
+  const history: HistoryItem[] = [];
+  // Sessions saved before "assistant" events only have the reply on the exchange.
+  let sawAssistant = false;
 
   for (const line of text.split("\n")) {
     const trimmed = line.trim();
@@ -173,17 +190,47 @@ export function parseSession(text: string): ParsedSession {
       case "user": {
         userMessages++;
         const t = str(ev["text"]);
+        sawAssistant = false;
+        if (t !== null) history.push({ kind: "user", text: t });
         if (title === "" && t !== null) title = oneLine(t, TITLE_CLIP);
         break;
       }
       case "exchange": {
         const user = str(ev["user"]);
         const assistant = str(ev["assistant"]);
-        if (user !== null && assistant !== null) exchanges.push({ user, assistant });
+        if (user !== null && assistant !== null) {
+          exchanges.push({ user, assistant });
+          if (!sawAssistant) history.push({ kind: "assistant", text: assistant });
+        }
         break;
       }
+      case "assistant": {
+        const t = str(ev["text"]);
+        if (t !== null) {
+          sawAssistant = true;
+          history.push({ kind: "assistant", text: t });
+        }
+        break;
+      }
+      case "exec":
+        history.push({ kind: "exec", code: str(ev["code"]) ?? "" });
+        break;
+      case "tool": {
+        const t = str(ev["text"]);
+        if (t !== null) history.push({ kind: "tool", ok: ev["ok"] !== false, text: t });
+        break;
+      }
+      case "exec_result":
+        history.push({
+          kind: "result",
+          ok: ev["ok"] !== false,
+          ms: typeof ev["ms"] === "number" ? ev["ms"] : 0,
+          output: str(ev["output"]) ?? "",
+        });
+        break;
       case "new":
       case "compact":
+        history.push({ kind: "break", reason: ev["type"] === "compact" ? "compact" : "new" });
         exchanges = [];
         break;
       case "state": {
@@ -196,7 +243,7 @@ export function parseSession(text: string): ParsedSession {
     }
   }
   if (updatedAt === "" && header !== null) updatedAt = header.createdAt;
-  return { header, exchanges, state, title, userMessages, updatedAt };
+  return { header, history, exchanges, state, title, userMessages, updatedAt };
 }
 
 /**

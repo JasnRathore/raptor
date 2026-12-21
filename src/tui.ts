@@ -80,7 +80,7 @@ const ATTR_UNDERLINE = 8;
 const ATTR_INVERSE = 32;
 const ATTR_STRIKETHROUGH = 128;
 
-const DEFAULT_IDLE_HINT = "Enter send · Shift+Enter newline · Up/Down history · Esc interrupt · Ctrl+C clear/exit";
+const DEFAULT_IDLE_HINT = "Enter send · Shift+Enter newline · Up/Down history · PgUp/PgDn scroll · Esc interrupt · Ctrl+C clear/exit";
 const MAX_TRANSCRIPT_ENTRIES = 500;
 const MAX_COMPOSER_ROWS = 6;
 const SCROLLBACK_LIMIT = 200_000;
@@ -382,6 +382,12 @@ export class TuiUi extends Ui {
     this.writeAfterClose(stripAnsi(text) + "\n");
   }
 
+  override printUserEcho(text: string): void {
+    if (this.closed) return super.printUserEcho(text);
+    this.host.transcript.addUser(text);
+    this.host.renderer.requestRender();
+  }
+
   protected override status(text = ""): void {
     if (this.closed) {
       this.writeClosed(text);
@@ -504,6 +510,7 @@ interface TuiContext {
   getModalInputValue(): string;
   clearModalInput(): void;
   syncComposerHeight(): void;
+  scrollTranscript(direction: -1 | 1): void;
   shutdown(): void;
 }
 
@@ -718,6 +725,14 @@ export class TuiReader implements PromptReader {
       key.preventDefault();
       key.stopPropagation();
       this.handleEscape();
+      return;
+    }
+
+    // Scrolling works everywhere, including while an approval is open.
+    if (name === "pageup" || name === "pagedown") {
+      key.preventDefault();
+      key.stopPropagation();
+      this.ctx.scrollTranscript(name === "pageup" ? -1 : 1);
       return;
     }
 
@@ -1150,6 +1165,10 @@ export function createTuiApp(renderer: CliRenderer, options: TuiAppOptions = {})
       renderer.requestRender();
     },
     syncComposerHeight,
+    scrollTranscript: (direction) => {
+      transcriptBox.scrollBy(direction * 0.5, "viewport");
+      renderer.requestRender();
+    },
     shutdown: () => {
       if (shuttingDown) return;
       shuttingDown = true;

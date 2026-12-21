@@ -751,7 +751,9 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
                 if ((event.name === "fs.editFile" || event.name === "fs.writeFile") && event.ok) {
                   turnTouchedFiles = true;
                 }
-                ui.printToolTrace(formatToolTrace(event));
+                const trace = formatToolTrace(event);
+                sessionLog({ type: "tool", ok: trace.ok, text: clipText(trace.text, 300) });
+                ui.printToolTrace(trace);
               }
             },
           });
@@ -874,7 +876,9 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
               if ((event.name === "fs.editFile" || event.name === "fs.writeFile") && event.ok) {
                 turnTouchedFiles = true;
               }
-              ui.printToolTrace(formatToolTrace(event));
+              const trace = formatToolTrace(event);
+              sessionLog({ type: "tool", ok: trace.ok, text: clipText(trace.text, 300) });
+              ui.printToolTrace(trace);
             }
           },
         });
@@ -987,6 +991,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         activeModel = state.model;
       }
       writer = sessions !== null ? sessions.open(loaded.id) : null;
+      if (interactive) ui.printHistory(loaded.parsed.history);
       const header = loaded.parsed.header;
       if (header !== null && !sameWorkspace(header.workspace, workspaceRoot)) {
         ui.printWarning("This session was recorded in " + header.workspace + ", not here. Tools act on " + workspaceRoot + ".");
@@ -1016,6 +1021,9 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       ui.updateChrome({ model: activeModel, contextPercent: contextPercent() });
     };
 
+    /** Prose of the reply being streamed, saved to the session when it ends. */
+    let replySegment = "";
+
     const uiHandlers: TurnUi = {
       onRequestStart: () => ui.startSpinner("Connecting to claude.ai", { hint: "Esc to interrupt", hintDelaySeconds: 3 }),
       onRequestEnd: () => ui.stopSpinner(),
@@ -1024,9 +1032,15 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       },
       onTextDelta: (delta) => {
         currentReply += delta;
+        replySegment += delta;
         ui.writeText(delta);
       },
-      onAssistantEnd: () => ui.ensureNewline(),
+      onAssistantEnd: () => {
+        const text = replySegment.trim();
+        replySegment = "";
+        if (text.length > 0) sessionLog({ type: "assistant", text });
+        ui.ensureNewline();
+      },
       onExecStart: (code) => {
         sessionLog({ type: "exec", code: clipText(code, EXEC_CODE_CLIP) });
         ui.stopSpinner();

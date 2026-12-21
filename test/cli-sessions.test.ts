@@ -188,6 +188,9 @@ describe("CLI sessions (fake claude.ai web API)", () => {
       assert.equal(two.code, 0, two.stderr + two.stdout);
       assert.match(two.stderr, / 1\. \d{8}-\d{6}-[0-9a-f]{4}  .*1 exchange  alpha task/);
       assert.match(two.stderr, /Resumed session .*reattached/);
+      // The earlier messages are shown again, on stderr only.
+      assert.match(two.stderr, /› alpha task/);
+      assert.match(two.stderr, /Alpha done\./);
       assert.equal(two.stdout, "Alpha continued.\n");
       assert.equal(createRequests(fake).length, 1);
       assert.equal(fake.completions()[1]!.body.prompt, "more please");

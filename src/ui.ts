@@ -1,3 +1,5 @@
+import type { HistoryItem } from "./sessions.js";
+import { stripAnsi } from "./tui-core.js";
 import { createColors } from "picocolors";
 import { formatDuration } from "./format.js";
 import type { TurnSummary } from "./agent.js";
@@ -101,6 +103,11 @@ export interface BannerInfo {
   orgName?: string;
   /** True when talking to something other than https://claude.ai (tests/proxies). */
   customEndpoint?: boolean;
+}
+
+/** Saved text goes back to the terminal: drop escape sequences and other control characters. */
+function safeText(text: string): string {
+  return stripAnsi(text.replace(/\r\n/g, "\n")).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
 }
 
 export class Ui {
@@ -407,6 +414,56 @@ export class Ui {
         }
       }
     }
+  }
+
+  /** A message the user sent earlier, shown again when a session is resumed. */
+  printUserEcho(text: string): void {
+    this.status(`${this.c.cyan("›")} ${text}`);
+  }
+
+  /** Replay a resumed session on screen (stderr, so piped answers stay clean). */
+  printHistory(items: readonly HistoryItem[], maxMessages = 30): void {
+    if (this.quiet || items.length === 0) return;
+    const starts = items.flatMap((item, i) => (item.kind === "user" ? [i] : []));
+    const skipped = Math.max(0, starts.length - maxMessages);
+    const from = skipped > 0 ? (starts[skipped] as number) : 0;
+    this.status();
+    if (skipped > 0) this.status(this.c.dim(`… ${skipped} earlier message${skipped === 1 ? "" : "s"} not shown`));
+    for (const item of items.slice(from)) {
+      switch (item.kind) {
+        case "user":
+          this.status();
+          this.printUserEcho(
+            safeText(item.text).replace(/<attached_file path="([^"]*)">[\s\S]*?<\/attached_file>/g, "@$1"),
+          );
+          break;
+        case "assistant":
+          this.status(safeText(item.text));
+          break;
+        case "exec":
+          this.printExec(safeText(item.code));
+          break;
+        case "tool":
+          this.printToolTrace({ ok: item.ok, text: safeText(item.text) });
+          break;
+        case "result": {
+          const output = safeText(item.output);
+          this.printExecResult({
+            output: item.ok ? output : "",
+            hasOutput: output.trim().length > 0,
+            isError: !item.ok,
+            ...(item.ok ? {} : { error: output.trim() }),
+            logs: [],
+            durationMs: item.ms,
+          });
+          break;
+        }
+        case "break":
+          this.status(this.c.dim(item.reason === "new" ? "── new conversation ──" : "── conversation compacted ──"));
+          break;
+      }
+    }
+    this.status();
   }
 
   printLog(line: string): void {
