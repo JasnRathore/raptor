@@ -1,4 +1,4 @@
-import type { LineReader, QuestionOptions } from "./input.js";
+import type { PromptReader, QuestionOptions } from "./input.js";
 import type { AskUser, AskUserOutcome, AskUserRequest } from "./tools/ask.js";
 import type { Ui } from "./ui.js";
 
@@ -10,10 +10,10 @@ export type AskLineOutcome = { kind: "answer"; answer: string | null } | { kind:
  * a ghost prompt around.
  */
 export async function askLine(
-  reader: LineReader,
+  reader: PromptReader,
   prompt: string,
   signal: AbortSignal | undefined,
-  opts: Pick<QuestionOptions, "escape" | "remember"> = { remember: false },
+  opts: Pick<QuestionOptions, "escape" | "remember" | "kind"> = { remember: false },
 ): Promise<AskLineOutcome> {
   const answerPromise = reader.question(prompt, opts).then((answer) => ({ kind: "answer" as const, answer }));
   if (!signal) return answerPromise;
@@ -39,7 +39,7 @@ export async function askLine(
 
 export interface UserAskerOptions {
   /** The reader to ask on, or null when running non-interactively (answers "unavailable"). */
-  reader: LineReader | null;
+  reader: PromptReader | null;
   ui: Ui;
   /** Signal for the current turn (or exec script), so an interrupt cancels a waiting question. */
   getSignal: () => AbortSignal | undefined;
@@ -81,7 +81,7 @@ export function createUserAsker(opts: UserAskerOptions): AskUser {
       ui.printUserQuestion(request.question, options);
       const prompt = fallback !== undefined && fallback.length > 0 ? `  Answer ${c.dim("[" + fallback + "]")} › ` : "  Answer › ";
       for (;;) {
-        const outcome = await askLine(reader, prompt, signal, { escape: "cancel", remember: false });
+        const outcome = await askLine(reader, prompt, signal, { escape: "cancel", remember: false, kind: "ask" });
         if (outcome.kind === "aborted") {
           ui.printInfo("  Cancelled.");
           return { status: "aborted" };

@@ -48,7 +48,9 @@ import {
   type ConfigPaths,
   type ResolvedCredential,
 } from "./config.js";
-import { LineReader, stripLineContinuation } from "./input.js";
+import { LineReader, stripLineContinuation, type PromptReader } from "./input.js";
+import { ensureTuiRuntime } from "./tui-runtime.js";
+import type { TuiApp } from "./tui.js";
 import {
   DEFAULT_MODEL,
   buildCarryOverSummary,
@@ -121,6 +123,8 @@ interface CliOptions {
   stopAtExec?: boolean;
   /** Files attached natively to the next user message (--attach, repeatable). */
   attach?: string[];
+  /** Use the full-screen OpenTUI interface for interactive sessions (--tui). */
+  tui?: boolean;
 }
 
 function parsePercent(name: string): (value: string) => number {
@@ -215,7 +219,7 @@ function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
  * when sign-in failed (the error has already been printed).
  */
 async function loginWithReader(opts: {
-  reader: LineReader;
+  reader: PromptReader;
   ui: Ui;
   paths: ConfigPaths;
   baseUrl: string | undefined;
@@ -223,7 +227,7 @@ async function loginWithReader(opts: {
   const { reader, ui, paths, baseUrl } = opts;
   ui.printLoginIntro();
   for (let attempt = 1; attempt <= MAX_LOGIN_ATTEMPTS; attempt++) {
-    const answer = await reader.question(ui.promptForSessionKey(), { mask: true });
+    const answer = await reader.question(ui.promptForSessionKey(), { mask: true, kind: "secret" });
     if (answer === null) {
       ui.printError(`No sessionKey entered.\n\n${noCredentialsMessage(paths.file)}`);
       return null;
@@ -263,7 +267,7 @@ async function loginWithReader(opts: {
     let saved = false;
     const saveAnswer = await reader.question(
       `  Save this session to ${paths.file}? ${ui.c.bold("y")}es · ${ui.c.bold("N")}o › `,
-      { remember: false },
+      { remember: false, kind: "confirm" },
     );
     if (saveAnswer !== null && /^y(es)?$/i.test(saveAnswer.trim())) {
       try {
@@ -338,7 +342,7 @@ async function showWorkspaceDiff(ui: Ui, workspaceRoot: string): Promise<void> {
 
 async function runCli(promptParts: string[], opts: CliOptions): Promise<number> {
   const workspaceRoot = process.cwd();
-  const ui = new Ui({
+  let ui: Ui = new Ui({
     verbose: opts.verbose,
     quiet: opts.quiet,
     color: opts.color === false ? false : undefined,
@@ -356,6 +360,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
   }
   const initialEffort: EffortLevel = parsedEffort;
   const stdinIsTty = Boolean((process.stdin as NodeJS.ReadStream & { isTTY?: boolean }).isTTY);
+  const stdoutIsTty = Boolean((process.stdout as NodeJS.WriteStream & { isTTY?: boolean }).isTTY);
   const interactive = promptParts.length === 0 && (opts.interactive || stdinIsTty);
 
   let promptText = promptParts.join(" ").trim();
@@ -370,10 +375,35 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
   }
 
   const paths = getConfigPaths();
-  let reader: LineReader | null = null;
+  let reader: PromptReader | null = null;
+  let tuiApp: TuiApp | null = null;
+  if (opts.tui === true) {
+    if (!interactive) {
+      ui.printWarning("--tui needs an interactive session; ignoring it.");
+    } else if (!stdinIsTty || !stdoutIsTty) {
+      ui.printWarning("--tui needs an interactive terminal (stdin and stdout); using the line-based session instead.");
+    }
+  }
   if (interactive) {
     const history = await loadHistory(paths);
-    reader = new LineReader({ output: process.stderr, history });
+    if (opts.tui === true && stdinIsTty && stdoutIsTty) {
+      try {
+        const { openTuiSession } = await import("./tui.js");
+        tuiApp = await openTuiSession({
+          history,
+          verbose: opts.verbose,
+          quiet: opts.quiet,
+          color: opts.color === false ? false : undefined,
+          title: "codemode",
+        });
+        ui = tuiApp.ui;
+        reader = tuiApp.reader;
+      } catch (err) {
+        tuiApp = null;
+        ui.printWarning("Could not start the TUI (" + errorText(err) + "); using the line-based session instead.");
+      }
+    }
+    if (reader === null) reader = new LineReader({ output: process.stderr, history });
   }
   let temporaryReader = false;
   let saveChain: Promise<void> = Promise.resolve();
@@ -937,6 +967,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
           { force: true },
         );
       }
+      ui.updateChrome({ model: activeModel, contextPercent: contextPercent() });
     };
 
     const uiHandlers: TurnUi = {
@@ -964,7 +995,10 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       },
       onWarning: (message) => ui.printWarning(message),
       onInfo: (message) => ui.printInfo(message),
-      onTurnEnd: (summary) => ui.printTurnSummary(summary, activeModel),
+      onTurnEnd: (summary) => {
+        ui.printTurnSummary(summary, activeModel);
+        ui.updateChrome({ model: activeModel, contextPercent: contextPercent(), thinking, effort, mode });
+      },
     };
 
     const handleMessage = async (text: string, attachmentPaths: string[] = []): Promise<TurnSummary | null> => {
@@ -1270,6 +1304,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         "Compacted the conversation (it was about " + before + "% full). Your next message starts a new claude.ai conversation with the summary.",
         { force: true },
       );
+      ui.updateChrome({ contextPercent: contextPercent() });
       await deleteRunConversation(previousConversation, "compacted");
       return true;
     };
@@ -1514,6 +1549,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       if (match === undefined) {
         if (available.length === 0 && !/^\d{1,2}$/.test(wanted)) {
           activeModel = wanted;
+          ui.updateChrome({ model: activeModel, contextPercent: contextPercent() });
           ui.printInfo("Model set to " + activeModel + ".", { force: true });
           return;
         }
@@ -1521,6 +1557,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         return;
       }
       activeModel = match.id;
+      ui.updateChrome({ model: activeModel, contextPercent: contextPercent() });
       ui.printInfo(
         "Model set to " + activeModel + ". It applies from your next message. If claude.ai keeps the conversation's original model, /new starts a fresh conversation on the new one.",
         { force: true },
@@ -1544,6 +1581,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         return;
       }
       mode = next;
+      ui.updateChrome({ mode: next, autoApprove: next === "auto" });
       ui.printInfo("Permission mode: " + next + ". " + modeRule(next), { force: true });
     };
 
@@ -1555,6 +1593,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       }
       if (wanted === "on" || wanted === "off") {
         thinking = wanted === "on";
+        ui.updateChrome({ thinking });
         ui.printInfo(
           thinking
             ? 'Extended thinking is on for new messages. It is sent to claude.ai as paprika_mode "extended", a field name from reverse-engineering that is unverified; if replies start failing, use /thinking off. Replies take longer and use more of your usage limit.'
@@ -1583,6 +1622,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         return;
       }
       effort = next;
+      ui.updateChrome({ effort: next });
       ui.printInfo(
         "Effort: " + next + ". This is guidance sent to Claude with your next message; claude.ai's web API has no separate effort setting.",
         { force: true },
@@ -1610,6 +1650,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         return;
       }
       activeModel = match !== undefined ? match.id : wanted;
+      ui.updateChrome({ model: activeModel, contextPercent: contextPercent() });
       ui.printInfo(`Model set to ${activeModel}.`, { force: true });
     };
 
@@ -1641,6 +1682,13 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         ...(account.plan ? { plan: account.plan } : {}),
         ...(account.orgName ? { orgName: account.orgName } : {}),
         ...(baseUrl ? { customEndpoint: true } : {}),
+      });
+      ui.updateChrome({
+        mode,
+        thinking,
+        effort,
+        contextPercent: contextPercent(),
+        autoApprove: mode === "auto",
       });
 
       if (initialMode !== "edit") ui.printInfo("Permission mode: " + initialMode + ". " + modeRule(initialMode));
@@ -1703,14 +1751,14 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       if (interactive && reader) {
         /** Read one message; a trailing backslash continues on the next line. */
         const readMultiline = async (): Promise<string | null> => {
-          const first = await reader!.question(ui.prompt());
+          const first = await reader!.question(ui.prompt(), { kind: "main" });
           if (first === null) return null;
           const stripped = stripLineContinuation(first);
           if (!stripped.continues) return first;
           const parts = [stripped.text];
           let continues = true;
           while (continues) {
-            const next = await reader!.question(ui.continuationPrompt());
+            const next = await reader!.question(ui.continuationPrompt(), { kind: "continuation" });
             if (next === null) break;
             const step = stripLineContinuation(next);
             parts.push(step.text);
@@ -1756,6 +1804,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
                 contextChars = 0;
                 sessionLog({ type: "new" });
                 saveState();
+                ui.updateChrome({ contextPercent: contextPercent() });
                 ui.printInfo(
                   summary !== null
                     ? "Started a new conversation (carrying over a short summary of the previous one)."
@@ -1933,6 +1982,13 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
     if (reader) {
       const history = reader.getHistory();
       reader.close();
+      if (tuiApp !== null) {
+        try {
+          await tuiApp.closed;
+        } catch {
+          /* the renderer failed to shut down cleanly */
+        }
+      }
       if (history.length > 0) {
         try {
           await saveHistory(paths, history);
@@ -2022,8 +2078,30 @@ async function main(argv: string[]): Promise<void> {
       "stop reading each reply as soon as its first exec block closes and run it right away (later prose or blocks in that reply are skipped)",
       false,
     )
+    .option("--tui", "use the full-screen OpenTUI interface for interactive sessions (needs Bun >= 1.3.14 or Node >= 26.4.0)", false)
     .showHelpAfterError()
     .action(async (promptParts: string[], options: CliOptions) => {
+      if (
+        options.tui === true &&
+        promptParts.length === 0 &&
+        Boolean((process.stdin as NodeJS.ReadStream & { isTTY?: boolean }).isTTY) &&
+        Boolean((process.stdout as NodeJS.WriteStream & { isTTY?: boolean }).isTTY)
+      ) {
+        const outcome = ensureTuiRuntime({
+          env: process.env,
+          argv: process.argv.slice(2),
+          entry: process.argv[1] ?? "",
+          execPath: process.execPath,
+        });
+        if (outcome.kind === "relaunched") {
+          process.exitCode = outcome.status;
+          return;
+        }
+        if (outcome.kind === "fallback") {
+          process.stderr.write("codemode: --tui unavailable: " + outcome.reason + ". " + outcome.hint + "\n");
+          options.tui = false;
+        }
+      }
       const code = await runCli(promptParts, options);
       if (code !== 0) process.exitCode = code;
     });

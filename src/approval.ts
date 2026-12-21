@@ -1,5 +1,5 @@
 import { askLine as ask } from "./ask.js";
-import type { LineReader } from "./input.js";
+import type { PromptReader } from "./input.js";
 import type { Verdict } from "./rules.js";
 import type { Ui } from "./ui.js";
 
@@ -9,7 +9,7 @@ export interface ShellApprovalOptions {
   /** The user's rules for a command: allow skips the prompt, ask forces it in every mode, deny refuses. */
   shellVerdict?: (command: string) => Verdict | null;
   /** The reader to ask on, or null when running non-interactively (deny by default). */
-  reader: LineReader | null;
+  reader: PromptReader | null;
   ui: Ui;
   /** Working directory of shell commands, shown in the approval prompt. */
   cwd?: string;
@@ -101,7 +101,7 @@ export function createShellApprover(opts: ShellApprovalOptions): ShellApprover {
         `${c.bold("s")}ession · ${c.bold("q")}uit › `;
 
       for (;;) {
-        const outcome = await ask(reader, prompt, signal);
+        const outcome = await ask(reader, prompt, signal, { remember: false, kind: "approval" });
         if (outcome.kind === "aborted") {
           ui.printInfo("  Cancelled.");
           return false;
@@ -170,7 +170,7 @@ export type WriteApprover = (request: WriteRequest) => Promise<boolean>;
 
 export interface WriteApprovalOptions {
   /** The reader to ask on, or null when running non-interactively (deny). */
-  reader: LineReader | null;
+  reader: PromptReader | null;
   ui: Ui;
   getSignal: () => AbortSignal | undefined;
   onWaitStart?: () => void;
@@ -212,7 +212,7 @@ export function createWriteApprover(opts: WriteApprovalOptions): WriteApprover {
           :        "  Apply? " + c.bold("y") + "es \u00b7 " + c.bold("n") + "o \u00b7 " + c.bold("a") + "ll changes this session \u00b7 " + c.bold("q") + "uit \u203a ";
 
       for (;;) {
-        const outcome = await ask(reader, prompt, signal);
+        const outcome = await ask(reader, prompt, signal, { remember: false, kind: "write-approval" });
         if (outcome.kind === "aborted") {
           ui.printInfo("  Cancelled.");
           return false;

@@ -22,6 +22,21 @@ export interface UiOptions {
   verbose?: boolean;
   /** Hide banner, exec previews, tool traces, logs, summaries and info. Warnings/errors and prompts still show. */
   quiet?: boolean;
+  /** Override TTY detection (the TUI renders through OpenTUI, so it passes true). */
+  tty?: boolean;
+}
+
+/** Header facts the TUI shows; the line-based Ui ignores them. */
+export interface UiChrome {
+  model?: string;
+  mode?: string;
+  effort?: string;
+  thinking?: boolean;
+  contextPercent?: number;
+  workspaceRoot?: string;
+  account?: string;
+  autoApprove?: boolean;
+  customEndpoint?: boolean;
 }
 
 export interface SpinnerOptions {
@@ -114,12 +129,15 @@ export class Ui {
   constructor(opts: UiOptions = {}) {
     this.out = opts.out ?? process.stdout;
     this.err = opts.err ?? process.stderr;
-    this.tty = Boolean((this.err as NodeJS.WritableStream & { isTTY?: boolean }).isTTY);
+    this.tty = opts.tty ?? Boolean((this.err as NodeJS.WritableStream & { isTTY?: boolean }).isTTY);
     // Explicit --no-color wins; otherwise NO_COLOR / FORCE_COLOR / TTY decide.
     this.c = createColors(opts.color ?? detectColor(this.err));
     this.verbose = opts.verbose ?? false;
     this.quiet = opts.quiet ?? false;
   }
+
+  /** Update the TUI header; the line-based UI has no persistent header, so this is a no-op. */
+  updateChrome(_patch: Partial<UiChrome>): void {}
 
   // ---- streams and lines ---------------------------------------------------
 
@@ -145,7 +163,7 @@ export class Ui {
    * order; an active spinner is paused, the lines written, and the spinner
    * re-rendered underneath.
    */
-  private status(text = ""): void {
+  protected status(text = ""): void {
     const spinnerWasActive = this.spinnerActive && !this.spinnerSuspended;
     if (spinnerWasActive) {
       if (this.spinnerTimer !== undefined) clearInterval(this.spinnerTimer);

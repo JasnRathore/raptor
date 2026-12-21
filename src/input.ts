@@ -7,6 +7,13 @@ export interface LineReaderOptions {
   history?: string[];
 }
 
+/**
+ * What a prompt is for. Line-based input ignores it; the TUI uses it to pick
+ * between the main composer, a key-choice modal, a question modal and a masked
+ * sign-in prompt.
+ */
+export type PromptKind = "main" | "continuation" | "approval" | "write-approval" | "ask" | "secret" | "confirm";
+
 export interface QuestionOptions {
   /** Hide typed characters (for secrets such as the sessionKey). */
   mask?: boolean;
@@ -18,6 +25,23 @@ export interface QuestionOptions {
   escape?: "ignore" | "cancel";
   /** Put the answer in the Up-arrow history. Default true; pass false for one-letter confirmations. */
   remember?: boolean;
+  /** Where this prompt comes from. Default "main". */
+  kind?: PromptKind;
+}
+
+/** The prompt surface shared by the line reader and the TUI reader. */
+export interface PromptReader {
+  /** Called when Esc is pressed and no question is waiting (interrupt the active turn). */
+  onEscape: (() => void) | null;
+  /** Called when Ctrl+C is pressed on an empty line. Defaults to closing the reader. */
+  onInterrupt: (() => void) | null;
+  /** Ask one question. Resolves `null` on EOF (or Esc cancel) once queued lines are exhausted. */
+  question(prompt: string, opts?: QuestionOptions): Promise<string | null>;
+  /** Cancel the question currently waiting (if any) without closing the reader. */
+  cancelPending(): void;
+  close(): void;
+  /** History entries (oldest first, newlines as "\n") collected so far. Empty without a terminal. */
+  getHistory(): string[];
 }
 
 interface PendingQuestion {
@@ -62,7 +86,7 @@ export function stripLineContinuation(line: string): { text: string; continues: 
  * `question()` resolves with `null` once the input is exhausted and no queued
  * lines remain, so callers never hang on a dead stdin.
  */
-export class LineReader {
+export class LineReader implements PromptReader {
   private readonly input: NodeJS.ReadableStream;
   private readonly output: NodeJS.WritableStream;
   private readonly terminal: boolean;

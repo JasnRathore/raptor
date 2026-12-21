@@ -485,6 +485,43 @@ text("files:", files.join(","), "|", shellResult);`;
     assert.match(result.stdout, /--max-turns/);
     assert.match(result.stdout, /--interactive/);
     assert.match(result.stdout, /--quiet/);
+    assert.match(result.stdout, /--tui/);
+  });
+
+  it("--tui warns and falls back to the line-based session without a terminal, and is ignored for one-shot prompts", async () => {
+    const workspace = path.join(tmpRoot, "tui-fallback");
+    const home = path.join(tmpRoot, "tui-fallback-home");
+    await fsp.mkdir(workspace, { recursive: true });
+
+    const interactiveFake = await startFakeClaude([{ text: "Fallback answer." }] satisfies FakeTurn[]);
+    try {
+      const result = await runCli(["--interactive", "--tui"], {
+        cwd: workspace,
+        env: withSession(interactiveFake, home),
+        stdin: "hello\n/exit\n",
+      });
+      assert.equal(result.code, 0, `stderr:\n${result.stderr}\nstdout:\n${result.stdout}`);
+      assert.match(result.stderr, /--tui needs an interactive terminal \(stdin and stdout\); using the line-based session instead\./);
+      assert.match(result.stderr, /claude-sonnet-5-5 · claude\.ai/);
+      assert.match(result.stdout, /Fallback answer\./);
+      assert.equal(interactiveFake.completions().length, 1);
+    } finally {
+      await interactiveFake.close();
+    }
+
+    const oneShotFake = await startFakeClaude([{ text: "One-shot answer." }] satisfies FakeTurn[]);
+    try {
+      const result = await runCli(["hello", "--tui"], {
+        cwd: workspace,
+        env: withSession(oneShotFake, home),
+      });
+      assert.equal(result.code, 0, `stderr:\n${result.stderr}\nstdout:\n${result.stdout}`);
+      assert.match(result.stderr, /--tui needs an interactive session; ignoring it\./);
+      assert.match(result.stdout, /One-shot answer\./);
+      assert.equal(oneShotFake.completions().length, 1);
+    } finally {
+      await oneShotFake.close();
+    }
   });
 
   it("retries rate limits that carry Retry-After and 5xx failures, then succeeds", async () => {
