@@ -589,4 +589,104 @@ describe("ClaudeWebClient against a fake claude.ai", () => {
       await fake.close();
     }
   });
+
+  it("uploads binary files as multipart and sends inline attachments and uploaded file ids with a completion", async () => {
+    const fake = await startFakeClaude([{ text: "seen" }]);
+    try {
+      const client = new ClaudeWebClient({ cookie: "sk-ant-sid01-test", baseUrl: fake.url });
+      await client.warmUp();
+      const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0xff]);
+      const uuid = await client.uploadFile("org-free-1", "pixel shot.png", bytes, "image/png");
+      assert.equal(uuid, "file-uuid-1");
+      assert.equal(fake.uploads.length, 1);
+      assert.equal(fake.uploads[0]!.url, "/api/org-free-1/upload");
+      assert.equal(fake.uploads[0]!.fileName, "pixel shot.png");
+      assert.equal(fake.uploads[0]!.contentType, "image/png");
+      assert.deepEqual(fake.uploads[0]!.bytes, bytes, "multipart upload preserves the file bytes");
+
+      const uploadReq = fake.requests.find((r) => r.url === "/api/org-free-1/upload")!;
+      assert.match(String(uploadReq.headers["content-type"]), /^multipart\/form-data; boundary=/);
+      assert.equal(uploadReq.headers.referer, `${fake.url}/new`);
+      assert.match(String(uploadReq.headers.cookie), /sessionKey=sk-ant-sid01-test/);
+      assert.match(String(uploadReq.headers.cookie), /__cf_bm=cfbm-1/);
+
+      const conv = await client.createConversation("org-free-1");
+      const attachment = {
+        file_name: "notes.md",
+        file_type: "text/markdown",
+        file_size: 5,
+        extracted_content: "hello",
+      };
+      const result = await client.streamCompletion({
+        orgId: "org-free-1",
+        conversationId: conv,
+        prompt: "look at these",
+        attachments: [attachment],
+        files: [uuid],
+      });
+      assert.equal(result.text, "seen");
+      const [completion] = fake.completions();
+      assert.deepEqual(completion!.body.attachments, [attachment]);
+      assert.deepEqual(completion!.body.files, [uuid]);
+    } finally {
+      await fake.close();
+    }
+  });
+
+  it("reports upload failures and missing file ids as ClaudeWebError", async () => {
+    const failing = await startFakeClaude([], {
+      uploadError: { status: 413, body: { error: { type: "invalid_request_error", message: "file too large" } } },
+    });
+    try {
+      const client = new ClaudeWebClient({ cookie: "sk-ant-sid01-test", baseUrl: failing.url });
+      await assert.rejects(client.uploadFile("org-free-1", "big.png", Buffer.from([0, 1]), "image/png"), (err: unknown) => {
+        assert.ok(err instanceof ClaudeWebError);
+        assert.equal(err.kind, "http");
+        assert.equal(err.status, 413);
+        assert.match(err.message, /Uploading big\.png failed \(HTTP 413: file too large\)/);
+        return true;
+      });
+      await assert.rejects(client.uploadFile("org-free-1", "big.png", Buffer.from([0, 1]), "image/png"), (err: unknown) => {
+        assert.ok(err instanceof ClaudeWebError);
+        assert.match(describeWebError(err), /Uploading big\.png failed/);
+        return true;
+      });
+    } finally {
+      await failing.close();
+    }
+
+    const unauth = await startFakeClaude([]);
+    try {
+      const client = new ClaudeWebClient({ cookie: "sk-ant-sid01-wrong", baseUrl: unauth.url });
+      await assert.rejects(client.uploadFile("org-free-1", "a.pdf", Buffer.from([0, 1]), "application/pdf"), (err: unknown) => {
+        assert.ok(err instanceof ClaudeWebError);
+        assert.equal(err.kind, "auth");
+        assert.equal(err.status, 401);
+        return true;
+      });
+    } finally {
+      await unauth.close();
+    }
+
+    // A 200 response without file_uuid is a protocol error.
+    const http = await import("node:http");
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const address = server.address() as import("node:net").AddressInfo;
+      const client = new ClaudeWebClient({ cookie: "sk-ant-sid01-test", baseUrl: `http://127.0.0.1:${address.port}` });
+      await assert.rejects(client.uploadFile("org-free-1", "a.bin", Buffer.from([0, 1])), (err: unknown) => {
+        assert.ok(err instanceof ClaudeWebError);
+        assert.equal(err.kind, "protocol");
+        assert.match(err.message, /did not include a file_uuid/);
+        return true;
+      });
+    } finally {
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });

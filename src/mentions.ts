@@ -144,7 +144,9 @@ export async function expandFileMentions(input: string, options: MentionOptions)
       continue;
     }
     if (raw.subarray(0, Math.min(raw.length, 8192)).includes(0)) {
-      warnings.push("Not attaching @" + token + ": it looks like a binary file.");
+      warnings.push(
+        "Not attaching @" + token + ": it looks like a binary file (use /attach or --attach to send it as a native claude.ai attachment).",
+      );
       continue;
     }
     let content = raw.toString("utf8").replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");

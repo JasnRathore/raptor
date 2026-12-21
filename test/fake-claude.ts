@@ -40,6 +40,16 @@ export interface FakeClaudeOptions {
   accountError?: { status: number; body?: unknown; headers?: Record<string, string> };
   /** If set, `/api/account` rotates the sessionKey via Set-Cookie. */
   rotateOnAccountTo?: string;
+  /** If set, uploads answer with this status/body instead of a file_uuid. */
+  uploadError?: { status: number; body?: unknown };
+}
+
+export interface FakeUpload {
+  url: string;
+  fileName: string;
+  contentType: string;
+  bytes: Buffer;
+  fileUuid: string;
 }
 
 export interface FakeRequest {
@@ -56,7 +66,38 @@ export interface FakeClaude {
   requests: FakeRequest[];
   /** Requests to the completion endpoint, in order. */
   completions(): FakeRequest[];
+  /** Multipart file uploads received on `/api/{org}/upload`, in order. */
+  uploads: FakeUpload[];
   close(): Promise<void>;
+}
+
+interface ParsedMultipart {
+  fileName: string;
+  contentType: string;
+  bytes: Buffer;
+}
+
+/** Pull the first file part out of a multipart/form-data body (enough for the client's single `file` field). */
+function parseMultipartFile(contentTypeHeader: string, raw: Buffer): ParsedMultipart | null {
+  const boundaryMatch = /boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(contentTypeHeader);
+  const boundary = boundaryMatch?.[1] ?? boundaryMatch?.[2] ?? "";
+  if (boundary.length === 0) return null;
+  const delimiter = Buffer.from("--" + boundary);
+  const start = raw.indexOf(delimiter);
+  if (start === -1) return null;
+  const headerStart = start + delimiter.length + 2; // skip leading CRLF
+  const headerEnd = raw.indexOf("\r\n\r\n", headerStart);
+  if (headerEnd === -1) return null;
+  const headers = raw.subarray(headerStart, headerEnd).toString("utf8");
+  const fileNameMatch = /filename="([^"]*)"/i.exec(headers) ?? /filename=([^;\r\n]+)/i.exec(headers);
+  const partTypeMatch = /content-type:\s*([^\r\n]+)/i.exec(headers);
+  const next = raw.indexOf(Buffer.from("\r\n--" + boundary), headerEnd + 4);
+  if (next === -1) return null;
+  return {
+    fileName: fileNameMatch?.[1] ?? "",
+    contentType: partTypeMatch?.[1]?.trim() ?? "application/octet-stream",
+    bytes: raw.subarray(headerEnd + 4, next),
+  };
 }
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -76,6 +117,7 @@ function sessionKeyFromCookie(header: string | string[] | undefined): string {
 export async function startFakeClaude(script: FakeTurn[], options: FakeClaudeOptions = {}): Promise<FakeClaude> {
   const acceptedKeys = new Set(options.sessionKeys ?? ["sk-ant-sid01-test"]);
   const requests: FakeRequest[] = [];
+  const uploads: FakeUpload[] = [];
   const conversations = new Map<string, { uuid: string; name: string; model?: string }>();
   const messagesByConversation = new Map<string, Array<{ uuid: string; sender: string; text: string }>>();
   const orgId = options.orgId ?? "org-free-1";
@@ -117,7 +159,8 @@ export async function startFakeClaude(script: FakeTurn[], options: FakeClaudeOpt
   const server = http.createServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-    const raw = Buffer.concat(chunks).toString("utf8");
+    const rawBuf = Buffer.concat(chunks);
+    const raw = rawBuf.toString("utf8");
     let body: unknown = raw;
     try {
       body = raw.length > 0 ? JSON.parse(raw) : null;
@@ -167,6 +210,33 @@ export async function startFakeClaude(script: FakeTurn[], options: FakeClaudeOpt
       if (!acceptedKeys.has(key)) return unauthorized(res);
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify([{ uuid: orgId, name: options.orgName ?? "Personal" }]));
+      return;
+    }
+
+    const uploadMatch = /^\/api\/([^/]+)\/upload$/.exec(url);
+    if (method === "POST" && uploadMatch) {
+      const key = sessionKeyFromCookie(req.headers.cookie);
+      if (!acceptedKeys.has(key)) return unauthorized(res);
+      if (options.uploadError) {
+        res.writeHead(options.uploadError.status, { "content-type": "application/json" });
+        res.end(
+          typeof options.uploadError.body === "string"
+            ? options.uploadError.body
+            : JSON.stringify(options.uploadError.body ?? { error: { type: "error", message: `HTTP ${options.uploadError.status}` } }),
+        );
+        return;
+      }
+      const header = req.headers["content-type"];
+      const parsed = parseMultipartFile(Array.isArray(header) ? header.join("; ") : (header ?? ""), rawBuf);
+      if (parsed === null) {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { type: "invalid_request_error", message: "missing file part" } }));
+        return;
+      }
+      const fileUuid = `file-uuid-${uploads.length + 1}`;
+      uploads.push({ url, fileName: parsed.fileName, contentType: parsed.contentType, bytes: Buffer.from(parsed.bytes), fileUuid });
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ file_uuid: fileUuid }));
       return;
     }
 
@@ -360,6 +430,7 @@ export async function startFakeClaude(script: FakeTurn[], options: FakeClaudeOpt
     url: `http://127.0.0.1:${address.port}`,
     requests,
     completions: () => requests.filter((r) => r.method === "POST" && r.url.endsWith("/completion")),
+    uploads,
     close: () =>
       new Promise<void>((resolve) => {
         server.closeAllConnections?.();

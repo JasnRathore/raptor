@@ -301,6 +301,8 @@ export class Ui {
     this.status(`    ${c.bold("/effort")} ${c.dim("[low|medium|high]")} how much effort Claude should put in`);
     this.status(`    ${c.bold("/reload")}     re-read AGENTS.md / CLAUDE.md and custom commands; tell Claude if instructions changed`);
     this.status(`    ${c.bold("/commands")}   list custom slash commands from .codemode/commands and ~/.codemode/commands`);
+    this.status(`    ${c.bold("/attach")} ${c.dim("<path>")} attach a file to your next message (text inline; images/PDFs uploaded)`);
+    this.status(`    ${c.bold("/attachments")} ${c.dim("[clear]")} list or clear files queued for your next message`);
     this.status(`    ${c.bold("/compact")}    summarise this conversation and continue in a fresh one (frees context)`);
     this.status(`    ${c.bold("/context")}    show the estimated context size and when it auto-compacts`);
     this.status(`    ${c.bold("/rules")} ${c.dim("[reload]")} show the allow/ask/deny permission rules (re-read them with reload)`);

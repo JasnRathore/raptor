@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { formatToolResult, runTurn, type Complete, type CompletionRequest, type TurnUi } from "../src/agent.js";
-import type { CompletionResult, WebUsage } from "../src/claude-web.js";
+import type { CompletionResult, WebAttachment, WebUsage } from "../src/claude-web.js";
 import { runExec, type ExecResult } from "../src/sandbox.js";
 import {
   PENDING_RESULTS_NOTE,
@@ -264,6 +264,40 @@ describe("web turn loop", () => {
     };
     await runTurn({ ...baseOpts, complete, runExec: env.runExec });
     assert.equal(offered, undefined);
+  });
+
+  it("passes native attachments and uploaded file ids only on the first request of a turn", async () => {
+    const env = makeEnv();
+    const seen: Array<{ attachments?: WebAttachment[]; files?: string[] }> = [];
+    let replies = 0;
+    const complete: Complete = async (req) => {
+      seen.push({
+        ...(req.attachments !== undefined ? { attachments: req.attachments } : {}),
+        ...(req.files !== undefined ? { files: req.files } : {}),
+      });
+      replies++;
+      return {
+        text: replies === 1 ? execBlock('text("step one")') : "done",
+        stopReason: "end_turn",
+        model: "claude-sonnet-5-5",
+        usage: null,
+        messageUuid: null,
+        stoppedEarly: false,
+      };
+    };
+    const attachments: WebAttachment[] = [
+      { file_name: "notes.md", file_type: "text/markdown", file_size: 5, extracted_content: "hello" },
+    ];
+    const summary = await runTurn({
+      ...baseOpts,
+      attachments,
+      files: ["file-uuid-1", "file-uuid-2"],
+      complete,
+      runExec: env.runExec,
+    });
+    assert.equal(summary.requests, 2);
+    assert.deepEqual(seen[0], { attachments, files: ["file-uuid-1", "file-uuid-2"] });
+    assert.deepEqual(seen[1], {}, "exec follow-ups must not resend attachments or uploaded files");
   });
 
   it("stops at max_turns and reports it", async () => {

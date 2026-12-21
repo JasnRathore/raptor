@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
+import { promises as fsp } from "node:fs";
 import { createRequire } from "node:module";
+import path from "node:path";
 import { Command, InvalidArgumentError } from "commander";
 import { runTurn, type CompletionRequest, type TurnSummary, type TurnUi } from "./agent.js";
 import { createShellApprover, createWriteApprover } from "./approval.js";
@@ -13,6 +15,14 @@ import { describeProject, loadProjectInstructions, projectNotice, type ProjectIn
 import { evaluateShell, formatRules, loadRules, type RuleSet } from "./rules.js";
 import { expandCustomCommand, formatCustomCommand, loadCustomCommands, type CustomCommand } from "./commands.js";
 import { expandFileMentions } from "./mentions.js";
+import {
+  MAX_UPLOAD_BYTES,
+  displayAttachmentPath,
+  formatAttachmentLine,
+  formatBytes,
+  prepareAttachments,
+  type PreparedAttachments,
+} from "./attachments.js";
 import { formatSnapshotChange, SnapshotStore } from "./snapshots.js";
 import {
   ClaudeWebClient,
@@ -109,6 +119,8 @@ interface CliOptions {
   deleteConversations?: boolean;
   /** Stop reading each reply at its first closed exec block and run it right away. */
   stopAtExec?: boolean;
+  /** Files attached natively to the next user message (--attach, repeatable). */
+  attach?: string[];
 }
 
 function parsePercent(name: string): (value: string) => number {
@@ -130,6 +142,11 @@ function parsePositiveInt(flag: string): (value: string) => number {
     }
     return n;
   };
+}
+
+/** Commander value collector for repeatable options (--attach a --attach b). */
+function collectValues(value: string, previous: string[]): string[] {
+  return [...previous, value];
 }
 
 async function readAllStdin(): Promise<string> {
@@ -485,6 +502,8 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
     let customCommands = new Map<string, CustomCommand>(initialCommands.commands.map((c) => [c.name, c]));
     /** Workspace snapshots for /undo and /redo (interactive sessions only). */
     const snapshots: SnapshotStore | null = interactive ? await SnapshotStore.open({ workspaceRoot, home: paths.home }) : null;
+    /** Files queued for the next user message (--attach, /attach); consumed by sendPreparedMessage. */
+    let queuedAttachments: string[] = [...(opts.attach ?? [])];
 
     const approver = createShellApprover({
       autoApprove: () => mode === "auto",
@@ -948,7 +967,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       onTurnEnd: (summary) => ui.printTurnSummary(summary, activeModel),
     };
 
-    const handleMessage = async (text: string): Promise<TurnSummary | null> => {
+    const handleMessage = async (text: string, attachmentPaths: string[] = []): Promise<TurnSummary | null> => {
       const turnController = new AbortController();
       controller = turnController;
       createdThisTurn = false;
@@ -957,7 +976,30 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       turnTouchedFiles = false;
       currentReply = "";
       currentUserText = text;
-      sessionLog({ type: "user", text });
+      let preparedAttachments: PreparedAttachments = { attachments: [], files: [], included: [], warnings: [] };
+      if (attachmentPaths.length > 0) {
+        try {
+          preparedAttachments = await prepareAttachments(attachmentPaths, {
+            cwd: workspaceRoot,
+            upload: (file) =>
+              client.uploadFile(account.orgId, file.fileName, file.bytes, file.mimeType, turnController.signal),
+            onUploadStart: (file) => {
+              ui.printInfo("Uploading " + file.fileName + " (" + formatBytes(file.bytes) + ") to claude.ai...");
+            },
+          });
+        } catch (err) {
+          ui.printWarning("Could not prepare attachments: " + errorText(err));
+        }
+        for (const warning of preparedAttachments.warnings) ui.printWarning(warning);
+        for (const item of preparedAttachments.included) ui.printInfo(formatAttachmentLine(item));
+      }
+      sessionLog({
+        type: "user",
+        text,
+        ...(preparedAttachments.included.length > 0
+          ? { attachments: preparedAttachments.included.map((item) => item.path) }
+          : {}),
+      });
       const firstMessage = conversationId === null;
       const usedCarryOver = firstMessage && carryOver !== null;
       const notices: string[] = [];
@@ -988,6 +1030,8 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
             prompt: req.prompt,
             model: activeModel,
             parentMessageUuid: lastMessageUuid,
+            ...(req.attachments !== undefined && req.attachments.length > 0 ? { attachments: req.attachments } : {}),
+            ...(req.files !== undefined && req.files.length > 0 ? { files: req.files } : {}),
             ...(signal ? { signal } : {}),
             ...(rec !== null ? { onRawEvent: rec.push } : {}),
             ...(thinking ? { thinking: true } : {}),
@@ -1013,6 +1057,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
             const result = await attemptOnce();
             anyCompletedThisTurn = true;
             contextChars += req.prompt.length + result.text.length;
+            for (const attachment of req.attachments ?? []) contextChars += attachment.extracted_content.length;
             if (result.messageUuid !== null && result.messageUuid.length > 0) {
               lastMessageUuid = result.messageUuid;
             } else if (conversationId !== null) {
@@ -1069,6 +1114,8 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
           ui: uiHandlers,
           signal: turnController.signal,
           ...(opts.stopAtExec === true ? { stopAtFirstExec: true } : {}),
+          ...(preparedAttachments.attachments.length > 0 ? { attachments: preparedAttachments.attachments } : {}),
+          ...(preparedAttachments.files.length > 0 ? { files: preparedAttachments.files } : {}),
         });
         if (usedCarryOver) carryOver = null;
         toldMode = mode;
@@ -1236,16 +1283,16 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
     };
 
     /** Run one user message; on an auth failure in interactive mode, sign in again and retry once. */
-    const sendUserMessage = async (text: string): Promise<TurnSummary | null> => {
+    const sendUserMessage = async (text: string, attachmentPaths: string[] = []): Promise<TurnSummary | null> => {
       lastTurnError = null;
       // Record the workspace before and after the turn so /undo can step back
       // whatever changed (file tools and shell commands alike).
       if (snapshots !== null) await snapshots.capture("before message");
       try {
         await autoCompactIfNeeded();
-        const first = await handleMessage(text);
+        const first = await handleMessage(text, attachmentPaths);
         if (first === null && isAuthError(lastTurnError) && reader !== null && !quitRequested) {
-          if (await relogin()) return await handleMessage(text);
+          if (await relogin()) return await handleMessage(text, attachmentPaths);
         }
         return first;
       } finally {
@@ -1282,7 +1329,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       for (const line of formatRules(rules, ruleFiles)) ui.printInfo(line, { force: true });
     };
 
-    /** Expand `@file` mentions and send the message. */
+    /** Expand `@file` mentions, attach files queued for this message, and send it. */
     const sendPreparedMessage = async (raw: string): Promise<TurnSummary | null> => {
       const expanded = await expandFileMentions(raw, { workspaceRoot });
       for (const w of expanded.warnings) ui.printWarning(w);
@@ -1291,7 +1338,97 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
           "Attached " + m.path + " (" + (m.lines === 1 ? "1 line" : m.lines + " lines") + (m.truncated ? ", truncated" : "") + ")",
         );
       }
-      return sendUserMessage(expanded.text);
+      const attached = queuedAttachments;
+      queuedAttachments = [];
+      return sendUserMessage(expanded.text, attached);
+    };
+
+    /** Split command arguments into paths, honouring single or double quotes (for /attach "my notes.md"). */
+    const parsePathArgs = (arg: string): string[] => {
+      const out: string[] = [];
+      let current = "";
+      let quote: string | null = null;
+      for (let i = 0; i < arg.length; i++) {
+        const ch = arg[i]!;
+        if (quote !== null) {
+          if (ch === quote) quote = null;
+          else if (ch === "\\" && i + 1 < arg.length && (arg[i + 1] === quote || arg[i + 1] === "\\")) current += arg[++i]!;
+          else current += ch;
+        } else if (ch === '"' || ch === "'") {
+          quote = ch;
+        } else if (/\s/.test(ch)) {
+          if (current.length > 0) {
+            out.push(current);
+            current = "";
+          }
+        } else {
+          current += ch;
+        }
+      }
+      if (current.length > 0) out.push(current);
+      return out;
+    };
+
+    const queueAttachment = async (raw: string): Promise<void> => {
+      const abs = path.resolve(workspaceRoot, raw);
+      const display = displayAttachmentPath(workspaceRoot, abs);
+      let stat: import("node:fs").Stats;
+      try {
+        stat = await fsp.stat(abs);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        ui.printWarning("Cannot attach " + display + ": " + (code === "ENOENT" || code === "ENOTDIR" ? "no such file." : errorText(err)));
+        return;
+      }
+      if (!stat.isFile()) {
+        ui.printWarning("Cannot attach " + display + ": it is not a regular file.");
+        return;
+      }
+      if (stat.size > MAX_UPLOAD_BYTES) {
+        ui.printWarning(
+          "Cannot attach " + display + ": it is " + formatBytes(stat.size) + " (the attachment limit is " + formatBytes(MAX_UPLOAD_BYTES) + ").",
+        );
+        return;
+      }
+      const key = (p: string): string => {
+        const resolved = path.resolve(workspaceRoot, p);
+        return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+      };
+      if (queuedAttachments.some((p) => key(p) === key(raw))) {
+        ui.printInfo(display + " is already queued for your next message.", { force: true });
+        return;
+      }
+      queuedAttachments.push(raw);
+      ui.printInfo(
+        "Queued " + display + " for your next message (" + queuedAttachments.length + " queued; /attachments lists or clears them).",
+        { force: true },
+      );
+    };
+
+    const handleAttachmentsCommand = (arg: string): void => {
+      const wanted = arg.trim().toLowerCase();
+      if (wanted === "clear") {
+        if (queuedAttachments.length === 0) {
+          ui.printInfo("No attachments queued.", { force: true });
+          return;
+        }
+        const n = queuedAttachments.length;
+        queuedAttachments = [];
+        ui.printInfo("Cleared " + n + " queued attachment" + (n === 1 ? "" : "s") + ".", { force: true });
+        return;
+      }
+      if (wanted.length > 0) {
+        ui.printWarning("Usage: /attachments [clear]");
+        return;
+      }
+      if (queuedAttachments.length === 0) {
+        ui.printInfo("No attachments queued. Use /attach <path> to add one for your next message.", { force: true });
+        return;
+      }
+      ui.printInfo("Attachments queued for your next message (sent as native claude.ai attachments):", { force: true });
+      for (const p of queuedAttachments) {
+        ui.printInfo("  " + displayAttachmentPath(workspaceRoot, path.resolve(workspaceRoot, p)), { force: true });
+      }
     };
 
     const handleCommandsCommand = (arg: string): void => {
@@ -1514,6 +1651,13 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       if (opts.stopAtExec === true) {
         ui.printInfo("Each reply stops streaming at its first complete exec block and the block runs immediately.");
       }
+      if (queuedAttachments.length > 0) {
+        ui.printInfo(
+          "Attachments queued for your next message: " +
+            queuedAttachments.map((p) => displayAttachmentPath(workspaceRoot, path.resolve(workspaceRoot, p))).join(", ") +
+            ".",
+        );
+      }
       if (project !== null) ui.printInfo("Project instructions: " + describeProject(project) + ".");
       {
         const own = rules.rules.filter((r) => r.source !== "built-in");
@@ -1681,6 +1825,22 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
                 break;
               case "commands":
                 handleCommandsCommand(arg);
+                break;
+              case "attach": {
+                if (arg.length === 0) {
+                  ui.printWarning('Usage: /attach <path> (quote paths with spaces: /attach "my notes.md")');
+                  break;
+                }
+                const paths = parsePathArgs(arg);
+                if (paths.length === 0) {
+                  ui.printWarning("Usage: /attach <path>");
+                  break;
+                }
+                for (const p of paths) await queueAttachment(p);
+                break;
+              }
+              case "attachments":
+                handleAttachmentsCommand(arg);
                 break;
               case "models":
                 handleModelsCommand(arg);
@@ -1850,6 +2010,12 @@ async function main(argv: string[]): Promise<void> {
       "--delete-conversations",
       "delete each claude.ai conversation this run creates once it is finished with it (replaced or compacted chats, sub-agents, and the active chat on exit)",
       false,
+    )
+    .option(
+      "--attach <path>",
+      "attach a file natively to your message (repeatable; text files are sent inline, images, PDFs and other binary files are uploaded to claude.ai first)",
+      collectValues,
+      [] as string[],
     )
     .option(
       "--stop-at-exec",

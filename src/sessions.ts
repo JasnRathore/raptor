@@ -31,7 +31,7 @@ export interface SessionState {
 }
 
 export type SessionEvent =
-  | { type: "user"; text: string }
+  | { type: "user"; text: string; attachments?: string[] }
   | { type: "exchange"; user: string; assistant: string }
   | { type: "conversation"; conversationId: string; orgId: string; model: string }
   | { type: "exec"; code: string }

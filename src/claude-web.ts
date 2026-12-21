@@ -125,6 +125,14 @@ export interface CompletionResult {
   stoppedEarly: boolean;
 }
 
+/** An inline text document attached natively to a user message (`extracted_content` is the file's text). */
+export interface WebAttachment {
+  file_name: string;
+  file_type: string;
+  file_size: number;
+  extracted_content: string;
+}
+
 export interface CompletionParams {
   orgId: string;
   conversationId: string;
@@ -132,6 +140,10 @@ export interface CompletionParams {
   model?: string;
   /** uuid of the message this prompt replies to (the previous assistant message). Root when omitted. */
   parentMessageUuid?: string | null;
+  /** Inline text documents sent as native claude.ai attachments with this prompt. */
+  attachments?: WebAttachment[];
+  /** Uploaded file ids (from `uploadFile`) sent as native claude.ai `files` with this prompt. */
+  files?: string[];
   signal?: AbortSignal;
   onTextDelta?: (delta: string) => void;
   /**
@@ -700,6 +712,43 @@ export class ClaudeWebClient {
   }
 
   /**
+   * Upload a binary file (image, PDF, office document, any non-text file) to
+   * claude.ai and return its `file_uuid`, to be sent in `CompletionParams.files`.
+   * Text files do not need this: claude.ai takes them inline in `attachments`.
+   */
+  async uploadFile(
+    orgId: string,
+    fileName: string,
+    bytes: Uint8Array,
+    mimeType = "application/octet-stream",
+    signal?: AbortSignal,
+  ): Promise<string> {
+    const form = new FormData();
+    form.append("file", new Blob([new Uint8Array(bytes)], { type: mimeType }), fileName);
+    const res = await this.doFetch(
+      `/api/${encodeURIComponent(orgId)}/upload`,
+      {
+        method: "POST",
+        headers: this.headers({ refererPath: "/new", accept: "application/json" }),
+        body: form,
+        ...(signal ? { signal } : {}),
+      },
+      signal,
+    );
+    this.captureCookies(res);
+    if (!res.ok) await this.throwForResponse(res, `Uploading ${fileName}`);
+    const json: unknown = await res.json().catch(() => null);
+    const uuid =
+      json !== null && typeof json === "object" && typeof (json as Record<string, unknown>)["file_uuid"] === "string"
+        ? (json as Record<string, unknown>)["file_uuid"] as string
+        : "";
+    if (uuid.length === 0) {
+      throw new ClaudeWebError("protocol", `claude.ai's upload response for ${fileName} did not include a file_uuid.`);
+    }
+    return uuid;
+  }
+
+  /**
    * Send one prompt to an existing conversation and stream the assistant reply.
    * Text deltas go to `onTextDelta` as they arrive; resolves with the full text,
    * stop reason, model name and the latest plan-usage snapshot.
@@ -730,8 +779,8 @@ export class ClaudeWebClient {
         params.parentMessageUuid.length > 0
           ? params.parentMessageUuid
           : ROOT_PARENT_MESSAGE_UUID,
-      attachments: [],
-      files: [],
+      attachments: params.attachments ?? [],
+      files: params.files ?? [],
       sync_sources: [],
       rendering_mode: "messages",
       timezone: this.timezone,

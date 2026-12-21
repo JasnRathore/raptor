@@ -1,4 +1,4 @@
-import type { CompletionResult, WebUsage } from "./claude-web.js";
+import type { CompletionResult, WebAttachment, WebUsage } from "./claude-web.js";
 import {
   buildExecResultMessage,
   buildFirstMessage,
@@ -11,6 +11,10 @@ import { ExecStreamFilter, findMisfencedToolCode } from "./toolparse.js";
 
 export interface CompletionRequest {
   prompt: string;
+  /** Native claude.ai inline text documents, passed only with the user's first request of a turn. */
+  attachments?: WebAttachment[];
+  /** Native claude.ai uploaded file ids, passed only with the user's first request of a turn. */
+  files?: string[];
   signal?: AbortSignal;
   /** Receives raw assistant text deltas (prose and `exec` fences alike). */
   onTextDelta?: (delta: string) => void;
@@ -93,6 +97,10 @@ export interface RunTurnOptions {
    * ignored, and transports that can cancel the stream do so. Default false.
    */
   stopAtFirstExec?: boolean;
+  /** Native claude.ai inline text documents sent with the user's first request (not follow-ups). */
+  attachments?: WebAttachment[];
+  /** Native claude.ai uploaded file ids sent with the user's first request (not follow-ups). */
+  files?: string[];
 }
 
 function abortError(): Error {
@@ -190,6 +198,10 @@ export async function runTurn(opts: RunTurnOptions): Promise<TurnSummary> {
       try {
         result = await opts.complete({
           prompt,
+          ...(step === 0 && opts.attachments !== undefined && opts.attachments.length > 0
+            ? { attachments: opts.attachments }
+            : {}),
+          ...(step === 0 && opts.files !== undefined && opts.files.length > 0 ? { files: opts.files } : {}),
           onTextDelta: (delta) => {
             gotDelta = true;
             raw += delta;
