@@ -24,6 +24,8 @@ export interface SessionState {
   mode?: string;
   /** Effort level the conversation was last told about. */
   effort?: string;
+  /** Hash of the project instructions the conversation was last told about; absent when it was told none. */
+  project?: string;
 }
 
 export type SessionEvent =
@@ -123,6 +125,7 @@ function parseState(raw: Record<string, unknown>): SessionState | null {
     carryOver: nonEmpty(raw["carryOver"]),
     ...(nonEmpty(raw["mode"]) !== null ? { mode: nonEmpty(raw["mode"]) as string } : {}),
     ...(nonEmpty(raw["effort"]) !== null ? { effort: nonEmpty(raw["effort"]) as string } : {}),
+    ...(nonEmpty(raw["project"]) !== null ? { project: nonEmpty(raw["project"]) as string } : {}),
   };
 }
 

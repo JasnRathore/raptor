@@ -22,6 +22,8 @@ export function buildChatInstructions(opts: {
   timeoutMs?: number;
   /** Session settings worth telling the model about (permission mode, effort). Omitted when empty. */
   notes?: string[];
+  /** The user's AGENTS.md / CLAUDE.md text, already combined. Omitted when there is none. */
+  projectInstructions?: string;
 }): string {
   const platform = opts.platform ?? process.platform;
   const timeoutMs = opts.timeoutMs ?? 180_000;
@@ -72,6 +74,18 @@ export function buildChatInstructions(opts: {
     "- Ask the user only when you are truly blocked; otherwise make reasonable, conventional choices and mention them.",
     "",
     ...(notes.length > 0 ? ["# Session settings", "", ...notes.map((n) => "- " + n), ""] : []),
+    ...(opts.projectInstructions !== undefined
+      ? [
+          "# Project instructions",
+          "",
+          "The user keeps these notes for this project. Follow them unless they conflict with the user's request or the rules above.",
+          "",
+          "<project_instructions>",
+          opts.projectInstructions,
+          "</project_instructions>",
+          "",
+        ]
+      : []),
     "Tool declarations (TypeScript):",
     "",
     `${fence}ts`,

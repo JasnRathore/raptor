@@ -6,6 +6,7 @@ import { runTurn, type CompletionRequest, type TurnSummary, type TurnUi } from "
 import { createShellApprover, createWriteApprover } from "./approval.js";
 import { MODE_NAMES, applyPermissions, describeMode, modeNotice, modeRule, parseMode, type PermissionMode } from "./permissions.js";
 import { EFFORT_LEVELS, effortGuidance, effortNote, effortNotice, parseEffort, type EffortLevel } from "./effort.js";
+import { describeProject, loadProjectInstructions, projectNotice, type ProjectInstructions } from "./project-instructions.js";
 import {
   ClaudeWebClient,
   ClaudeWebError,
@@ -445,6 +446,11 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
     /** What the current claude.ai conversation was last told. Differences are sent as a notice ahead of the next message. */
     let toldMode: PermissionMode = initialMode;
     let toldEffort: EffortLevel = initialEffort;
+    /** AGENTS.md / CLAUDE.md as last read; goes into the instructions of each new conversation. */
+    const initialProject = await loadProjectInstructions(workspaceRoot, paths.home);
+    let project: ProjectInstructions | null = initialProject.project;
+    /** Hash of the project instructions the current conversation was last told about. */
+    let toldProject = project?.hash ?? "";
 
     const approver = createShellApprover({
       autoApprove: () => mode === "auto",
@@ -488,7 +494,13 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       const notes: string[] = [];
       if (mode !== "edit") notes.push(describeMode(mode));
       if (effort !== "medium") notes.push(effortNote(effort));
-      return buildChatInstructions({ workspaceRoot, namespaces, timeoutMs: opts.timeout, notes });
+      return buildChatInstructions({
+        workspaceRoot,
+        namespaces,
+        timeoutMs: opts.timeout,
+        notes,
+        ...(project !== null ? { projectInstructions: project.text } : {}),
+      });
     };
 
     const runExec = async (code: string, signal?: AbortSignal): Promise<ExecResult> => {
@@ -575,6 +587,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         carryOver,
         mode: toldMode,
         effort: toldEffort,
+        project: toldProject,
       });
     };
     /** Make a saved session the active one: reattach to its claude.ai conversation when it still exists, otherwise carry its exchanges over as a summary. */
@@ -615,6 +628,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         // The conversation knows the settings it was last told, not the ones in force now.
         toldMode = parseMode(state?.mode ?? "") ?? "edit";
         toldEffort = parseEffort(state?.effort ?? "") ?? "medium";
+        toldProject = state?.project ?? "";
       }
       const n = exchanges.length;
       ui.printInfo(
@@ -678,6 +692,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       if (!firstMessage) {
         if (mode !== toldMode) notices.push(modeNotice(mode));
         if (effort !== toldEffort) notices.push(effortNotice(effort));
+        if ((project?.hash ?? "") !== toldProject) notices.push(projectNotice(project));
       }
       const baseForTurn = usedCarryOver ? `${carryOver}\n\n${text}` : text;
       const promptForTurn = notices.length > 0 ? notices.join("\n") + "\n\n" + baseForTurn : baseForTurn;
@@ -782,6 +797,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         if (usedCarryOver) carryOver = null;
         toldMode = mode;
         toldEffort = effort;
+        toldProject = project?.hash ?? "";
         const reply = currentReply.trim();
         if (reply.length > 0) {
           exchanges.push({ user: text, assistant: reply });
@@ -813,6 +829,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         if (anyCompletedThisTurn) {
           toldMode = mode;
           toldEffort = effort;
+          toldProject = project?.hash ?? "";
         }
         lastTurnError = err;
         if (turnController.signal.aborted) {
@@ -872,6 +889,28 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         if (await relogin()) return handleMessage(text);
       }
       return first;
+    };
+
+    const handleReloadCommand = async (): Promise<void> => {
+      const loaded = await loadProjectInstructions(workspaceRoot, paths.home);
+      for (const w of loaded.warnings) ui.printWarning(w);
+      const before = project?.hash ?? "";
+      project = loaded.project;
+      if ((project?.hash ?? "") === before) {
+        ui.printInfo(
+          project === null
+            ? "No project instructions found (AGENTS.md or CLAUDE.md in the workspace, or " + paths.home + "/AGENTS.md)."
+            : "Project instructions are unchanged (" + describeProject(project) + ").",
+          { force: true },
+        );
+        return;
+      }
+      ui.printInfo(
+        project === null
+          ? "Project instructions removed. Claude is told with your next message."
+          : "Reloaded project instructions: " + describeProject(project) + ". Claude gets them with your next message.",
+        { force: true },
+      );
     };
 
     const handleModelsCommand = (arg: string): void => {
@@ -1038,6 +1077,8 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
 
       if (initialMode !== "edit") ui.printInfo("Permission mode: " + initialMode + ". " + modeRule(initialMode));
       if (thinking) ui.printInfo("Extended thinking is on (experimental).");
+      if (project !== null) ui.printInfo("Project instructions: " + describeProject(project) + ".");
+      for (const w of initialProject.warnings) ui.printWarning(w);
       if (initialEffort !== "medium") ui.printInfo("Effort: " + initialEffort + ".");
 
       {
@@ -1159,6 +1200,9 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
                 }
                 break;
               }
+              case "reload":
+                await handleReloadCommand();
+                break;
               case "models":
                 handleModelsCommand(arg);
                 break;
