@@ -4,6 +4,7 @@
  * when a task calls for it. `/name args` loads one by hand.
  */
 import { promises as fsp } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { parseCommandFile } from "./commands.js";
 import { ToolError, type ToolNamespace } from "./tools/types.js";
@@ -28,11 +29,17 @@ function inside(root: string, target: string): boolean {
 }
 
 /** Global skills first; a workspace skill replaces one with the same name. Never throws. */
-export async function loadSkills(workspaceRoot: string, home: string): Promise<{ skills: Skill[]; warnings: string[] }> {
+export async function loadSkills(
+  workspaceRoot: string,
+  home: string,
+  userHome: string = os.homedir(),
+): Promise<{ skills: Skill[]; warnings: string[] }> {
   const byName = new Map<string, Skill>();
   const warnings: string[] = [];
   const realRoot = await fsp.realpath(workspaceRoot).catch(() => workspaceRoot);
   const sources = [
+    // Claude Code's global skills; codemode's own (next) replace them by name.
+    { dir: path.join(userHome, ".claude", "skills"), root: null },
     { dir: path.join(home, "skills"), root: null },
     { dir: path.join(workspaceRoot, ".claude", "skills"), root: realRoot },
     { dir: path.join(workspaceRoot, ".codemode", "skills"), root: realRoot },

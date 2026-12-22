@@ -43,7 +43,7 @@ function runCli(fake: FakeClaude, cwd: string, home: string, stdin: string): Pro
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [cliPath, "--interactive"], {
       cwd,
-      env: cleanEnv({ CLAUDE_SESSION_KEY: DEFAULT_KEY, CLAUDE_BASE_URL: fake.url, CODEMODE_HOME: home }),
+      env: cleanEnv({ CLAUDE_SESSION_KEY: DEFAULT_KEY, CLAUDE_BASE_URL: fake.url, CODEMODE_HOME: home, HOME: home, USERPROFILE: home }),
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });
@@ -149,7 +149,7 @@ describe("account config", () => {
       JSON.stringify({ sessionKey: DEFAULT_KEY, accounts: { good: SECOND_KEY, "bad name": "x", num: 5, empty: "  " } }),
       "utf8",
     );
-    const cfg = await loadConfig(getConfigPaths({ CODEMODE_HOME: home }));
+    const cfg = await loadConfig(getConfigPaths({ CODEMODE_HOME: home, HOME: home, USERPROFILE: home }));
     assert.deepEqual(cfg?.accounts, { good: SECOND_KEY });
   });
 });
@@ -233,7 +233,7 @@ describe("/account in a session", () => {
     assert.equal(result.code, 0, "stderr:\n" + result.stderr);
     assert.match(result.stderr, /Saved third \(/);
     assert.match(result.stderr, /^\s+third\b/m);
-    assert.deepEqual((await loadConfig(getConfigPaths({ CODEMODE_HOME: home })))?.accounts, { third: THIRD_KEY });
+    assert.deepEqual((await loadConfig(getConfigPaths({ CODEMODE_HOME: home, HOME: home, USERPROFILE: home })))?.accounts, { third: THIRD_KEY });
     assert.equal(fake.completions().length, 0, "no message was sent");
   });
 
@@ -241,7 +241,7 @@ describe("/account in a session", () => {
     const { fake, home, workspace } = await setup("reject", [], {});
     const result = await runCli(fake, workspace, home, ["/account add bad", "sk-ant-sid01-nope", "/exit", ""].join("\n"));
     assert.equal(result.code, 0, "stderr:\n" + result.stderr);
-    assert.equal(await loadConfig(getConfigPaths({ CODEMODE_HOME: home })), null);
+    assert.equal(await loadConfig(getConfigPaths({ CODEMODE_HOME: home, HOME: home, USERPROFILE: home })), null);
     assert.doesNotMatch(result.stderr, /Saved bad/);
   });
 

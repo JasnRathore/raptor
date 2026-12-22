@@ -49,7 +49,7 @@ function runCli(args: string[], cwd: string, fake: FakeClaude, home: string): Pr
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [cliPath, ...args], {
       cwd,
-      env: cleanEnv({ CLAUDE_SESSION_KEY: "sk-ant-sid01-test", CLAUDE_BASE_URL: fake.url, CODEMODE_HOME: home }),
+      env: cleanEnv({ CLAUDE_SESSION_KEY: "sk-ant-sid01-test", CLAUDE_BASE_URL: fake.url, CODEMODE_HOME: home, HOME: home, USERPROFILE: home }),
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
     });

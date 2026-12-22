@@ -98,7 +98,7 @@ function withSession(fake: FakeClaude, home: string, extra: Record<string, strin
   return {
     CLAUDE_SESSION_KEY: "sk-ant-sid01-test",
     CLAUDE_BASE_URL: fake.url,
-    CODEMODE_HOME: home,
+    CODEMODE_HOME: home, HOME: home, USERPROFILE: home,
     ...extra,
   };
 }
@@ -328,7 +328,7 @@ text("files:", files.join(","), "|", shellResult);`;
     try {
       const result = await runCli(["say hi"], {
         cwd: workspace,
-        env: { CLAUDE_SESSION_KEY: "sk-ant-sid01-wrong", CLAUDE_BASE_URL: fake.url, CODEMODE_HOME: home },
+        env: { CLAUDE_SESSION_KEY: "sk-ant-sid01-wrong", CLAUDE_BASE_URL: fake.url, CODEMODE_HOME: home, HOME: home, USERPROFILE: home },
       });
       assert.equal(result.code, 1);
       assert.match(result.stderr, /rejected by claude\.ai \(HTTP 401/);
@@ -344,7 +344,7 @@ text("files:", files.join(","), "|", shellResult);`;
     const workspace = path.join(tmpRoot, "no-creds");
     const home = path.join(tmpRoot, "no-creds-home");
     await fsp.mkdir(workspace, { recursive: true });
-    const result = await runCli(["say hi"], { cwd: workspace, env: { CODEMODE_HOME: home } });
+    const result = await runCli(["say hi"], { cwd: workspace, env: { CODEMODE_HOME: home, HOME: home, USERPROFILE: home } });
     assert.equal(result.code, 1);
     assert.match(result.stderr, /No claude\.ai session was found/);
     assert.match(result.stderr, /sessionKey/);
@@ -363,7 +363,7 @@ text("files:", files.join(","), "|", shellResult);`;
       { text: "Fresh conversation." },
     ] satisfies FakeTurn[]);
 
-    const baseEnv = { CLAUDE_BASE_URL: fake.url, CODEMODE_HOME: home };
+    const baseEnv = { CLAUDE_BASE_URL: fake.url, CODEMODE_HOME: home, HOME: home, USERPROFILE: home };
     try {
       // Run 1: paste sessionKey, answer "y" to save, then chat once.
       const run1 = await runCli(["--interactive"], {
@@ -446,7 +446,7 @@ text("files:", files.join(","), "|", shellResult);`;
     try {
       const result = await runCli(["hello"], {
         cwd: workspace,
-        env: { CLAUDE_BASE_URL: fake.url, CODEMODE_HOME: home },
+        env: { CLAUDE_BASE_URL: fake.url, CODEMODE_HOME: home, HOME: home, USERPROFILE: home },
       });
       assert.equal(result.code, 0, `stderr:\n${result.stderr}\nstdout:\n${result.stdout}`);
       assert.match(result.stdout, /rotated ok/);
@@ -754,7 +754,7 @@ text("files:", files.join(","), "|", shellResult);`;
     try {
       const result = await runCli(["--interactive"], {
         cwd: workspace,
-        env: { CLAUDE_BASE_URL: fake.url, CODEMODE_HOME: home },
+        env: { CLAUDE_BASE_URL: fake.url, CODEMODE_HOME: home, HOME: home, USERPROFILE: home },
         stdin: "sk-ant-sid01-wrong\nsk-ant-sid01-good\nn\nhello\n/exit\n",
       });
       assert.equal(result.code, 0, `stderr:\n${result.stderr}\nstdout:\n${result.stdout}`);
@@ -777,7 +777,7 @@ text("files:", files.join(","), "|", shellResult);`;
     try {
       const result = await runCli(["--interactive"], {
         cwd: workspace,
-        env: { CLAUDE_BASE_URL: fake.url, CODEMODE_HOME: home },
+        env: { CLAUDE_BASE_URL: fake.url, CODEMODE_HOME: home, HOME: home, USERPROFILE: home },
         stdin: "cf_clearance=only\n\nsk-ant-sid01-nope\n",
       });
       assert.equal(result.code, 1, `stderr:\n${result.stderr}\nstdout:\n${result.stdout}`);
