@@ -81,7 +81,7 @@ test("renders header, transcript, spinner and typed status", async () => {
     app.ui.printError("error line");
     app.ui.writeText("assistant stream");
     let frame = await h.frame();
-    assert.match(frame, /codemode · claude-sonnet-4-6 · plan · thinking · effort high · ctx 73%/);
+    assert.match(frame, /Plan · claude-sonnet-4-6 · thinking · effort high · ctx 73%/);
     assert.match(frame, /custom endpoint/);
     assert.match(frame, /tester@example\.com · free plan/);
     assert.match(frame, /D:\\projects\\claude-code/);
@@ -166,7 +166,7 @@ test("input typed while a turn runs is queued FIFO and echoed once", async () =>
   }
 });
 
-test("history navigation with Up/Down and Ctrl+P/Ctrl+N keeps the draft", async () => {
+test("history navigation with Up/Down keeps the draft", async () => {
   const h = await makeHarness({ history: ["first", "second"] });
   try {
     const { app, setup } = h;
@@ -187,13 +187,6 @@ test("history navigation with Up/Down and Ctrl+P/Ctrl+N keeps the draft", async 
     setup.mockInput.pressArrow("down");
     await setup.flush();
     assert.equal(app.composer.plainText, "draft");
-    await setup.mockInput.pressKeys(["\x10"]); // Ctrl+P
-    await setup.flush();
-    assert.equal(app.composer.plainText, "second");
-    await setup.mockInput.pressKeys(["\x0e"]); // Ctrl+N
-    await setup.flush();
-    assert.equal(app.composer.plainText, "draft");
-
     // A multi-line draft keeps Up/Down for cursor movement until browsing.
     setup.mockInput.pressEnter({ shift: true });
     await setup.mockInput.typeText("more");

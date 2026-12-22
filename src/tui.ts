@@ -41,22 +41,36 @@ import { pickerLines, pickerStep } from "./picker.js";
 import { InputHistory, SPINNER_FRAMES, maskText, parseAnsi, stripAnsi, truncateText, type AnsiColor, type AnsiRun } from "./tui-core.js";
 import { Ui, formatPlanLabel, type BannerInfo, type SpinnerOptions, type UiChrome, type UiOptions } from "./ui.js";
 
+// Colors from OpenCode's default theme (MIT).
 const THEME = {
-  bg: "#0f1117",
-  panel: "#1a1e29",
-  border: "#2c3242",
-  text: "#e4e7ef",
-  dim: "#9aa3b8",
-  faint: "#667089",
-  accent: "#7cc4ff",
-  amber: "#f2c078",
-  red: "#ff7b8a",
-  green: "#8fd694",
-  yellow: "#f2c078",
-  magenta: "#c8a2ff",
-  blue: "#8aadff",
+  bg: "#0a0a0a",
+  panel: "#141414",
+  element: "#1e1e1e",
+  border: "#484848",
+  text: "#eeeeee",
+  dim: "#808080",
+  faint: "#606060",
+  accent: "#fab283",
+  secondary: "#5c9cf5",
+  amber: "#f5a742",
+  red: "#e06c75",
+  green: "#7fd88f",
+  yellow: "#e5c07b",
+  magenta: "#9d7cd8",
+  blue: "#5c9cf5",
   white: "#ffffff",
 } as const;
+
+const MODE_COLORS: Record<string, string> = { edit: THEME.secondary, plan: THEME.magenta, ask: THEME.yellow, auto: THEME.red };
+
+const LOGO = [
+  "                █                        █      ",
+  "█▀▀▀  █▀▀█  █▀▀█  █▀▀█  █▀▄▀█  █▀▀█  █▀▀█  █▀▀█",
+  "█     █  █  █  █  █▀▀▀  █ ▀ █  █  █  █  █  █▀▀▀",
+  "▀▀▀▀  ▀▀▀▀  ▀▀▀▀  ▀▀▀▀  ▀   ▀  ▀▀▀▀  ▀▀▀▀  ▀▀▀▀",
+];
+
+const TOOL_ICONS: Record<string, string> = { read: "→", list: "→", edit: "←", write: "←", shell: "$", grep: "✱", glob: "✱", fetch: "%", ask: "?", agent: "│", skill: "→" };
 
 const ANSI_HEX: Record<AnsiColor, string> = {
   black: "#5c6479",
@@ -84,7 +98,22 @@ const ATTR_UNDERLINE = 8;
 const ATTR_INVERSE = 32;
 const ATTR_STRIKETHROUGH = 128;
 
-const DEFAULT_IDLE_HINT = "Enter send · Shift+Enter newline · Tab complete · Shift+Tab mode · PgUp/PgDn scroll · Esc interrupt · Ctrl+C clear/exit";
+const DEFAULT_IDLE_HINT = "Enter send · Tab complete · Shift+Tab mode · Ctrl+P commands";
+
+/** The command palette (Ctrl+P); `key` is the letter that follows Ctrl+X. */
+const PALETTE: ReadonlyArray<{ label: string; command: string; key?: string }> = [
+  { label: "Switch model", command: "/model", key: "m" },
+  { label: "Switch session", command: "/resume", key: "l" },
+  { label: "New session", command: "/new", key: "n" },
+  { label: "Undo file changes", command: "/undo", key: "u" },
+  { label: "Redo file changes", command: "/redo", key: "r" },
+  { label: "Compact conversation", command: "/compact", key: "c" },
+  { label: "Rewind conversation", command: "/rewind" },
+  { label: "Switch account", command: "/account" },
+  { label: "Skills", command: "/skills" },
+  { label: "Help", command: "/help" },
+  { label: "Exit", command: "/exit", key: "q" },
+];
 const MAX_TRANSCRIPT_ENTRIES = 500;
 const MAX_COMPOSER_ROWS = 6;
 const SCROLLBACK_LIMIT = 200_000;
@@ -140,7 +169,8 @@ function runsToStyledText(runs: readonly AnsiRun[]): StyledText {
 
 /** The scrollable transcript: styled status lines plus one live assistant entry. */
 export class Transcript {
-  private readonly entries: TextRenderable[] = [];
+  private readonly entries: Array<TextRenderable | BoxRenderable> = [];
+  private home: TextRenderable | null = null;
   private streamEntry: TextRenderable | null = null;
   private streamText = "";
   private scrollback = "";
@@ -163,6 +193,8 @@ export class Transcript {
       content,
       width: "100%",
       wrapMode: "word",
+      paddingLeft: 3,
+      paddingRight: 2,
     });
     this.box.add(renderable);
     this.entries.push(renderable);
@@ -179,8 +211,27 @@ export class Transcript {
         this.streamText = "";
       }
       this.box.remove(oldest);
-      oldest.destroy();
+      oldest.destroyRecursively();
     }
+  }
+
+  /** The start screen, shown until the conversation begins. */
+  showHome(): void {
+    this.home = new TextRenderable(this.renderer, {
+      content: styled([chunk(LOGO.join("\n"), { fg: THEME.dim, bold: true })]),
+      alignSelf: "center",
+      marginTop: 3,
+      marginBottom: 2,
+      wrapMode: "none",
+    });
+    this.box.add(this.home);
+  }
+
+  private hideHome(): void {
+    if (this.home === null) return;
+    this.box.remove(this.home);
+    this.home.destroy();
+    this.home = null;
   }
 
   /** Append one line (or block) of status text, converting ANSI escapes. */
@@ -203,8 +254,30 @@ export class Transcript {
     this.streamEntry = null;
     this.streamText = "";
     this.appendScrollback(`› ${text}\n`);
-    const entry = this.addEntry(styled([chunk("› ", { fg: THEME.accent, bold: true }), chunk(text, { fg: THEME.white, bold: true })]));
-    entry.marginTop = 1;
+    this.hideHome();
+    const block = new BoxRenderable(this.renderer, {
+      width: "100%",
+      flexShrink: 0,
+      marginTop: 1,
+      marginBottom: 1,
+      paddingTop: 1,
+      paddingBottom: 1,
+      paddingLeft: 1,
+      border: ["left"],
+      borderStyle: "heavy",
+      borderColor: THEME.secondary,
+      backgroundColor: THEME.panel,
+    });
+    block.add(
+      new TextRenderable(this.renderer, {
+        content: styled([chunk("› ", { fg: THEME.dim }), chunk(text, { fg: THEME.text })]),
+        width: "100%",
+        wrapMode: "word",
+      }),
+    );
+    this.box.add(block);
+    this.entries.push(block);
+    this.trim();
     this.renderer.requestRender();
   }
 
@@ -261,6 +334,7 @@ interface TuiUiHost {
   transcript: Transcript;
   headerLine1: TextRenderable;
   headerLine2: TextRenderable;
+  promptBox?: BoxRenderable;
   statusLine: TextRenderable;
   renderer: CliRenderer;
   err: NodeJS.WritableStream;
@@ -350,14 +424,12 @@ export class TuiUi extends Ui {
     const width = Math.max(20, this.host.renderer.width || this.host.renderer.terminalWidth || 80);
 
     const first: TextChunk[] = [];
-    first.push(chunk(" codemode", { fg: THEME.accent, bold: true }));
-    first.push(chunk(" · ", { fg: THEME.faint }));
-    first.push(chunk(c.model ?? "…", { fg: THEME.text, bold: true }));
-    first.push(chunk(" · ", { fg: THEME.faint }));
     const mode = c.mode ?? "edit";
-    const modeColor =
-      mode === "plan" ? THEME.accent : mode === "ask" ? THEME.yellow : mode === "auto" ? THEME.red : THEME.green;
-    first.push(chunk(mode, { fg: modeColor, bold: true }));
+    const modeColor = MODE_COLORS[mode] ?? THEME.secondary;
+    first.push(chunk(mode.charAt(0).toUpperCase() + mode.slice(1), { fg: modeColor, bold: true }));
+    first.push(chunk(" · ", { fg: THEME.faint }));
+    first.push(chunk(c.model ?? "…", { fg: THEME.text }));
+    if (this.host.promptBox !== undefined) this.host.promptBox.borderColor = modeColor;
     if (c.thinking === true) {
       first.push(chunk(" · ", { fg: THEME.faint }));
       first.push(chunk("thinking", { fg: THEME.magenta }));
@@ -434,6 +506,13 @@ export class TuiUi extends Ui {
     }
     this.host.transcript.addStatusAnsi(text);
     this.host.renderer.requestRender();
+  }
+
+  override printToolTrace(trace: Parameters<Ui["printToolTrace"]>[0]): void {
+    const verb = /^[a-z]+/.exec(trace.text)?.[0] ?? "";
+    const icon = TOOL_ICONS[verb];
+    if (icon === undefined) return super.printToolTrace(trace);
+    super.printToolTrace({ ...trace, text: `${icon} ${trace.text}` });
   }
 
   override writeText(delta: string): void {
@@ -600,6 +679,7 @@ export class TuiReader implements PromptReader {
   completer: Completer | null = null;
   onCycleMode: (() => void) | null = null;
   private showingCandidates = false;
+  private leader = false;
   /** The text Tab just filled in; its list stays up until the text changes. */
   private completed: string | null = null;
   private secret = "";
@@ -792,6 +872,24 @@ export class TuiReader implements PromptReader {
     this.ctx.ui.setHint(choices.length > 0 ? "Tab: " + choices.slice(0, 8).join("  ") : null);
   }
 
+  /** Run a palette command as if it had been typed; only while the prompt is free. */
+  private runCommand(command: string): void {
+    const pending = this.pendingMain;
+    if (pending === null) return;
+    this.pendingMain = null;
+    this.ctx.transcript.addUser(command);
+    this.taskStartedAt = Date.now();
+    this.ctx.ui.taskStarted();
+    pending.resolve(command);
+  }
+
+  private async openPalette(): Promise<void> {
+    const labels = PALETTE.map((p) => p.label.padEnd(24) + (p.key === undefined ? p.command : "ctrl+x " + p.key));
+    const index = await this.pick("Commands", labels);
+    const chosen = index === null ? undefined : PALETTE[index];
+    if (chosen !== undefined) this.runCommand(chosen.command);
+  }
+
   private complete(): void {
     const result = this.completer?.(this.ctx.composer.plainText) ?? null;
     if (result === null) return;
@@ -895,16 +993,26 @@ export class TuiReader implements PromptReader {
       return;
     }
 
+    if (this.leader) {
+      this.leader = false;
+      this.ctx.ui.setHint(null);
+      key.preventDefault();
+      key.stopPropagation();
+      const bound = PALETTE.find((p) => p.key === name);
+      if (bound !== undefined) this.runCommand(bound.command);
+      return;
+    }
+    if (ctrl && !meta && name === "x" && this.pendingMain !== null) {
+      key.preventDefault();
+      key.stopPropagation();
+      this.leader = true;
+      this.ctx.ui.setHint("ctrl+x: m model · l sessions · n new · u undo · r redo · c compact · q exit");
+      return;
+    }
     if (ctrl && !meta && !shift && name === "p") {
       key.preventDefault();
       key.stopPropagation();
-      this.historyStep(-1);
-      return;
-    }
-    if (ctrl && !meta && !shift && name === "n") {
-      key.preventDefault();
-      key.stopPropagation();
-      this.historyStep(1);
+      void this.openPalette();
       return;
     }
     if ((name === "up" || name === "down") && !ctrl && !meta && !shift) {
@@ -1041,16 +1149,6 @@ export function createTuiApp(renderer: CliRenderer, options: TuiAppOptions = {})
     backgroundColor: THEME.bg,
   });
 
-  const header = new BoxRenderable(renderer, {
-    id: "header",
-    height: 3,
-    flexShrink: 0,
-    flexDirection: "column",
-    border: ["bottom"],
-    borderColor: THEME.border,
-    backgroundColor: THEME.bg,
-    overflow: "hidden",
-  });
   const headerLine1 = new TextRenderable(renderer, {
     id: "header-line-1",
     content: " ",
@@ -1065,8 +1163,6 @@ export function createTuiApp(renderer: CliRenderer, options: TuiAppOptions = {})
     height: 1,
     wrapMode: "none",
   });
-  header.add(headerLine1);
-  header.add(headerLine2);
 
   const transcriptBox = new ScrollBoxRenderable(renderer, {
     id: "transcript",
@@ -1088,9 +1184,19 @@ export function createTuiApp(renderer: CliRenderer, options: TuiAppOptions = {})
     id: "footer",
     flexShrink: 0,
     flexDirection: "column",
-    border: ["top"],
-    borderColor: THEME.border,
+    paddingLeft: 2,
+    paddingRight: 2,
     backgroundColor: THEME.bg,
+  });
+  const promptBox = new BoxRenderable(renderer, {
+    id: "prompt-box",
+    flexShrink: 0,
+    flexDirection: "column",
+    border: ["left"],
+    borderStyle: "heavy",
+    borderColor: THEME.secondary,
+    backgroundColor: THEME.element,
+    paddingTop: 1,
   });
   const composerRow = new BoxRenderable(renderer, {
     id: "composer-row",
@@ -1110,13 +1216,13 @@ export function createTuiApp(renderer: CliRenderer, options: TuiAppOptions = {})
     flexGrow: 1,
     height: 1,
     wrapMode: "word",
-    placeholder: "Message Claude… (/help for commands, @path to attach)",
+    placeholder: 'Ask anything… "Fix broken tests"',
     placeholderColor: THEME.faint,
     textColor: THEME.text,
     focusedTextColor: THEME.text,
-    backgroundColor: THEME.bg,
-    focusedBackgroundColor: THEME.bg,
-    cursorColor: THEME.accent,
+    backgroundColor: THEME.element,
+    focusedBackgroundColor: THEME.element,
+    cursorColor: THEME.text,
     keyBindings: [
       { name: "return", action: "submit" },
       { name: "kpenter", action: "submit" },
@@ -1134,8 +1240,13 @@ export function createTuiApp(renderer: CliRenderer, options: TuiAppOptions = {})
   });
   composerRow.add(composerMarker);
   composerRow.add(composer);
-  footer.add(composerRow);
+  const metaRow = new BoxRenderable(renderer, { id: "meta-row", flexShrink: 0, paddingTop: 1, paddingLeft: 1, height: 2 });
+  metaRow.add(headerLine1);
+  promptBox.add(composerRow);
+  promptBox.add(metaRow);
+  footer.add(promptBox);
   footer.add(statusLine);
+  footer.add(headerLine2);
 
   const modalBox = new BoxRenderable(renderer, {
     id: "modal",
@@ -1187,18 +1298,19 @@ export function createTuiApp(renderer: CliRenderer, options: TuiAppOptions = {})
   modalBox.add(modalLabel);
   modalBox.add(modalRow);
 
-  root.add(header);
   root.add(transcriptBox);
   root.add(footer);
   renderer.root.add(root);
 
   const transcript = new Transcript(renderer, transcriptBox, options.maxTranscriptEntries ?? MAX_TRANSCRIPT_ENTRIES);
+  transcript.showHome();
 
   const ui = new TuiUi(
     {
       transcript,
       headerLine1,
       headerLine2,
+      promptBox,
       statusLine,
       renderer,
       err,
@@ -1359,7 +1471,7 @@ export function createTuiApp(renderer: CliRenderer, options: TuiAppOptions = {})
     composerMarker.content = styled([chunk("› ", { fg: busy ? THEME.amber : THEME.accent, bold: true })]);
     composer.placeholder = busy
       ? "Type to steer the running task…"
-      : "Message Claude… (/help for commands, @path to attach)";
+      : 'Ask anything… "Fix broken tests"';
   };
 
   const onResize = (): void => {
