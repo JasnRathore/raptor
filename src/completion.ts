@@ -38,6 +38,28 @@ function fileMatches(root: string, typed: string): string[] {
   }
 }
 
+/** Files whose path contains what was typed, for when nothing starts with it. */
+function searchFiles(root: string, typed: string): string[] {
+  const needle = typed.toLowerCase();
+  const found: string[] = [];
+  const pending = [""];
+  for (let seen = 0; pending.length > 0 && seen < 3000 && found.length < MAX_SHOWN; ) {
+    const dir = pending.shift() as string;
+    try {
+      for (const e of readdirSync(path.join(root, dir), { withFileTypes: true })) {
+        seen++;
+        if (SKIP.has(e.name) || e.name.startsWith(".")) continue;
+        const rel = dir + e.name;
+        if (e.isDirectory()) pending.push(rel + "/");
+        else if (rel.toLowerCase().includes(needle)) found.push(rel);
+      }
+    } catch {
+      // unreadable folder
+    }
+  }
+  return found.sort();
+}
+
 export function createCompleter(opts: { workspaceRoot: string; commands: () => Iterable<string> }): Completer {
   return (line) => {
     const command = /^\/([\w-]*)$/.exec(line);
@@ -51,10 +73,13 @@ export function createCompleter(opts: { workspaceRoot: string; commands: () => I
     const mention = /(^|\s)@(?:"([^"]*)|([^\s"]*))$/.exec(line);
     if (!mention) return null;
     const typed = (mention[2] ?? mention[3] ?? "").replace(/\\/g, "/");
-    const matches = fileMatches(opts.workspaceRoot, typed);
+    let matches = fileMatches(opts.workspaceRoot, typed);
+    const searched = matches.length === 0 && typed.length >= 2;
+    if (searched) matches = searchFiles(opts.workspaceRoot, typed);
     if (matches.length === 0) return null;
     const head = line.slice(0, mention.index) + mention[1] + "@";
-    const value = matches.length === 1 ? (matches[0] as string) : commonPrefix(matches);
+    // Search hits need not share a start with what was typed, so keep it until one is left.
+    const value = matches.length === 1 ? (matches[0] as string) : searched ? typed : commonPrefix(matches);
     const quoted = mention[2] !== undefined || /\s/.test(value);
     // A finished file gets its closing quote and a space; a directory or partial name stays open.
     const done = matches.length === 1 && !value.endsWith("/");

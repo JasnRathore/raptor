@@ -4,6 +4,7 @@ import { createDiagnosticsNamespace } from "./diagnostics.js";
 import { createFsNamespace } from "./fs.js";
 import { createGitNamespace } from "./git.js";
 import { createShellNamespace } from "./shell.js";
+import { createSkillsNamespace, type Skill } from "../skills.js";
 import { createWebNamespace } from "./web.js";
 import { ToolError, type RuntimeTools, type ToolNamespace, type ToolSpec } from "./types.js";
 
@@ -12,6 +13,8 @@ export type { RuntimeTools, ToolNamespace, ToolSpec } from "./types.js";
 
 export interface ToolRuntimeOptions {
   workspaceRoot: string;
+  /** Loaded skills; adds tools.skills.load. */
+  skills?: () => readonly Skill[];
   approveShell: (command: string) => Promise<boolean | string>;
   /** Output of a running shell command, as it arrives. */
   onShellOutput?: (chunk: string) => void;
@@ -43,6 +46,7 @@ export function buildNamespaces(opts: ToolRuntimeOptions): ToolNamespace[] {
       runSubagent: opts.runSubagent,
       ...(opts.getSignal ? { getSignal: opts.getSignal } : {}),
     }),
+    ...(opts.skills ? [createSkillsNamespace(opts.skills)] : []),
   ];
 }
 

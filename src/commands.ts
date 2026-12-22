@@ -38,6 +38,7 @@ export const BUILTIN_COMMAND_NAMES: readonly string[] = [
   "sessions",
   "resume",
   "commands",
+  "skills",
 ];
 
 /** Template bodies longer than this are cut off. */

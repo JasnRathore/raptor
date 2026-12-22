@@ -16,6 +16,7 @@ import { ToolError } from "./tools/types.js";
 import type { RunSubagent, SubagentRequest, SubagentResult } from "./tools/agent.js";
 import { MODE_NAMES, applyPermissions, describeMode, modeNotice, modeRule, parseMode, type PermissionMode } from "./permissions.js";
 import { EFFORT_LEVELS, effortGuidance, effortNote, effortNotice, parseEffort, type EffortLevel } from "./effort.js";
+import { loadSkills, skillCatalog, type Skill } from "./skills.js";
 import { describeProject, loadProjectInstructions, projectNotice, type ProjectInstructions } from "./project-instructions.js";
 import { evaluateShell, formatRules, loadRules, type RuleSet } from "./rules.js";
 import { expandCustomCommand, formatCustomCommand, loadCustomCommands, type CustomCommand } from "./commands.js";
@@ -571,7 +572,10 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
     let toldMode: PermissionMode = initialMode;
     let toldEffort: EffortLevel = initialEffort;
     /** AGENTS.md / CLAUDE.md as last read; goes into the instructions of each new conversation. */
-    const initialProject = await loadProjectInstructions(workspaceRoot, paths.home);
+    const initialSkills = await loadSkills(workspaceRoot, paths.home);
+    let skills: Skill[] = initialSkills.skills;
+    for (const w of initialSkills.warnings) ui.printWarning(w);
+    const initialProject = await loadProjectInstructions(workspaceRoot, paths.home, skillCatalog(skills));
     let project: ProjectInstructions | null = initialProject.project;
     /** Hash of the project instructions the current conversation was last told about. */
     let toldProject = project?.hash ?? "";
@@ -581,7 +585,24 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
     let ruleFiles: string[] = initialRules.files;
     /** Markdown slash commands from ~/.codemode/commands and .codemode/commands (see /commands). */
     const initialCommands = await loadCustomCommands(workspaceRoot, paths.home);
-    let customCommands = new Map<string, CustomCommand>(initialCommands.commands.map((c) => [c.name, c]));
+    /** Skills are also slash commands, unless a command already has the name. */
+    const withSkills = (commands: readonly CustomCommand[]): Map<string, CustomCommand> => {
+      const map = new Map<string, CustomCommand>(commands.map((c) => [c.name, c]));
+      for (const skill of skills) {
+        if (map.has(skill.name) || BUILTIN_COMMAND_NAMES.includes(skill.name)) continue;
+        map.set(skill.name, {
+          name: skill.name,
+          description: skill.description,
+          argumentHint: "",
+          template: skill.body,
+          source: skill.dir.startsWith(workspaceRoot) ? "project" : "global",
+          file: path.join(skill.dir, "SKILL.md"),
+          truncated: false,
+        });
+      }
+      return map;
+    };
+    let customCommands = withSkills(initialCommands.commands);
     /** Workspace snapshots for /undo and /redo (interactive sessions only). */
     const snapshots: SnapshotStore | null = interactive ? await SnapshotStore.open({ workspaceRoot, home: paths.home }) : null;
     /** Files queued for the next user message (--attach, /attach); consumed by sendPreparedMessage. */
@@ -821,6 +842,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
 
     const namespaces = buildNamespaces({
       workspaceRoot,
+      skills: () => skills,
       approveShell: approver,
       onShellOutput: (chunk) => ui.showOutput(chunk),
       askUser,
@@ -1880,13 +1902,16 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
     };
 
     const handleReloadCommand = async (): Promise<void> => {
-      const loaded = await loadProjectInstructions(workspaceRoot, paths.home);
+      const reloadedSkills = await loadSkills(workspaceRoot, paths.home);
+      for (const w of reloadedSkills.warnings) ui.printWarning(w);
+      skills = reloadedSkills.skills;
+      const loaded = await loadProjectInstructions(workspaceRoot, paths.home, skillCatalog(skills));
       for (const w of loaded.warnings) ui.printWarning(w);
       const before = project?.hash ?? "";
       project = loaded.project;
       const loadedCommands = await loadCustomCommands(workspaceRoot, paths.home);
       for (const w of loadedCommands.warnings) ui.printWarning(w);
-      customCommands = new Map(loadedCommands.commands.map((c) => [c.name, c]));
+      customCommands = withSkills(loadedCommands.commands);
       if ((project?.hash ?? "") === before) {
         ui.printInfo(
           project === null
@@ -2346,6 +2371,14 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
                 break;
               case "commands":
                 handleCommandsCommand(arg);
+                break;
+              case "skills":
+                if (skills.length === 0) {
+                  ui.printInfo("No skills. Add <name>/SKILL.md under .codemode/skills, .claude/skills or " + paths.home + "/skills, then /reload.", { force: true });
+                } else {
+                  ui.printInfo("Skills (" + skills.length + "). Claude loads one when a task matches; /<name> runs it now:", { force: true });
+                  for (const s of skills) ui.printInfo("  /" + s.name + "  " + s.description, { force: true });
+                }
                 break;
               case "attach": {
                 if (arg.length === 0) {

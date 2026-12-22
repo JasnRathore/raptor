@@ -65,7 +65,7 @@ async function readInstructionFile(file: string, root: string | null): Promise<R
  * Load the notes the user keeps for Claude: ~/.codemode/AGENTS.md (global) and
  * AGENTS.md or CLAUDE.md from the workspace root.
  */
-export async function loadProjectInstructions(workspaceRoot: string, home: string): Promise<LoadedProject> {
+export async function loadProjectInstructions(workspaceRoot: string, home: string, catalog = ""): Promise<LoadedProject> {
   const parts: Array<{ label: string; body: string }> = [];
   const warnings: string[] = [];
 
@@ -84,6 +84,7 @@ export async function loadProjectInstructions(workspaceRoot: string, home: strin
       break;
     }
   }
+  if (catalog.length > 0) parts.push({ label: "your skills", body: catalog });
   if (parts.length === 0) return { project: null, warnings };
 
   // The text is wrapped in a tag in the prompt; keep the file from closing it early.

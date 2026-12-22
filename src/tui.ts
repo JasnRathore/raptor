@@ -600,6 +600,8 @@ export class TuiReader implements PromptReader {
   completer: Completer | null = null;
   onCycleMode: (() => void) | null = null;
   private showingCandidates = false;
+  /** The text Tab just filled in; its list stays up until the text changes. */
+  private completed: string | null = null;
   private secret = "";
   private closed = false;
   private taskStartedAt: number | null = null;
@@ -617,7 +619,10 @@ export class TuiReader implements PromptReader {
     this.keyHandler = (key) => this.handleKey(key);
     this.pasteHandler = (event) => this.handlePaste(event);
     this.modalEnterHandler = (value) => this.submitModal(value);
-    this.contentChangeHandler = () => this.ctx.syncComposerHeight();
+    this.contentChangeHandler = () => {
+      this.ctx.syncComposerHeight();
+      this.suggest();
+    };
 
     ctx.renderer.keyInput.on("keypress", this.keyHandler);
     ctx.renderer.keyInput.on("paste", this.pasteHandler);
@@ -774,9 +779,23 @@ export class TuiReader implements PromptReader {
     this.ctx.transcript.addUser(text);
   }
 
+  /** Show what Tab would offer while a /command or @file is being typed. */
+  private suggest(): void {
+    if (this.modal !== null) return;
+    const text = this.ctx.composer.plainText;
+    if (text === this.completed) return;
+    this.completed = null;
+    const result = /(^\/[\w-]*|(^|\s)@[^\s]*)$/.test(text) ? (this.completer?.(text) ?? null) : null;
+    const choices = result === null ? [] : result.candidates.length > 0 ? result.candidates : result.line.trim() !== text ? [result.line.trim()] : [];
+    if (choices.length === 0 && !this.showingCandidates) return;
+    this.showingCandidates = choices.length > 0;
+    this.ctx.ui.setHint(choices.length > 0 ? "Tab: " + choices.slice(0, 8).join("  ") : null);
+  }
+
   private complete(): void {
     const result = this.completer?.(this.ctx.composer.plainText) ?? null;
     if (result === null) return;
+    this.completed = result.line;
     this.ctx.setComposerText(result.line);
     if (result.candidates.length > 0) {
       this.showingCandidates = true;

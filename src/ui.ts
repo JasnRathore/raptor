@@ -388,6 +388,7 @@ export class Ui {
     this.status(`    ${c.bold("/thinking")} ${c.dim("[on|off]")} extended thinking (experimental)`);
     this.status(`    ${c.bold("/effort")} ${c.dim("[low|medium|high]")} how much effort Claude should put in`);
     this.status(`    ${c.bold("/reload")}     re-read AGENTS.md / CLAUDE.md and custom commands; tell Claude if instructions changed`);
+    this.status(`    ${c.bold("/skills")}     list skills (SKILL.md folders); /<name> runs one`);
     this.status(`    ${c.bold("/commands")}   list custom slash commands from .codemode/commands and ~/.codemode/commands`);
     this.status(`    ${c.bold("/attach")} ${c.dim("<path>")} attach a file to your next message (text inline; images/PDFs uploaded)`);
     this.status(`    ${c.bold("/attachments")} ${c.dim("[clear]")} list or clear files queued for your next message`);
