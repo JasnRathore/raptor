@@ -50,6 +50,8 @@ export interface PromptReader {
    * stopping at the first one `accept` rejects so their order is kept.
    */
   takeQueued(accept: (line: string) => boolean): string[];
+  /** Set by graphical front ends, which can open a browser for sign-in without a TTY. */
+  readonly graphical?: boolean;
   /** True when pick() can show a list (a real terminal). */
   readonly canPick: boolean;
   /** Choose one item with the arrow keys. Resolves its index, or null when cancelled. */

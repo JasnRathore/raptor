@@ -9,6 +9,8 @@ import {
   loadConfig,
   loadHistory,
   resolveCookie,
+  saveAccount,
+  saveActiveAccount,
   saveConfigCookie,
   saveHistory,
 } from "../src/config.js";
@@ -128,6 +130,26 @@ describe("config file", () => {
     assert.equal(await loadConfig(paths), null);
     assert.equal(existsSync(paths.file), false);
     assert.equal(await clearConfig(paths), false);
+  });
+
+  it("serializes concurrent updates from parallel sessions without losing accounts or the default key", async () => {
+    const paths = getConfigPaths({ CODEMODE_HOME: path.join(tmp, "parallel") });
+    await saveConfigCookie(paths, "sessionKey=sk-ant-sid01-default");
+    const names = Array.from({ length: 12 }, (_, i) => "acct" + i);
+    await saveAccount(paths, "acct3", "sk-ant-sid01-key-3");
+    await Promise.all([
+      ...names.map((n, i) => saveAccount(paths, n, "sk-ant-sid01-key-" + i)),
+      saveActiveAccount(paths, "acct3"),
+      saveConfigCookie(paths, "sessionKey=sk-ant-sid01-rotated"),
+    ]);
+
+    const stored = await loadConfig(paths);
+    assert.equal(stored?.sessionKey, "sk-ant-sid01-rotated");
+    assert.equal(stored?.activeAccount, "acct3");
+    for (const [i, name] of names.entries()) {
+      assert.equal(stored?.accounts?.[name], "sk-ant-sid01-key-" + i);
+    }
+    assert.equal(existsSync(paths.file + ".lock"), false, "the lock file is cleaned up");
   });
 });
 

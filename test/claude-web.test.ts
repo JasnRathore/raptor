@@ -407,7 +407,7 @@ describe("ClaudeWebClient against a fake claude.ai", () => {
         assert.ok(err instanceof ClaudeWebError);
         assert.equal(err.kind, "rate_limit");
         assert.equal(err.status, 429);
-        assert.match(describeWebError(err), /usage limit/);
+        assert.match(describeWebError(err), /usage limit/i);
         return true;
       });
       await assert.rejects(client.streamCompletion({ ...base, prompt: "2" }), (err: unknown) => {

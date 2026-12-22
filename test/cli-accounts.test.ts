@@ -259,7 +259,7 @@ describe("/account in a session", () => {
     const { fake, home, workspace } = await setup("limit", [{ text: "Fine so far." }, limited, { text: "Continued here." }]);
     const result = await runCli(fake, workspace, home, ["start the work", "keep going", "/exit", ""].join("\n"));
     assert.equal(result.code, 0, "stderr:\n" + result.stderr + "\nstdout:\n" + result.stdout);
-    assert.match(result.stderr, /rate limit reached \(HTTP 429/);
+    assert.match(result.stderr, /Usage limit reached/);
     assert.match(result.stderr, /Switched to second \(/);
     assert.match(result.stdout, /Continued here\./);
 
@@ -317,5 +317,38 @@ describe("/account in a session", () => {
     assert.equal(result.code, 0, "stderr:\n" + result.stderr);
     assert.doesNotMatch(result.stderr, /Switched to/);
     assert.equal(fake.completions().length, 1);
+  });
+
+  it("auto-rotates accounts independently when two sessions run in parallel", async () => {
+    const limited: FakeTurn = { httpError: { status: 429, body: { error: { type: "rate_limit_error", message: "Limit reached" } } } };
+    const one = await startFakeClaude([limited, { text: "One continued." }], { sessionKeys: [DEFAULT_KEY, SECOND_KEY] });
+    const two = await startFakeClaude([limited, { text: "Two continued." }], { sessionKeys: [DEFAULT_KEY, SECOND_KEY] });
+    fakes.push(one, two);
+    const home = path.join(tmpRoot, "parallel-accounts-home");
+    const workspace = path.join(tmpRoot, "parallel-accounts-ws");
+    await fsp.mkdir(home, { recursive: true });
+    await fsp.mkdir(workspace, { recursive: true });
+    await fsp.writeFile(path.join(home, "config.json"), JSON.stringify({ accounts: { second: SECOND_KEY } }), "utf8");
+
+    const [a, b] = await Promise.all([
+      runCli(one, workspace, home, "first session\n/exit\n"),
+      runCli(two, workspace, home, "second session\n/exit\n"),
+    ]);
+    assert.equal(a.code, 0, a.stderr);
+    assert.equal(b.code, 0, b.stderr);
+    assert.match(a.stdout, /One continued\./);
+    assert.match(b.stdout, /Two continued\./);
+    assert.match(a.stderr, /Switched to second/);
+    assert.match(b.stderr, /Switched to second/);
+
+    const cfg = await loadConfig(getConfigPaths({ CODEMODE_HOME: home, HOME: home, USERPROFILE: home }));
+    assert.deepEqual(cfg?.accounts, { second: SECOND_KEY });
+    assert.equal(cfg?.activeAccount, "second");
+    for (const fake of [one, two]) {
+      const completions = fake.completions();
+      assert.equal(completions.length, 2);
+      assert.match(cookieOf(completions[0]!), new RegExp(DEFAULT_KEY));
+      assert.match(cookieOf(completions[1]!), new RegExp(SECOND_KEY));
+    }
   });
 });

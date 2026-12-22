@@ -187,9 +187,74 @@ async function readRawConfig(paths: ConfigPaths): Promise<Record<string, unknown
   }
 }
 
+const CONFIG_LOCK_RETRY_MS = 15;
+const CONFIG_LOCK_TIMEOUT_MS = 15_000;
+const CONFIG_LOCK_STALE_MS = 60_000;
+
+/**
+ * Serialize config changes across processes (parallel desktop sessions share
+ * one config.json). The lock is an exclusively created sibling file; a stale
+ * one left by a crashed process is cleared after a minute.
+ */
+async function withConfigLock<T>(paths: ConfigPaths, fn: () => Promise<T>): Promise<T> {
+  await fsp.mkdir(paths.home, { recursive: true, mode: 0o700 });
+  const lockFile = `${paths.file}.lock`;
+  const started = Date.now();
+  for (;;) {
+    let handle: Awaited<ReturnType<typeof fsp.open>>;
+    try {
+      handle = await fsp.open(lockFile, "wx", 0o600);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      try {
+        const info = await fsp.stat(lockFile);
+        if (Date.now() - info.mtimeMs > CONFIG_LOCK_STALE_MS) {
+          await fsp.rm(lockFile, { force: true }).catch(() => {});
+          continue;
+        }
+      } catch {
+        continue; // the holder released it between our open and stat
+      }
+      if (Date.now() - started > CONFIG_LOCK_TIMEOUT_MS) {
+        throw new Error(`Timed out waiting for ${lockFile}.`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, CONFIG_LOCK_RETRY_MS + Math.random() * 20));
+      continue;
+    }
+    try {
+      await handle.writeFile(`${process.pid}\n${Date.now()}\n`, "utf8").catch(() => {});
+      return await fn();
+    } finally {
+      await handle.close().catch(() => {});
+      await fsp.rm(lockFile, { force: true }).catch(() => {});
+    }
+  }
+}
+
 async function writeRawConfig(paths: ConfigPaths, value: Record<string, unknown>): Promise<void> {
   await fsp.mkdir(paths.home, { recursive: true, mode: 0o700 });
-  await fsp.writeFile(paths.file, `${JSON.stringify(value, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+  const body = `${JSON.stringify(value, null, 2)}\n`;
+  // Write a sibling temp file and rename it over config.json so a reader in
+  // another parallel session never observes a half-written file.
+  const temp = `${paths.file}.${process.pid}.${Date.now().toString(36)}.${Math.random().toString(36).slice(2)}.tmp`;
+  try {
+    await fsp.writeFile(temp, body, { encoding: "utf8", mode: 0o600 });
+    try {
+      await fsp.chmod(temp, 0o600);
+    } catch {
+      /* best effort (Windows ignores POSIX modes) */
+    }
+    try {
+      await fsp.rename(temp, paths.file);
+    } catch {
+      // Windows can refuse to replace a file another process is reading.
+      await fsp.writeFile(paths.file, body, { encoding: "utf8", mode: 0o600 });
+      await fsp.rm(temp, { force: true }).catch(() => {});
+    }
+  } catch (err) {
+    await fsp.rm(temp, { force: true }).catch(() => {});
+    throw err;
+  }
   try {
     await fsp.chmod(paths.file, 0o600);
   } catch {
@@ -201,9 +266,11 @@ async function writeRawConfig(paths: ConfigPaths, value: Record<string, unknown>
 export async function saveConfigCookie(paths: ConfigPaths, cookie: string): Promise<void> {
   const key = sessionKeyOf(normalizeCookieInput(cookie));
   if (key.length === 0) throw new Error("There is no sessionKey to save.");
-  const raw = await readRawConfig(paths);
-  const accounts = parseAccounts(raw["accounts"]);
-  await writeRawConfig(paths, { activeAccount: raw["activeAccount"], sessionKey: key, ...(accounts !== null ? { accounts } : {}) });
+  await withConfigLock(paths, async () => {
+    const raw = await readRawConfig(paths);
+    const accounts = parseAccounts(raw["accounts"]);
+    await writeRawConfig(paths, { activeAccount: raw["activeAccount"], sessionKey: key, ...(accounts !== null ? { accounts } : {}) });
+  });
 }
 
 /** Save (or replace) a named account's sessionKey without touching the default session. */
@@ -211,35 +278,41 @@ export async function saveAccount(paths: ConfigPaths, name: string, cookie: stri
   if (!ACCOUNT_NAME_RE.test(name)) throw new Error("Account names use letters, digits, '.', '_' or '-' (max 32 characters).");
   const key = sessionKeyOf(normalizeCookieInput(cookie));
   if (key.length === 0) throw new Error("There is no sessionKey to save.");
-  const raw = await readRawConfig(paths);
-  const accounts = parseAccounts(raw["accounts"]) ?? {};
-  accounts[name] = key;
-  const sessionKey = typeof raw["sessionKey"] === "string" ? raw["sessionKey"] : "";
-  await writeRawConfig(paths, { activeAccount: raw["activeAccount"], ...(sessionKey.length > 0 ? { sessionKey } : {}), accounts });
+  await withConfigLock(paths, async () => {
+    const raw = await readRawConfig(paths);
+    const accounts = parseAccounts(raw["accounts"]) ?? {};
+    accounts[name] = key;
+    const sessionKey = typeof raw["sessionKey"] === "string" ? raw["sessionKey"] : "";
+    await writeRawConfig(paths, { activeAccount: raw["activeAccount"], ...(sessionKey.length > 0 ? { sessionKey } : {}), accounts });
+  });
 }
 
 /** Forget a named account. Returns true when it existed. */
 export async function removeAccount(paths: ConfigPaths, name: string): Promise<boolean> {
-  const raw = await readRawConfig(paths);
-  const accounts = parseAccounts(raw["accounts"]);
-  if (accounts === null || accounts[name] === undefined) return false;
-  delete accounts[name];
-  const sessionKey = typeof raw["sessionKey"] === "string" ? raw["sessionKey"] : "";
-  const next: Record<string, unknown> = { ...(sessionKey.length > 0 ? { sessionKey } : {}) };
-  if (raw["activeAccount"] !== name) next["activeAccount"] = raw["activeAccount"];
-  if (Object.keys(accounts).length > 0) next["accounts"] = accounts;
-  await writeRawConfig(paths, next);
-  return true;
+  return withConfigLock(paths, async () => {
+    const raw = await readRawConfig(paths);
+    const accounts = parseAccounts(raw["accounts"]);
+    if (accounts === null || accounts[name] === undefined) return false;
+    delete accounts[name];
+    const sessionKey = typeof raw["sessionKey"] === "string" ? raw["sessionKey"] : "";
+    const next: Record<string, unknown> = { ...(sessionKey.length > 0 ? { sessionKey } : {}) };
+    if (raw["activeAccount"] !== name) next["activeAccount"] = raw["activeAccount"];
+    if (Object.keys(accounts).length > 0) next["accounts"] = accounts;
+    await writeRawConfig(paths, next);
+    return true;
+  });
 }
 
 export async function saveActiveAccount(paths: ConfigPaths, name: string | null): Promise<void> {
-  const raw = await readRawConfig(paths);
-  if (name === null) {
-    if (!Object.hasOwn(raw, "activeAccount")) return;
-    delete raw["activeAccount"];
-  } else {
-    if (!Object.hasOwn(parseAccounts(raw["accounts"]) ?? {}, name)) return;
-    raw["activeAccount"] = name;
-  }
-  await writeRawConfig(paths, raw);
+  await withConfigLock(paths, async () => {
+    const raw = await readRawConfig(paths);
+    if (name === null) {
+      if (!Object.hasOwn(raw, "activeAccount")) return;
+      delete raw["activeAccount"];
+    } else {
+      if (!Object.hasOwn(parseAccounts(raw["accounts"]) ?? {}, name)) return;
+      raw["activeAccount"] = name;
+    }
+    await writeRawConfig(paths, raw);
+  });
 }

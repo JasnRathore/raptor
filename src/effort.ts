@@ -22,6 +22,17 @@ const GUIDANCE: Record<EffortLevel, string> = {
   high: "Work thoroughly: explore widely, consider edge cases, verify with tests and the typecheck, and double-check your work before finishing.",
 };
 
+/** What the level means for the person using freecode; GUIDANCE is the wording for Claude. */
+const SUMMARY: Record<EffortLevel, string> = {
+  low: "Quicker, shorter answers with less checking.",
+  medium: "A balance of speed and checking.",
+  high: "More thorough work and checking; can take longer and use more of your usage limit.",
+};
+
+export function effortSummary(level: EffortLevel): string {
+  return SUMMARY[level];
+}
+
 export function effortGuidance(level: EffortLevel): string {
   return GUIDANCE[level];
 }

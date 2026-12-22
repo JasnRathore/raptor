@@ -75,9 +75,11 @@ Keep more than one claude.ai account and switch between them without leaving the
 - On a usage limit, freecode automatically retries on other saved accounts, including the default. The retry can send your message, recent transcript and attachments to another account. Only save accounts you trust with that content.
 - If all accounts are limited, freecode selects the earliest reported reset. If none report a reset, it returns to the original account. Manual and automatic selections are remembered across restarts.
 
-A conversation belongs to the account that created it, and claude.ai's web API gives no way to open it from another account, so a switch starts a **new** conversation on the new account. It is seeded with a transcript of the recent exchanges (up to 12, the newest kept if it gets long, full text rather than the one-line summaries `/new` uses). Files, `store()` and the local session continue as before; claude.ai-side details that were never part of an exchange, such as exec outputs the model saw, are not carried over. If an account's key rotates, the new key is saved back to that account's own slot and never over your default key.
+A conversation belongs to the account that created it, and claude.ai's web API gives no way to open it from another account, so a switch starts a **new** conversation on the new account. It is seeded with a transcript of the recent exchanges (up to 12, the newest kept if it gets long, full text rather than the one-line summaries `/new` uses). Files, `store()` and the local session continue as before; claude.ai-side details that were never part of an exchange, such as exec outputs the model saw, are not carried over. If an account's key rotates, the new key is saved back to that account's own slot and never over your default key. In the desktop app this handoff is silent: the typed message stays in the same timeline, the session transcript records an internal `account` event instead of a "new conversation" break, and resuming a session saved under another account carries it over without a reattach warning.
 
 claude.ai sometimes **rotates** the `sessionKey` on a response. freecode keeps the new cookie for the rest of the run and saves it to the config so the next run works. If the credential came from an environment variable, that variable still takes priority next time — update it (or unset it) when you see the rotation notice.
+
+Several sessions can run in parallel against the same saved accounts (for example, multiple desktop sessions or terminal runs). Config updates take a lock and merge into the existing file, so accounts and rotated keys are not lost. Each session switches accounts independently on a usage limit; if another session already saved a newer rotated key for an account, a session whose key expired picks that key up instead of failing. The remembered account for the next launch is the last manual or automatic selection.
 
 ## Usage
 
@@ -160,6 +162,19 @@ Hidden/test/proxy settings: `CLAUDE_BASE_URL` points the client at another origi
 - **Never lose `exec` output:** if a turn stops before the model accepts the results (`--max-turns`, `Esc`/`Ctrl+C`, a network error), the results are kept (interrupted scripts are reported as interrupted/not run) and delivered with your next message or `/continue`.
 - **Live feedback:** status spinners show the current phase (`Connecting to claude.ai` → `Claude is thinking` → `Claude is writing` → `Running exec`) with an elapsed timer and a hint after a few seconds. Transient failures retry up to 3 times: HTTP 429 with a `Retry-After` header shows a countdown, and 5xx / network / stream errors back off automatically. Each tool call leaves a one-line trace (`read src/a.ts`, `edit src/a.ts +4 −2`, `write out.txt (new, 12 lines)`, `grep /todo/i in src`, `shell npm test · exit 0 · 1.6s`, `diagnostics · pnpm · 12 scripts`), and each exec ends with a one-line preview of what it returns to the model.
 - The banner shows the model, the signed-in email, the plan (`free`, `pro`, …), the organization and the workspace. After every turn a one-line summary shows the model, requests, exec count, duration and — when claude.ai reported it — the usage-limit percentage.
+
+## Desktop app
+
+A small [Tauri](https://tauri.app) window over the same CLI, in `desktop/`. It needs Rust and `node` on your PATH (plus Tauri's [system prerequisites](https://tauri.app/start/prerequisites/)).
+
+```sh
+npm run build        # the app runs dist/cli.js
+cd desktop
+npm install
+npm run dev
+```
+
+It runs from this checkout; set `FREECODE_CLI` to use another `cli.js`. Installer bundling is turned off. The window is React with shadcn/ui and Motion (`desktop/src`). It has a session sidebar, a command palette (Ctrl+K), Markdown replies, approval cards and a changes panel. Opening a saved session only reads its transcript from disk, so browsing past work does not start a process; it gets its own `--bridge` process when you send a message or run a command. Sessions in use run independently, so switching sessions does not stop the others: a running session keeps working in the background and the sidebar shows a spinner for running sessions (a dot for open, idle ones). Starting a new session in another folder launches another bridge, and running sessions can be answered or stopped when you switch back. Deleting a project hides it and its sessions from the sidebar without touching the folder or saved transcripts; opening that folder again brings it back. Account auto-rotation works in every session and is silent in the desktop app: a limit switch or short reset wait continues the message on the same timeline without limit, account-switch or new-conversation notices (when every account needs a long reset, an error explains that instead). Shortcuts: Ctrl+N new session, Ctrl+B sidebar, Ctrl+D changes, Esc stop.
 
 ## How it works (Code Mode over claude.ai chat)
 

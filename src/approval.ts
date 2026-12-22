@@ -233,8 +233,7 @@ export function createWriteApprover(opts: WriteApprovalOptions): WriteApprover {
     const resumeSpinner = ui.suspendSpinner();
     opts.onWaitStart?.();
     try {
-      ui.printInfo("  " + request.tool + " " + request.path, { force: true });
-      for (const line of request.preview) ui.printInfo("    " + line, { force: true });
+      ui.printWriteApprovalRequest(request);
       const prompt =
         request.forced === true
           ? "  Apply? " + c.bold("y") + "es \u00b7 " + c.bold("n") + "o \u00b7 " + c.bold("q") + "uit \u00b7 " + c.bold("n <why>") + " \u203a "

@@ -184,7 +184,7 @@ describe("permission modes, models, thinking and effort (fake claude.ai web API)
     const cmd = await run("effort-cmd", [{ text: "ok" }, { text: "ok2" }, { text: "ok3" }], ["--no-session", "--interactive"], "/effort\n/effort low\nfirst\n/effort high\nsecond\nthird\n/exit\n");
     assert.equal(cmd.result.code, 0, cmd.result.stderr);
     assert.match(cmd.result.stderr, /Effort: medium\./);
-    assert.match(cmd.result.stderr, /guidance sent to Claude with your next message/);
+    assert.match(cmd.result.stderr, /effort: medium -> low/);
     assert.match(cmd.completions[0]!.body.prompt as string, /- Effort: low\. Work quickly/);
     assert.match(cmd.completions[1]!.body.prompt as string, /^\[freecode\] Effort changed to high\./);
     assert.ok(!(cmd.completions[2]!.body.prompt as string).includes("Effort changed"));

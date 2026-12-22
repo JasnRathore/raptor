@@ -304,6 +304,33 @@ function windowLabel(key: string): string {
   return `${key} limit`;
 }
 
+/** Parse the answer of claude.ai's usage page: one `{ utilization, resets_at }` object per limit, in percent. */
+export function parseUsageReport(raw: unknown): WebUsage | null {
+  if (raw === null || typeof raw !== "object") return null;
+  const windows: WebUsageWindow[] = [];
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!/^(five_hour|seven_day)/.test(key) || value === null || typeof value !== "object") continue;
+    const w = value as Record<string, unknown>;
+    if (typeof w["utilization"] !== "number") continue;
+    const resetsAt = typeof w["resets_at"] === "string" ? Date.parse(w["resets_at"]) : NaN;
+    const name = key.replace(/^five_hour/, "5-hour").replace(/^seven_day/, "7-day").replace(/_/g, " ");
+    windows.push({
+      key,
+      label: name + " limit",
+      utilizationPercent: w["utilization"],
+      resetsAtMs: Number.isNaN(resetsAt) ? null : resetsAt,
+    });
+  }
+  if (windows.length === 0) return null;
+  const session = windows.find((w) => w.key === "five_hour");
+  return {
+    withinLimit: windows.every((w) => (w.utilizationPercent ?? 0) < 100),
+    ...(session?.utilizationPercent !== undefined ? { percent: session.utilizationPercent } : {}),
+    resetsAt: session?.resetsAtMs != null ? new Date(session.resetsAtMs).toISOString() : null,
+    windows,
+  };
+}
+
 /** Parse the `message_limit` event claude.ai sends near the end of a reply. */
 export function parseMessageLimit(raw: unknown): WebUsage | null {
   if (raw === null || typeof raw !== "object") return null;
@@ -627,6 +654,18 @@ export class ClaudeWebClient {
       models: [],
       ...(typeof org["name"] === "string" ? { orgName: org["name"] } : {}),
     };
+  }
+
+  /** Current plan usage, without sending a message. Null when claude.ai reports no limits. */
+  async getUsage(orgId: string, signal?: AbortSignal): Promise<WebUsage | null> {
+    const res = await this.doFetch(
+      `/api/organizations/${encodeURIComponent(orgId)}/usage`,
+      { method: "GET", headers: this.headers({ refererPath: "/settings/usage" }), ...(signal ? { signal } : {}) },
+      signal,
+    );
+    this.captureCookies(res);
+    if (!res.ok) await this.throwForResponse(res, "Usage lookup");
+    return parseUsageReport(await res.json().catch(() => null));
   }
 
   /** Create a new claude.ai chat conversation and return its uuid. */
@@ -1075,8 +1114,13 @@ export function describeWebError(err: unknown, opts: { models?: WebModel[] } = {
         return "Interrupted.";
       case "auth":
         return `${err.message}\nYour claude.ai sessionKey is probably missing or expired. Open https://claude.ai, sign in, copy a fresh sessionKey from DevTools → Application → Cookies → https://claude.ai and paste it when freecode asks (or update CLAUDE_SESSION_KEY).`;
-      case "rate_limit":
-        return `${err.message}\nFree claude.ai accounts have a rolling usage limit. Wait for it to reset and try again — /usage shows what freecode knows about your limit.`;
+      case "rate_limit": {
+        // The raw response stays on the error (limitResetAt reads it); people only need the outcome.
+        const stated = /resets_?at\\*"?\s*:\s*(\d{10})\b/i.exec(`${err.message} ${err.detail ?? ""}`);
+        const resetMs = stated !== null ? Number(stated[1]) * 1000 : err.retryAfterMs !== undefined ? Date.now() + err.retryAfterMs : null;
+        const reset = resetMs === null ? "" : formatReset(new Date(resetMs).toISOString());
+        return reset.length > 0 ? `Usage limit reached. Resets around ${reset}.` : "Usage limit reached.";
+      }
       case "model_unavailable": {
         const list = opts.models && opts.models.length > 0 ? `\nAvailable on your plan: ${opts.models.map((m) => m.id).join(", ")}` : "";
         return `That model is not available on your claude.ai plan.${list}${err.message ? `\n(${err.message})` : ""}`;

@@ -137,7 +137,7 @@ describe("CLI sessions (fake claude.ai web API)", () => {
       const two = await runCli(["--continue", "second task"], workspace, fake, home);
       assert.equal(two.code, 0, two.stderr);
       assert.equal(two.stdout, "Second answer.\n");
-      assert.match(two.stderr, /Resumed session .* \(1 earlier exchange, reattached to its claude\.ai conversation/);
+      assert.match(two.stderr, /Session resumed\./);
 
       assert.equal(createRequests(fake).length, 1, "no second conversation was created");
       const completions = fake.completions();
@@ -187,7 +187,7 @@ describe("CLI sessions (fake claude.ai web API)", () => {
       const two = await runCli(["--interactive"], workspace, fake, home, "/sessions\n/resume 1\nmore please\n/exit\n");
       assert.equal(two.code, 0, two.stderr + two.stdout);
       assert.match(two.stderr, / 1\. \d{8}-\d{6}-[0-9a-f]{4}  .*1 exchange  alpha task/);
-      assert.match(two.stderr, /Resumed session .*reattached/);
+      assert.match(two.stderr, /Session resumed\./);
       // The earlier messages are shown again, on stderr only.
       assert.match(two.stderr, /› alpha task/);
       assert.match(two.stderr, /Alpha done\./);

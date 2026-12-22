@@ -1,0 +1,75 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+
+@custom-variant dark (@media (prefers-color-scheme: dark));
+
+/* shadcn theme variables, filled with OpenCode's v2 colors. */
+:root { color-scheme: light dark;
+  --background: #fff; --foreground: #161616; --deep: #fafafa;
+  --card: #fff; --card-foreground: #161616; --popover: #fff; --popover-foreground: #161616;
+  --primary: #161616; --primary-foreground: #fff; --secondary: #f2f2f2; --secondary-foreground: #161616;
+  --muted: #f2f2f2; --muted-foreground: #6b6b6b; --accent: #f2f2f2; --accent-foreground: #161616;
+  --destructive: #c93c37; --border: #00000014; --input: #00000022; --ring: #3b5cf6;
+  --brand: #3b5cf6; --add: #1a7f37; --warn: #9a6700; --radius: 0.625rem; }
+@media (prefers-color-scheme: dark) { :root {
+  --background: #161616; --foreground: #fafafa; --deep: #0b0b0b;
+  --card: #1d1d1d; --card-foreground: #fafafa; --popover: #1f1f1f; --popover-foreground: #fafafa;
+  --primary: #fafafa; --primary-foreground: #161616; --secondary: #242424; --secondary-foreground: #fafafa;
+  --muted: #242424; --muted-foreground: #9a9a9a; --accent: #2a2a2a; --accent-foreground: #fafafa;
+  --destructive: #f47067; --border: #ffffff14; --input: #ffffff26; --ring: #7698fd;
+  --brand: #7698fd; --add: #57c772; --warn: #d9a520; } }
+
+@theme inline {
+  --color-background: var(--background); --color-foreground: var(--foreground); --color-deep: var(--deep);
+  --color-card: var(--card); --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover); --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary); --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary); --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted); --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent); --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive); --color-border: var(--border); --color-input: var(--input);
+  --color-ring: var(--ring); --color-brand: var(--brand); --color-add: var(--add); --color-warn: var(--warn);
+  --radius-sm: calc(var(--radius) - 4px); --radius-md: calc(var(--radius) - 2px); --radius-lg: var(--radius);
+  --font-sans: Inter, "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --font-mono: ui-monospace, "Cascadia Code", Consolas, monospace;
+}
+
+@layer base {
+  * { @apply border-border outline-ring/50; scrollbar-width: thin; scrollbar-color: var(--input) transparent; }
+  html, body, #root { height: 100%; }
+  body { @apply bg-deep text-foreground overflow-hidden text-[13px] antialiased; }
+  button:not(:disabled) { cursor: pointer; }
+}
+
+.prose-chat { @apply text-sm leading-relaxed break-words; }
+.prose-chat > * + * { margin-top: 0.7em; }
+.prose-chat :is(h1, h2, h3, h4) { @apply font-semibold; margin-top: 1.2em; }
+.prose-chat h1 { @apply text-lg; } .prose-chat h2 { @apply text-base; }
+.prose-chat ul { @apply list-disc pl-5; } .prose-chat ol { @apply list-decimal pl-5; }
+.prose-chat li > :is(ul, ol) { margin-top: 0.25em; }
+.prose-chat :not(pre) > code { @apply bg-muted rounded px-1 py-px font-mono text-[12.5px]; }
+.prose-chat table { @apply block overflow-x-auto border-collapse; }
+.prose-chat :is(th, td) { @apply border px-3 py-1 text-left; }
+.prose-chat blockquote { @apply text-muted-foreground border-l-2 pl-3; }
+
+/* Cutout around the window controls. It covers the panel's corner and redraws the edge:
+   110px = 102px tile + 8px gap; 45px reaches the panel header's divider. */
+.window-notch {
+  --r: 16px; /* matches the tile's rounded-[16px] */
+  --edge: color-mix(in srgb, var(--foreground) 8%, var(--background));
+  position: absolute; top: 0.5rem; right: 0.5rem; z-index: 20;
+  width: 110px; height: 45px; background: var(--deep);
+}
+.notch-corner { position: absolute; width: var(--r); height: var(--r); pointer-events: none; }
+/* Rounded corner where the panel's top edge turns down into the cutout. */
+.notch-top { top: 0; right: 100%;
+  background: radial-gradient(circle at 0 100%, transparent calc(var(--r) - 1px), var(--edge) calc(var(--r) - 1px) var(--r), var(--deep) var(--r)); }
+/* Inverse curve from that side into the cutout's floor. */
+/* Concentric with the tile's bottom-left corner: 16px tile + 8px gap + 1px edge = 25px,
+   so the gap is the same around the curve as along the side and floor. */
+.notch-inner { --r: 25px; bottom: 0; left: -1px;
+  background: radial-gradient(circle at 100% 0, var(--deep) calc(var(--r) - 1px), var(--edge) calc(var(--r) - 1px) var(--r), var(--background) var(--r)); }
+.notch-floor { position: absolute; bottom: 0; left: 24px; right: var(--r); height: 1px; background: var(--edge); }
+.notch-side { position: absolute; top: var(--r); bottom: 25px; left: -1px; width: 1px; background: var(--edge); }
+.notch-end { top: calc(100% - 1px); right: 0;
+  background: radial-gradient(circle at 0 100%, transparent calc(var(--r) - 1px), var(--edge) calc(var(--r) - 1px) var(--r), var(--deep) var(--r)); }

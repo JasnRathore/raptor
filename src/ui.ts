@@ -1,3 +1,4 @@
+import type { WriteRequest } from "./approval.js";
 import type { HistoryItem } from "./sessions.js";
 import { MarkdownStream, renderMarkdown } from "./markdown.js";
 import { stripAnsi } from "./tui-core.js";
@@ -564,6 +565,12 @@ export class Ui {
     for (const sourceLine of command.replace(/\r\n/g, "\n").split("\n")) {
       this.status(`${c.dim("  │ ")}${c.yellow(sourceLine)}`);
     }
+  }
+
+  /** A file change waiting for approval (permission mode ask). */
+  printWriteApprovalRequest(request: WriteRequest): void {
+    this.printInfo("  " + request.tool + " " + request.path, { force: true });
+    for (const line of request.preview) this.printInfo("    " + line, { force: true });
   }
 
   /** A question from `tools.ask.user`, with its numbered options if any. */

@@ -44,6 +44,10 @@ export type SessionEvent =
   /** The one-line trace of a host tool call, as it was shown. */
   | { type: "tool"; ok: boolean; text: string; diff?: string[] }
   | { type: "new" }
+  /** The account changed behind the scenes: a new claude.ai conversation, same visible session. */
+  | { type: "account" }
+  /** A name the user gave the session; the latest one wins over the first message. */
+  | { type: "title"; title: string }
   /** The user's standing approvals and chosen mode; the latest one wins. */
   | ({ type: "permissions"; mode: string } & Grants)
   /** /rewind: the last `dropped` exchanges no longer belong to the conversation. */
@@ -168,6 +172,7 @@ export function parseSession(text: string): ParsedSession {
   let exchanges: ConversationExchange[] = [];
   let state: SessionState | null = null;
   let title = "";
+  let named = "";
   let permissions: ParsedSession["permissions"];
   let userMessages = 0;
   let updatedAt = "";
@@ -207,6 +212,9 @@ export function parseSession(text: string): ParsedSession {
         if (title === "" && t !== null) title = oneLine(t, TITLE_CLIP);
         break;
       }
+      case "title":
+        named = oneLine(str(ev["title"]) ?? "", TITLE_CLIP);
+        break;
       case "exchange": {
         const user = str(ev["user"]);
         const assistant = str(ev["assistant"]);
@@ -249,6 +257,10 @@ export function parseSession(text: string): ParsedSession {
           prefixes: Array.isArray(ev["prefixes"]) ? ev["prefixes"].filter((p): p is string => typeof p === "string") : [],
         };
         break;
+      case "account":
+        // An account handoff starts a new claude.ai conversation behind the scenes,
+        // but the local session stays one continuous thread (no visible break).
+        break;
       case "new":
       case "compact":
         history.push({ kind: "break", reason: ev["type"] === "compact" ? "compact" : "new" });
@@ -270,7 +282,7 @@ export function parseSession(text: string): ParsedSession {
     }
   }
   if (updatedAt === "" && header !== null) updatedAt = header.createdAt;
-  return { header, history, exchanges, state, title, userMessages, updatedAt, ...(permissions ? { permissions } : {}) };
+  return { header, history, exchanges, state, title: named || title, userMessages, updatedAt, ...(permissions ? { permissions } : {}) };
 }
 
 /**
@@ -359,6 +371,24 @@ export class SessionStore {
     return new SessionWriter(this.fileOf(id), id, null);
   }
 
+  /** Name a saved session without moving it up the recency list. False when there is no such session. */
+  async rename(id: string, title: string): Promise<boolean> {
+    if (!(await this.filesByRecency()).some((f) => f.id === id)) return false;
+    const file = this.fileOf(id);
+    const { atime, mtime } = await fsp.stat(file);
+    // The leading newline keeps the event whole after a partly written last line.
+    await fsp.appendFile(file, "\n" + JSON.stringify({ type: "title", title }) + "\n", "utf8");
+    await fsp.utimes(file, atime, mtime);
+    return true;
+  }
+
+  /** Delete a saved session's file. Only ids found in the sessions folder are accepted. */
+  async remove(id: string): Promise<boolean> {
+    if (!(await this.filesByRecency()).some((f) => f.id === id)) return false;
+    await fsp.rm(this.fileOf(id), { force: true });
+    return true;
+  }
+
   private async filesByRecency(): Promise<Array<{ id: string; mtimeMs: number }>> {
     let names: string[];
     try {
@@ -388,15 +418,15 @@ export class SessionStore {
     }
   }
 
-  /** Sessions recorded in this workspace, most recently active first. */
-  async list(limit: number = SESSION_LIST_LIMIT): Promise<SessionSummary[]> {
+  /** Sessions recorded in this workspace (or in all of them), most recently active first. */
+  async list(limit: number = SESSION_LIST_LIMIT, everyWorkspace = false): Promise<SessionSummary[]> {
     const files = await this.filesByRecency();
     const out: SessionSummary[] = [];
     for (const file of files.slice(0, MAX_SCAN)) {
       if (out.length >= limit) break;
       const parsed = await this.read(file.id);
       if (parsed === null || parsed.header === null) continue;
-      if (!sameWorkspace(parsed.header.workspace, this.workspace)) continue;
+      if (!everyWorkspace && !sameWorkspace(parsed.header.workspace, this.workspace)) continue;
       out.push({
         id: file.id,
         workspace: parsed.header.workspace,

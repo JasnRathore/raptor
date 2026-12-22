@@ -468,8 +468,8 @@ text("files:", files.join(","), "|", shellResult);`;
     try {
       const result = await runCli(["hello"], { cwd: workspace, env: withSession(fake, home) });
       assert.equal(result.code, 1);
-      assert.match(result.stderr, /rate limit reached \(HTTP 429/);
-      assert.match(result.stderr, /Wait for it to reset/);
+      assert.match(result.stderr, /Usage limit reached/);
+      assert.doesNotMatch(result.stderr, /HTTP 429/);
       assert.equal(fake.completions().length, 1);
     } finally {
       await fake.close();
@@ -548,7 +548,7 @@ text("files:", files.join(","), "|", shellResult);`;
       assert.equal(completions[0]!.url, completions[2]!.url, "retries stay in the same conversation");
       assert.equal(completions[0]!.body.prompt, completions[2]!.body.prompt, "the prompt is resent unchanged");
       assert.equal(completions[2]!.body.parent_message_uuid, "00000000-0000-4000-8000-000000000000");
-      assert.doesNotMatch(result.stderr, /rate limit reached/);
+      assert.doesNotMatch(result.stderr, /Usage limit reached/);
     } finally {
       await fake.close();
     }

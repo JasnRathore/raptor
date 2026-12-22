@@ -5,18 +5,19 @@ import { runShellCommand } from "./tools/shell.js";
 import { stripAnsi } from "./tui-core.js";
 import { loginViaBrowser } from "./browser-login.js";
 import { spawn } from "node:child_process";
-import { promises as fsp } from "node:fs";
+import { promises as fsp, mkdtempSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import { createRequire } from "node:module";
 import path from "node:path";
-import { Command, InvalidArgumentError } from "commander";
+import { Command, Option, InvalidArgumentError } from "commander";
 import { runTurn, type CompletionRequest, type TurnSummary, type TurnUi } from "./agent.js";
 import { createShellApprover, createWriteApprover, noGrants } from "./approval.js";
-import { notifyOnPrompts } from "./notify.js";
+import { notifyOnPrompts, sendNotification } from "./notify.js";
 import { createUserAsker } from "./ask.js";
 import { ToolError } from "./tools/types.js";
 import type { RunSubagent, SubagentRequest, SubagentResult } from "./tools/agent.js";
 import { MODE_NAMES, applyPermissions, describeMode, modeNotice, modeRule, parseMode, type PermissionMode } from "./permissions.js";
-import { EFFORT_LEVELS, effortGuidance, effortNote, effortNotice, parseEffort, type EffortLevel } from "./effort.js";
+import { EFFORT_LEVELS, effortSummary, effortNote, effortNotice, parseEffort, type EffortLevel } from "./effort.js";
 import { loadSkills, skillCatalog, type Skill } from "./skills.js";
 import { describeProject, loadProjectInstructions, projectNotice, type ProjectInstructions } from "./project-instructions.js";
 import { evaluateShell, formatRules, loadRules, type RuleSet } from "./rules.js";
@@ -64,6 +65,7 @@ import { MAX_LIMIT_WAIT_MS, limitResetAt } from "./limits.js";
 import { LineReader, canSteer, stripLineContinuation, type PromptReader } from "./input.js";
 import { ensureTuiRuntime } from "./tui-runtime.js";
 import type { TuiApp } from "./tui.js";
+import { openBridge, type Bridge, type BridgeHost } from "./bridge.js";
 import {
   DEFAULT_MODEL,
   buildAccountHandoff,
@@ -139,6 +141,8 @@ interface CliOptions {
   attach?: string[];
   /** Use the full-screen OpenTUI interface for interactive sessions (--tui). */
   tui?: boolean;
+  /** Speak JSON lines on stdin/stdout to a graphical client (--bridge). */
+  bridge?: boolean;
 }
 
 function parsePercent(name: string): (value: string) => number {
@@ -237,7 +241,9 @@ async function browserSignIn(ui: Ui, reader: PromptReader, baseUrl: string | und
   const abort = new AbortController();
   const cancel = (): void => abort.abort();
   const previousInterrupt = reader.onInterrupt;
+  const previousEscape = reader.onEscape;
   reader.onInterrupt = cancel;
+  reader.onEscape = cancel;
   process.on("SIGINT", cancel);
   ui.printInfo(
     "Opening a browser window. Sign in to claude.ai there; if you get an email link, paste it into that window. Ctrl+C cancels.",
@@ -251,6 +257,7 @@ async function browserSignIn(ui: Ui, reader: PromptReader, baseUrl: string | und
     return null;
   } finally {
     reader.onInterrupt = previousInterrupt;
+    reader.onEscape = previousEscape;
     process.off("SIGINT", cancel);
   }
 }
@@ -266,7 +273,7 @@ async function loginWithReader(opts: {
   for (let attempt = 1; attempt <= MAX_LOGIN_ATTEMPTS; attempt++) {
     let answer = await reader.question(ui.promptForSessionKey(), { mask: true, kind: "secret" });
     // Enter on an empty line (in a real terminal) signs in through a browser window instead.
-    if (answer !== null && answer.trim() === "" && process.stdin.isTTY) {
+    if (answer !== null && answer.trim() === "" && (process.stdin.isTTY || reader.graphical === true)) {
       answer = await browserSignIn(ui, reader, baseUrl);
       if (answer === null) continue;
     }
@@ -355,6 +362,17 @@ function runGit(workspaceRoot: string, args: string[]): Promise<GitResult> {
   });
 }
 
+/** Changed files and the patch against HEAD, for the desktop app's changes panel. */
+async function readWorkspaceChanges(workspaceRoot: string): Promise<{ repository: boolean; status: string; patch: string }> {
+  const status = await runGit(workspaceRoot, ["status", "--porcelain", "--untracked-files=all"]);
+  if (status.code !== 0) return { repository: false, status: "", patch: "" };
+  const diffArgs = ["diff", "--no-ext-diff", "--no-textconv", "--no-color"];
+  let patch = await runGit(workspaceRoot, [...diffArgs, "HEAD"]);
+  // A repository with no commits yet has no HEAD to compare against.
+  if (patch.code !== 0) patch = await runGit(workspaceRoot, diffArgs);
+  return { repository: true, status: status.stdout.slice(0, 20_000), patch: patch.stdout.slice(0, 200_000) };
+}
+
 /** `/diff`: show what changed in the workspace and how to undo it. */
 async function showWorkspaceDiff(ui: Ui, workspaceRoot: string): Promise<void> {
   const inside = await runGit(workspaceRoot, ["rev-parse", "--is-inside-work-tree"]);
@@ -403,7 +421,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
   const initialEffort: EffortLevel = parsedEffort;
   const stdinIsTty = Boolean((process.stdin as NodeJS.ReadStream & { isTTY?: boolean }).isTTY);
   const stdoutIsTty = Boolean((process.stdout as NodeJS.WriteStream & { isTTY?: boolean }).isTTY);
-  const interactive = promptParts.length === 0 && (opts.interactive || stdinIsTty);
+  const interactive = opts.bridge === true || (promptParts.length === 0 && (opts.interactive || stdinIsTty));
 
   let promptText = promptParts.join(" ").trim();
   if (!interactive && promptParts.length === 0) {
@@ -419,6 +437,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
   const paths = getConfigPaths();
   let reader: PromptReader | null = null;
   let tuiApp: TuiApp | null = null;
+  let bridge: Bridge | null = null;
   if (opts.tui === true) {
     if (!interactive) {
       ui.printWarning("--tui needs an interactive session; ignoring it.");
@@ -428,7 +447,11 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
   }
   if (interactive) {
     const history = await loadHistory(paths);
-    if (opts.tui === true && stdinIsTty && stdoutIsTty) {
+    if (opts.bridge === true) {
+      bridge = openBridge({ history, verbose: opts.verbose, version: pkg.version });
+      ui = bridge.ui;
+      reader = bridge.reader;
+    } else if (opts.tui === true && stdinIsTty && stdoutIsTty) {
       try {
         const { openTuiSession } = await import("./tui.js");
         tuiApp = await openTuiSession({
@@ -448,7 +471,13 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
     }
     if (reader === null) reader = new LineReader({ output: process.stderr, history });
     // Only at a real terminal; CODEMODE_NOTIFY=off silences it.
-    if (stdinIsTty && process.env.CODEMODE_NOTIFY !== "off") notifyOnPrompts(reader);
+    // A graphical client is only notified while its window is in the background.
+    const graphical = bridge;
+    if ((stdinIsTty || graphical !== null) && process.env.CODEMODE_NOTIFY !== "off") {
+      notifyOnPrompts(reader, (message) => {
+        if (graphical === null || !graphical.focused) sendNotification(message);
+      });
+    }
   }
   let temporaryReader = false;
   let saveChain: Promise<void> = Promise.resolve();
@@ -1086,6 +1115,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         mode = parseMode(saved?.mode ?? "") ?? startMode;
         ui.updateChrome({ mode, autoApprove: mode === "auto" });
       }
+      bridge?.ui.clear();
       if (interactive) ui.printHistory(loaded.parsed.history);
       const header = loaded.parsed.header;
       if (header !== null && !sameWorkspace(header.workspace, workspaceRoot)) {
@@ -1097,12 +1127,8 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         toldEffort = parseEffort(state?.effort ?? "") ?? "medium";
         toldProject = state?.project ?? "";
       }
-      const n = exchanges.length;
-      ui.printInfo(
-        "Resumed session " + loaded.id + " (" + n + " earlier exchange" + (n === 1 ? "" : "s") + (reattached ? ", reattached to its claude.ai conversation" : "") + "). store() starts empty.",
-        { force: true },
-      );
-      if (!reattached && state !== null && state.conversationId !== null) {
+      if (bridge === null) ui.printInfo("Session resumed.", { force: true });
+      if (!reattached && state !== null && state.conversationId !== null && bridge === null) {
         ui.printWarning(
           "Could not reattach to the claude.ai conversation (" + why + "). Continuing in a new conversation with a summary of the earlier exchanges.",
         );
@@ -1335,7 +1361,8 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         const warning = usageWarning(summary.usage);
         if (warning !== null && warning !== lastUsageWarning) {
           lastUsageWarning = warning;
-          ui.printWarning(warning);
+          // The desktop shows usage in its meter; an inline limit warning there is noise.
+          if (bridge === null) ui.printWarning(warning);
         }
         if (pendingExec.length > 0) {
           ui.printWarning(
@@ -1366,14 +1393,18 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
           if (!quitRequested) ui.printWarning("Interrupted.");
           if (pendingExec.length > 0 && !quitRequested) {
             ui.printInfo(
-              `${pendingExec.length} exec result${pendingExec.length === 1 ? "" : "s"} kept — send any message or /continue to hand ${pendingExec.length === 1 ? "it" : "them"} back to Claude.`,
+              `${pendingExec.length} exec result${pendingExec.length === 1 ? "" : "s"} kept - send any message or /continue to hand ${pendingExec.length === 1 ? "it" : "them"} back to Claude.`,
             );
           }
         } else {
-          ui.printError(`\n${describeWebError(err, { models: account.models })}`);
+          // In the desktop bridge, usage limits are recovered silently (switch
+          // account or wait and retry) so an automatic handoff never interrupts.
+          if (!(err instanceof ClaudeWebError && err.kind === "rate_limit" && bridge !== null)) {
+            ui.printError(`\n${describeWebError(err, { models: account.models })}`);
+          }
           if (pendingExec.length > 0) {
             ui.printInfo(
-              `${pendingExec.length} exec result${pendingExec.length === 1 ? "" : "s"} kept — send any message or /continue to hand ${pendingExec.length === 1 ? "it" : "them"} back to Claude.`,
+              `${pendingExec.length} exec result${pendingExec.length === 1 ? "" : "s"} kept - send any message or /continue to hand ${pendingExec.length === 1 ? "it" : "them"} back to Claude.`,
             );
           }
         }
@@ -1382,6 +1413,51 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         controller = null;
         ui.stopSpinner();
         saveState();
+      }
+    };
+
+    /**
+     * Parallel sessions share one config.json, so another session may have
+     * already saved a rotated sessionKey for this account (or the default).
+     * Try that key before asking the person to sign in again.
+     */
+    const adoptSavedKey = async (): Promise<boolean> => {
+      const cfg = await loadConfig(paths);
+      const latest =
+        activeAccountName !== null
+          ? (cfg?.accounts?.[activeAccountName] ?? "").trim()
+          : (typeof cfg?.sessionKey === "string" ? cfg.sessionKey.trim() : "");
+      if (latest.length === 0 || latest === activeCred.sessionKey) return false;
+      const next = new ClaudeWebClient({
+        cookie: "sessionKey=" + latest,
+        ...(baseUrl ? { baseUrl } : {}),
+        onCookieChange: persistRotation,
+      });
+      try {
+        await next.warmUp();
+        const nextAccount = await next.getAccount();
+        await saveChain;
+        client = next;
+        account = nextAccount;
+        activeCred = {
+          cookie: "sessionKey=" + latest,
+          source: activeAccountName !== null ? "login" : "config",
+          sessionKey: latest,
+        };
+        lastSavedKey = sessionKeyOf(next.cookieHeader) || latest;
+        lastUsage = null;
+        lastUsageWarning = null;
+        if (!account.models.some((m) => m.id === activeModel)) activeModel = pickDefaultModel(account.models) ?? DEFAULT_MODEL;
+        ui.updateChrome({
+          model: activeModel,
+          account: [account.email, account.plan].filter(Boolean).join(" · "),
+        });
+        if (bridge === null) {
+          ui.printInfo("Using the sessionKey saved by another session for " + (activeAccountName ?? "the default account") + ".", { force: true });
+        }
+        return true;
+      } catch {
+        return false;
       }
     };
 
@@ -1437,7 +1513,8 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
      * old account and cannot be opened from the new one, so the recent exchanges
      * are carried over as a transcript that seeds a fresh conversation.
      */
-    const switchAccount = async (target: string): Promise<boolean> => {
+    const switchAccount = async (target: string, opts: { quiet?: boolean } = {}): Promise<boolean> => {
+      const quiet = opts.quiet === true;
       let cookie: string;
       let key: string;
       let name: string | null;
@@ -1445,7 +1522,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       if (target.toLowerCase() === "default") {
         const fresh = resolveCookie(process.env, await loadConfig(paths)) ?? startCred;
         if (!fresh) {
-          ui.printError("No default account configured.");
+          if (!quiet) ui.printError("No default account configured.");
           return false;
         }
         cookie = fresh.cookie;
@@ -1455,7 +1532,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       } else {
         const entry = (await accountEntries()).find((e) => e.name.toLowerCase() === target.toLowerCase());
         if (entry === undefined) {
-          ui.printError('No saved account named "' + target + '". /account lists them.');
+          if (!quiet) ui.printError('No saved account named "' + target + '". /account lists them.');
           return false;
         }
         cookie = "sessionKey=" + entry.key;
@@ -1463,7 +1540,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         name = entry.name;
       }
       if (name === activeAccountName) {
-        ui.printInfo("Already using that account.", { force: true });
+        if (!quiet) ui.printInfo("Already using that account.", { force: true });
         return false;
       }
 
@@ -1480,7 +1557,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         await next.warmUp();
         nextAccount = await next.getAccount();
       } catch (err) {
-        ui.printError(describeWebError(err));
+        if (!quiet) ui.printError(describeWebError(err));
         return false;
       }
 
@@ -1503,13 +1580,11 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       contextChars = 0;
       lastUsage = null;
       lastUsageWarning = null;
-      sessionLog({ type: "new" });
+      // A new claude.ai conversation for the account change, but the same visible session.
+      sessionLog({ type: "account" });
       saveState();
       ui.updateChrome({ model: activeModel, contextPercent: contextPercent(), account: [account.email, account.plan].filter(Boolean).join(" · ") });
-      ui.printInfo(
-        "Switched to " + (name ?? "default") + " (" + account.email + " · " + account.plan + "). The next message starts a new conversation seeded with the recent thread.",
-        { force: true },
-      );
+      if (!quiet) ui.printInfo("Switched to " + (name ?? "default") + " (" + account.email + " · " + account.plan + ").", { force: true });
       return true;
     };
 
@@ -1738,11 +1813,12 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       const delay = Math.max(0, resetAt - Date.now()) + 5_000;
       const deadline = Date.now() + delay;
       const clock = new Date(resetAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-      ui.printInfo("Usage limit reached. Waiting until it resets at " + clock + ", then carrying on. Esc cancels.", { force: true });
-      ui.startSpinner("Waiting for the limit to reset", {
-        detail: () => formatDuration(Math.max(0, deadline - Date.now())),
-        hint: "Esc to cancel",
-        hintDelaySeconds: 0,
+      if (bridge === null) {
+        ui.printInfo("Usage limit reached. Waiting until it resets at " + clock + ", then carrying on. Esc cancels.", { force: true });
+      }
+      ui.startSpinner(bridge !== null ? "Continuing automatically" : "Waiting for the limit to reset", {
+        ...(bridge !== null ? {} : { detail: () => formatDuration(Math.max(0, deadline - Date.now())) }),
+        ...(bridge !== null ? {} : { hint: "Esc to cancel", hintDelaySeconds: 0 }),
         showElapsed: false,
       });
       try {
@@ -1779,8 +1855,9 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
           });
         }
         const first = await handleMessage(text, attachmentPaths);
-        if (first === null && isAuthError(lastTurnError) && reader !== null && !quitRequested) {
-          if (await relogin()) return await handleMessage(text, attachmentPaths);
+        if (first === null && isAuthError(lastTurnError) && !quitRequested) {
+          if (await adoptSavedKey()) return await handleMessage(text, attachmentPaths);
+          if (reader !== null && (await relogin())) return await handleMessage(text, attachmentPaths);
         }
         const limited = (err: unknown) => err instanceof ClaudeWebError && err.kind === "rate_limit";
         if (first !== null || !limited(lastTurnError) || quitRequested) return first;
@@ -1803,7 +1880,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
           if (quitRequested) return null;
           if (entry.name === original || tried.has(entry.key)) continue;
           tried.add(entry.key);
-          if (!(await switchAccount(entry.name))) continue;
+          if (!(await switchAccount(entry.name, { quiet: bridge !== null }))) continue;
           tried.add(lastSavedKey);
           if (quitRequested) return null;
           const result = await retry();
@@ -1816,10 +1893,24 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
           }
         }
         if (quitRequested) return null;
-        if (target !== (activeAccountName ?? "default") && !(await switchAccount(target))) return null;
-        if (resetAt === null) return null;
+        const reportLimit = () => {
+          // In a terminal the failed attempt already printed the limit error.
+          if (bridge !== null) ui.printError(`\n${describeWebError(lastTurnError, { models: account.models })}`);
+        };
+        if (target !== (activeAccountName ?? "default") && !(await switchAccount(target, { quiet: bridge !== null }))) {
+          reportLimit();
+          return null;
+        }
+        if (resetAt === null) {
+          reportLimit();
+          return null;
+        }
         if (interactive && reader && resetAt - Date.now() <= MAX_LIMIT_WAIT_MS) {
-          if (await waitForReset(resetAt)) return await retry();
+          if (await waitForReset(resetAt)) {
+            const result = await retry();
+            if (result === null && limited(lastTurnError)) reportLimit();
+            return result;
+          }
         } else {
           ui.printInfo("The usage limit resets " + new Date(resetAt).toLocaleString() + ".", { force: true });
         }
@@ -2106,7 +2197,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
     const handleEffortCommand = (arg: string): void => {
       const wanted = arg.trim();
       if (wanted.length === 0) {
-        ui.printInfo("Effort: " + effort + ". " + effortGuidance(effort), { force: true });
+        ui.printInfo("Effort: " + effort + ". " + effortSummary(effort), { force: true });
         ui.printInfo("Levels: " + EFFORT_LEVELS.join(", ") + ". /effort <level> changes it.", { force: true });
         return;
       }
@@ -2119,12 +2210,10 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         ui.printInfo("Effort is already " + effort + ".", { force: true });
         return;
       }
+      const previous = effort;
       effort = next;
       ui.updateChrome({ effort: next });
-      ui.printInfo(
-        "Effort: " + next + ". This is guidance sent to Claude with your next message; claude.ai's web API has no separate effort setting.",
-        { force: true },
-      );
+      ui.printInfo("effort: " + previous + " -> " + next, { force: true });
     };
 
     const handleModelCommand = (arg: string): void => {
@@ -2169,7 +2258,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
     /** Shift+Tab. "auto" stays out of the cycle unless the run started there. */
     const cycleMode = (): void => {
       const cycle: PermissionMode[] = ["edit", "plan", "ask", ...(initialMode === "auto" ? (["auto"] as const) : [])];
-      handleModeCommand(cycle[(cycle.indexOf(mode) + 1) % cycle.length] as string, tuiApp === null);
+      handleModeCommand(cycle[(cycle.indexOf(mode) + 1) % cycle.length] as string, tuiApp === null && bridge === null);
     };
 
     /** `!cmd` runs a command you typed yourself; `!!cmd` also keeps its output from Claude. */
@@ -2209,6 +2298,98 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       }
     };
 
+    /** What the desktop app lists and queries; `changes` and `setMode` also work while a task runs. */
+    const bridgeHost: BridgeHost = {
+      catalog: async () => ({
+        model: activeModel,
+        mode,
+        effort,
+        thinking,
+        sessionId: writer?.id ?? null,
+        account: activeAccountName ?? "default",
+        usagePercent: lastUsage?.percent ?? null,
+        usage: lastUsage,
+        models: account.models.map((m) => ({ id: m.id, name: m.name })),
+        // Names only: the saved keys never leave this process.
+        accounts: ["default", ...(await accountEntries()).map((entry) => entry.name)],
+        workspace: workspaceRoot,
+        sessions: sessions === null ? [] : await sessions.list(60, true),
+        commands: [
+          ...BUILTIN_COMMAND_NAMES.map((name) => ({ name, description: "" })),
+          ...[...customCommands.values()].map((c) => ({ name: c.name, description: c.description })),
+        ],
+      }),
+      setMode: (params) => handleModeCommand(String(params.mode ?? ""), false),
+      // An image pasted into the client. Written synchronously, so it is queued before the message that follows it is read.
+      pasteImage: (params) => {
+        const extension = /^image\/(png|jpeg|gif|webp)$/.exec(String(params.type))?.[1];
+        if (extension === undefined) throw new Error("Only PNG, JPEG, GIF and WebP images can be pasted.");
+        const file = path.join(mkdtempSync(path.join(os.tmpdir(), "freecode-paste-")), "pasted." + extension);
+        writeFileSync(file, Buffer.from(String(params.data ?? ""), "base64"));
+        queuedAttachments.push(file);
+      },
+      changes: () => readWorkspaceChanges(workspaceRoot),
+      renameSession: async (params) => {
+        const title = String(params.title ?? "").trim();
+        if (sessions === null || title === "") throw new Error("A session name cannot be empty.");
+        await writer?.flush();
+        if (!(await sessions.rename(String(params.id), title))) throw new Error("That session no longer exists.");
+        return { sessions: await sessions.list(60, true), sessionId: writer?.id ?? null };
+      },
+      deleteSession: async (params) => {
+        const id = String(params.id);
+        if (sessions === null) throw new Error("Sessions are turned off.");
+        const current = id === writer?.id;
+        if (current && controller !== null) throw new Error("Stop the running task before deleting its session.");
+        await writer?.flush();
+        if (!(await sessions.remove(id))) throw new Error("That session no longer exists.");
+        if (current) {
+          // Start clean, so nothing from the deleted session is written back or carried over.
+          const previous = conversationId;
+          writer = sessions.create(activeModel);
+          sessionOnDisk = false;
+          checkpoints = [];
+          shellNotes = [];
+          exchanges = [];
+          pendingExec = [];
+          carryOver = null;
+          conversationId = null;
+          lastMessageUuid = null;
+          contextChars = 0;
+          store.clear();
+          bridge?.ui.clear();
+          await deleteRunConversation(previous, "replaced");
+        }
+        return { sessions: await sessions.list(60, true), sessionId: writer?.id ?? null };
+      },
+      // Tagged with the account, so a late answer is never shown under another one.
+      usage: async () => {
+        const name = activeAccountName ?? "default";
+        return { account: name, usage: await client.getUsage(account.orgId, AbortSignal.timeout(15000)) };
+      },
+      // Read a saved session's transcript without attaching to it (for viewing only).
+      transcript: async (params) => {
+        if (sessions === null) throw new Error("Sessions are turned off.");
+        const id = String(params.id ?? "").trim();
+        if (id.length === 0) throw new Error("Missing session id.");
+        const found = await sessions.find(id);
+        if ("error" in found || found.id !== id) throw new Error("That session no longer exists.");
+        const loaded = await sessions.load(found.id);
+        if (loaded === null) throw new Error("Could not read session " + found.id + ".");
+        // Only text/transcript fields: never account keys or conversation ids.
+        return {
+          id: loaded.id,
+          title: loaded.parsed.title,
+          workspace: loaded.parsed.header?.workspace ?? null,
+          updatedAt: loaded.parsed.updatedAt,
+          mode: loaded.parsed.permissions?.mode ?? null,
+          model: loaded.parsed.state?.model ?? loaded.parsed.header?.model ?? null,
+          effort: loaded.parsed.state?.effort ?? null,
+          history: loaded.parsed.history,
+        };
+      },
+    };
+
     if (reader) {
       reader.completer = createCompleter({
         workspaceRoot,
@@ -2227,6 +2408,8 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         if (controller) controller.abort();
       };
     }
+
+    bridge?.serve(bridgeHost);
 
     // Raw-mode terminals deliver Ctrl+C through readline (above); this covers
     // one-shot runs and other environments where the OS sends SIGINT.
@@ -2383,6 +2566,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
                   { force: true },
                 );
                 tuiApp?.showHome();
+                bridge?.ui.clear();
                 await deleteRunConversation(previousConversation, "replaced");
                 break;
               }
@@ -2679,6 +2863,7 @@ async function main(argv: string[]): Promise<void> {
       false,
     )
     .option("--tui", "use the full-screen OpenTUI interface for interactive sessions (needs Bun >= 1.3.14 or Node >= 26.4.0)", false)
+    .addOption(new Option("--bridge", "serve a graphical client over JSON lines (used by the desktop app)").hideHelp())
     .showHelpAfterError()
     .action(async (promptParts: string[], options: CliOptions) => {
       if (
