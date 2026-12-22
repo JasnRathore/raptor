@@ -53,6 +53,7 @@ import {
   removeAccount,
   resolveCookie,
   saveAccount,
+  saveActiveAccount,
   saveConfigCookie,
   saveHistory,
   type ConfigPaths,
@@ -436,6 +437,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
           quiet: opts.quiet,
           color: opts.color === false ? false : undefined,
           title: "freecode",
+          version: pkg.version,
         });
         ui = tuiApp.ui;
         reader = tuiApp.reader;
@@ -456,6 +458,10 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
     const stored = await loadConfig(paths);
     const baseUrl = process.env.CLAUDE_BASE_URL?.trim() || undefined;
     let cred: ResolvedCredential | null = resolveCookie(process.env, stored);
+    let startCred = cred;
+    let activeAccountName = stored?.activeAccount ?? null;
+    const savedKey = activeAccountName === null ? undefined : stored?.accounts?.[activeAccountName];
+    if (savedKey) cred = { cookie: "sessionKey=" + savedKey, sessionKey: savedKey, source: "login" };
     let savedAtLogin = false;
 
     if (cred === null) {
@@ -469,14 +475,19 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       }
       const login = await loginWithReader({ reader, ui, paths, baseUrl });
       if (login === null) return 1;
-      cred = login.credential;
+      startCred = cred = login.credential;
       savedAtLogin = login.saved;
     }
     let activeCred: ResolvedCredential = cred;
-    const startCred: ResolvedCredential = cred;
-    /** Name of the saved /account in use, or null for the default (startup) credential. */
-    let activeAccountName: string | null = null;
     let loggedOut = false;
+    const rememberAccount = async (): Promise<void> => {
+      await saveChain;
+      try {
+        if (!loggedOut) await saveActiveAccount(paths, activeAccountName);
+      } catch {
+        ui.printWarning("Could not save the selected account for next time.");
+      }
+    };
 
     // ---- client + account --------------------------------------------------
     let lastSavedKey = activeCred.sessionKey;
@@ -533,8 +544,28 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
     try {
       account = await client.getAccount();
     } catch (err) {
-      ui.printError(describeWebError(err));
-      return 1;
+      if (!isAuthError(err) || activeAccountName === null || !startCred) {
+        ui.printError(describeWebError(err));
+        return 1;
+      }
+      ui.printWarning("Saved account " + activeAccountName + " could not sign in. Trying default.");
+      await saveChain;
+      activeAccountName = null;
+      activeCred = startCred;
+      lastSavedKey = activeCred.sessionKey;
+      client = new ClaudeWebClient({
+        cookie: activeCred.cookie,
+        ...(baseUrl ? { baseUrl } : {}),
+        onCookieChange: persistRotation,
+      });
+      try {
+        await client.warmUp();
+        account = await client.getAccount();
+        await rememberAccount();
+      } catch (fallbackError) {
+        ui.printError(describeWebError(fallbackError));
+        return 1;
+      }
     }
 
     const requestedModel = opts.model?.trim() ?? "";
@@ -1360,7 +1391,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       ui.printWarning("Your claude.ai session expired — sign in again to continue.");
       const login = await loginWithReader({ reader, ui, paths, baseUrl });
       if (login === null) return false;
-      activeCred = login.credential;
+      startCred = activeCred = login.credential;
       activeAccountName = null;
       savedAtLogin = savedAtLogin || login.saved;
       loggedOut = false;
@@ -1378,6 +1409,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         return false;
       }
       client = next;
+      await rememberAccount();
       checkpoints = [];
       return true;
     };
@@ -1412,6 +1444,10 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       let source: ResolvedCredential["source"] = "login";
       if (target.toLowerCase() === "default") {
         const fresh = resolveCookie(process.env, await loadConfig(paths)) ?? startCred;
+        if (!fresh) {
+          ui.printError("No default account configured.");
+          return false;
+        }
         cookie = fresh.cookie;
         key = fresh.sessionKey;
         source = fresh.source;
@@ -1448,6 +1484,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         return false;
       }
 
+      await saveChain;
       const handoff = buildAccountHandoff(exchanges);
       await deleteRunConversation(conversationId, "replaced");
       client = next;
@@ -1457,6 +1494,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       lastSavedKey = key;
       armed = true;
       persistRotation(next.cookieHeader);
+      await rememberAccount();
       if (!account.models.some((m) => m.id === activeModel)) activeModel = pickDefaultModel(account.models) ?? DEFAULT_MODEL;
       carryOver = handoff ?? carryOver;
       checkpoints = [];
@@ -1467,7 +1505,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       lastUsageWarning = null;
       sessionLog({ type: "new" });
       saveState();
-      ui.updateChrome({ model: activeModel, contextPercent: contextPercent() });
+      ui.updateChrome({ model: activeModel, contextPercent: contextPercent(), account: [account.email, account.plan].filter(Boolean).join(" · ") });
       ui.printInfo(
         "Switched to " + (name ?? "default") + " (" + account.email + " · " + account.plan + "). The next message starts a new conversation seeded with the recent thread.",
         { force: true },
@@ -1744,34 +1782,48 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         if (first === null && isAuthError(lastTurnError) && reader !== null && !quitRequested) {
           if (await relogin()) return await handleMessage(text, attachmentPaths);
         }
-        const resetAt = first === null && interactive ? limitResetAt(lastTurnError, lastUsage) : null;
-        if (resetAt !== null && resetAt - Date.now() <= MAX_LIMIT_WAIT_MS && reader !== null && !quitRequested) {
-          if (!(await waitForReset(resetAt))) return null;
-          // Once claude.ai has accepted part of the task, continue it rather than asking again.
-          return anyCompletedThisTurn
-            ? await handleMessage("Continue from where you left off.")
-            : await handleMessage(text, attachmentPaths);
-        }
-        if (resetAt !== null) ui.printInfo("The usage limit resets " + new Date(resetAt).toLocaleString() + ".", { force: true });
-        if (
-          first === null &&
-          lastTurnError instanceof ClaudeWebError &&
-          lastTurnError.kind === "rate_limit" &&
-          reader !== null &&
-          !quitRequested
-        ) {
-          const target = await nextAccountName();
-          if (target !== null) {
-            const answer = await reader.question(
-              `  This account hit its usage limit. Switch to ${target} and continue? ${ui.c.bold("y")}es · ${ui.c.bold("N")}o › `,
-              { remember: false, kind: "confirm" },
-            );
-            if (answer !== null && /^y(es)?$/i.test(answer.trim()) && (await switchAccount(target))) {
-              return await handleMessage(text, attachmentPaths);
-            }
+        const limited = (err: unknown) => err instanceof ClaudeWebError && err.kind === "rate_limit";
+        if (first !== null || !limited(lastTurnError) || quitRequested) return first;
+
+        // Usage is reported with a completion. Try each credential at most once.
+        await saveChain;
+        const fallback = resolveCookie(process.env, await loadConfig(paths)) ?? startCred;
+        const candidates = await accountEntries();
+        if (fallback) candidates.push({ name: "default", key: fallback.sessionKey });
+        const tried = new Set([activeCred.sessionKey, lastSavedKey]);
+        const original = activeAccountName ?? "default";
+        let target = original;
+        let resetAt = limitResetAt(lastTurnError, lastUsage);
+        let continuing = anyCompletedThisTurn;
+        const retry = () => continuing
+          ? handleMessage("Continue from where you left off.")
+          : handleMessage(text, attachmentPaths);
+
+        for (const entry of candidates) {
+          if (quitRequested) return null;
+          if (entry.name === original || tried.has(entry.key)) continue;
+          tried.add(entry.key);
+          if (!(await switchAccount(entry.name))) continue;
+          tried.add(lastSavedKey);
+          if (quitRequested) return null;
+          const result = await retry();
+          if (result !== null || !limited(lastTurnError)) return result;
+          continuing ||= anyCompletedThisTurn;
+          const reset = limitResetAt(lastTurnError, lastUsage);
+          if (reset !== null && (resetAt === null || reset < resetAt)) {
+            target = entry.name;
+            resetAt = reset;
           }
         }
-        return first;
+        if (quitRequested) return null;
+        if (target !== (activeAccountName ?? "default") && !(await switchAccount(target))) return null;
+        if (resetAt === null) return null;
+        if (interactive && reader && resetAt - Date.now() <= MAX_LIMIT_WAIT_MS) {
+          if (await waitForReset(resetAt)) return await retry();
+        } else {
+          ui.printInfo("The usage limit resets " + new Date(resetAt).toLocaleString() + ".", { force: true });
+        }
+        return null;
       } finally {
         if (snapshots !== null) await snapshots.capture("after message");
       }
@@ -2009,7 +2061,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       );
     };
 
-    const handleModeCommand = (arg: string): void => {
+    const handleModeCommand = (arg: string, announce = true): void => {
       const wanted = arg.trim();
       if (wanted.length === 0) {
         ui.printInfo("Permission mode: " + mode + ". " + modeRule(mode), { force: true });
@@ -2028,7 +2080,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       mode = next;
       if (sessionOnDisk) savePermissions();
       ui.updateChrome({ mode: next, autoApprove: next === "auto" });
-      ui.printInfo("Permission mode: " + next + ". " + modeRule(next), { force: true });
+      if (announce) ui.printInfo("Permission mode: " + next + ". " + modeRule(next), { force: true });
     };
 
     const handleThinkingCommand = (arg: string): void => {
@@ -2117,7 +2169,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
     /** Shift+Tab. "auto" stays out of the cycle unless the run started there. */
     const cycleMode = (): void => {
       const cycle: PermissionMode[] = ["edit", "plan", "ask", ...(initialMode === "auto" ? (["auto"] as const) : [])];
-      handleModeCommand(cycle[(cycle.indexOf(mode) + 1) % cycle.length] as string);
+      handleModeCommand(cycle[(cycle.indexOf(mode) + 1) % cycle.length] as string, tuiApp === null);
     };
 
     /** `!cmd` runs a command you typed yourself; `!!cmd` also keeps its output from Claude. */
@@ -2160,7 +2212,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
     if (reader) {
       reader.completer = createCompleter({
         workspaceRoot,
-        commands: () => [...BUILTIN_COMMAND_NAMES, ...customCommands.keys()],
+        commands: () => [...BUILTIN_COMMAND_NAMES, ...(tuiApp ? ["sidebar"] : []), ...customCommands.keys()],
       });
       reader.onCycleMode = cycleMode;
       if (reader instanceof LineReader) {
@@ -2330,6 +2382,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
                     : "Started a new conversation.",
                   { force: true },
                 );
+                tuiApp?.showHome();
                 await deleteRunConversation(previousConversation, "replaced");
                 break;
               }

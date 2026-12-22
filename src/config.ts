@@ -9,6 +9,7 @@ export interface StoredConfig {
   /** Alternative: a full Cookie header. */
   cookie?: string;
   /** Named accounts for /account switching: name to sessionKey. */
+  activeAccount?: string;
   accounts?: Record<string, string>;
 }
 
@@ -105,6 +106,8 @@ function parseStored(raw: string): StoredConfig | null {
     if (cookie.length > 0) out.cookie = cookie;
     const accounts = parseAccounts(obj["accounts"]);
     if (accounts !== null) out.accounts = accounts;
+    const active = obj["activeAccount"];
+    if (typeof active === "string" && accounts && Object.hasOwn(accounts, active)) out.activeAccount = active;
     return out.sessionKey !== undefined || out.cookie !== undefined || out.accounts !== undefined ? out : null;
   } catch {
     return null;
@@ -198,8 +201,9 @@ async function writeRawConfig(paths: ConfigPaths, value: Record<string, unknown>
 export async function saveConfigCookie(paths: ConfigPaths, cookie: string): Promise<void> {
   const key = sessionKeyOf(normalizeCookieInput(cookie));
   if (key.length === 0) throw new Error("There is no sessionKey to save.");
-  const accounts = parseAccounts((await readRawConfig(paths))["accounts"]);
-  await writeRawConfig(paths, { sessionKey: key, ...(accounts !== null ? { accounts } : {}) });
+  const raw = await readRawConfig(paths);
+  const accounts = parseAccounts(raw["accounts"]);
+  await writeRawConfig(paths, { activeAccount: raw["activeAccount"], sessionKey: key, ...(accounts !== null ? { accounts } : {}) });
 }
 
 /** Save (or replace) a named account's sessionKey without touching the default session. */
@@ -211,7 +215,7 @@ export async function saveAccount(paths: ConfigPaths, name: string, cookie: stri
   const accounts = parseAccounts(raw["accounts"]) ?? {};
   accounts[name] = key;
   const sessionKey = typeof raw["sessionKey"] === "string" ? raw["sessionKey"] : "";
-  await writeRawConfig(paths, { ...(sessionKey.length > 0 ? { sessionKey } : {}), accounts });
+  await writeRawConfig(paths, { activeAccount: raw["activeAccount"], ...(sessionKey.length > 0 ? { sessionKey } : {}), accounts });
 }
 
 /** Forget a named account. Returns true when it existed. */
@@ -222,7 +226,20 @@ export async function removeAccount(paths: ConfigPaths, name: string): Promise<b
   delete accounts[name];
   const sessionKey = typeof raw["sessionKey"] === "string" ? raw["sessionKey"] : "";
   const next: Record<string, unknown> = { ...(sessionKey.length > 0 ? { sessionKey } : {}) };
+  if (raw["activeAccount"] !== name) next["activeAccount"] = raw["activeAccount"];
   if (Object.keys(accounts).length > 0) next["accounts"] = accounts;
   await writeRawConfig(paths, next);
   return true;
+}
+
+export async function saveActiveAccount(paths: ConfigPaths, name: string | null): Promise<void> {
+  const raw = await readRawConfig(paths);
+  if (name === null) {
+    if (!Object.hasOwn(raw, "activeAccount")) return;
+    delete raw["activeAccount"];
+  } else {
+    if (!Object.hasOwn(parseAccounts(raw["accounts"]) ?? {}, name)) return;
+    raw["activeAccount"] = name;
+  }
+  await writeRawConfig(paths, raw);
 }

@@ -313,7 +313,7 @@ test("ask modal cancels on Esc and cancelPending hides it while keeping composer
     await setup.flush();
     frame = await h.frame();
     assert.doesNotMatch(frame, / file change |shell approval/);
-    assert.match(frame, /› keep/);
+    assert.match(frame, /┃ keep/);
     await setup.mockInput.typeText("!");
     await setup.flush();
     const main = app.reader.question("› ", { kind: "main" });
@@ -524,7 +524,7 @@ test("Tab completes in the composer and Shift+Tab cycles the mode", async () => 
     await setup.mockInput.typeText("/mo");
     setup.mockInput.pressTab();
     await new Promise((resolve) => setTimeout(resolve, 50));
-    assert.match(await h.frame(), /› \/mod[\s\S]*\/mode  \/model/);
+    assert.match(await h.frame(), /› \/mode[\s\S]*\/model[\s\S]*┃ \/mod/);
     setup.mockInput.pressTab({ shift: true });
     await new Promise((resolve) => setTimeout(resolve, 50));
     assert.equal(cycled, 1);
@@ -582,6 +582,83 @@ test("tool calls and output are collapsed until Ctrl+O", async () => {
 
     setup.mockInput.pressKey("o", { ctrl: true });
     assert.ok(!(await h.frame()).includes("secretScript"));
+  } finally {
+    await h.close();
+  }
+});
+
+test("home centers the prompt and a wide session has a responsive sidebar", async () => {
+  const h = await makeHarness({ width: 132, height: 34 });
+  try {
+    const { app, setup } = h;
+    app.ui.updateChrome({ model: "Sonnet", account: "work", workspaceRoot: "repo", contextPercent: 38 });
+    const home = await h.frame();
+    assert.match(home, /Ask anything/);
+    assert.match(home, /repo +shift\+tab modes +ctrl\+p commands/);
+    assert.match(home, /Edit · Sonnet · Anthropic/);
+    const row = home.split("\n").findIndex((line) => line.includes("Ask anything"));
+    assert.ok(row >= 14 && row <= 21);
+    const answer = app.reader.question(">", { kind: "main" });
+    await setup.mockInput.typeText("Review the parser");
+    setup.mockInput.pressEnter();
+    assert.equal(await answer, "Review the parser");
+    const session = await h.frame();
+    assert.match(session, /38% used/);
+    assert.match(session, /Permissions/);
+    const next = app.reader.question(">", { kind: "main" });
+    setup.mockInput.pressKey("x", { ctrl: true });
+    setup.mockInput.pressKey("b");
+    assert.doesNotMatch(await h.frame(), /38% used/);
+    setup.mockInput.pressKey("x", { ctrl: true });
+    setup.mockInput.pressKey("b");
+    assert.match(await h.frame(), /38% used/);
+    app.reader.cancelPending();
+    assert.equal(await next, null);
+    setup.resize(64, 20);
+    assert.doesNotMatch(await h.frame(), /38% used/);
+    app.showHome();
+    const reset = await h.frame();
+    assert.match(reset, /Ask anything/);
+    assert.doesNotMatch(reset, /Review the parser/);
+  } finally {
+    await h.close();
+  }
+});
+
+test("palette search keeps the draft and maps filtered rows to the right command", async () => {
+  const h = await makeHarness();
+  try {
+    const { app, setup } = h;
+    const answer = app.reader.question(">", { kind: "main" });
+    await setup.mockInput.typeText("draft");
+    setup.mockInput.pressKey("p", { ctrl: true });
+    assert.match(await h.frame(), /Search commands/);
+    await setup.mockInput.typeText("account");
+    assert.match(await h.frame(), /› Switch account/);
+    assert.doesNotMatch(await h.frame(), /Switch model/);
+    setup.mockInput.pressEnter();
+    assert.equal(await answer, "/account");
+    assert.equal(app.composer.plainText, "draft");
+  } finally {
+    await h.close();
+  }
+});
+
+test("arrows choose a file with spaces without submitting the prompt", async () => {
+  const h = await makeHarness();
+  try {
+    const { app, setup } = h;
+    app.reader.completer = (line) => line === "read @a" ? { line, candidates: ["a.ts", "another file.ts"] } : null;
+    const answer = app.reader.question(">", { kind: "main" });
+    await setup.mockInput.typeText("read @a");
+    await h.frame();
+    setup.mockInput.pressArrow("down");
+    assert.match(await h.frame(), /› another file.ts/);
+    setup.mockInput.pressEnter();
+    await h.frame();
+    assert.equal(app.composer.plainText, 'read @"another file.ts" ');
+    setup.mockInput.pressEnter();
+    assert.equal(await answer, 'read @"another file.ts" ');
   } finally {
     await h.close();
   }

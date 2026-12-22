@@ -254,10 +254,10 @@ describe("/account in a session", () => {
     assert.match(cookieOf(fake.completions()[0]!), new RegExp("sessionKey=" + DEFAULT_KEY));
   });
 
-  it("offers to switch when the usage limit is hit, and continues the message on the next account", async () => {
+  it("automatically switches when the usage limit is hit, and continues the message on the next account", async () => {
     const limited: FakeTurn = { httpError: { status: 429, body: { error: { type: "rate_limit_error", message: "Limit reached" } } } };
     const { fake, home, workspace } = await setup("limit", [{ text: "Fine so far." }, limited, { text: "Continued here." }]);
-    const result = await runCli(fake, workspace, home, ["start the work", "keep going", "y", "/exit", ""].join("\n"));
+    const result = await runCli(fake, workspace, home, ["start the work", "keep going", "/exit", ""].join("\n"));
     assert.equal(result.code, 0, "stderr:\n" + result.stderr + "\nstdout:\n" + result.stdout);
     assert.match(result.stderr, /rate limit reached \(HTTP 429/);
     assert.match(result.stderr, /Switched to second \(/);
@@ -272,15 +272,42 @@ describe("/account in a session", () => {
     assert.ok(retry.endsWith("keep going\n</user_message>"), "the message that hit the limit is the one continued");
   });
 
-  it("stays on the limited account when the switch is declined", async () => {
-    const limited: FakeTurn = { httpError: { status: 429, body: { error: { type: "rate_limit_error", message: "Limit reached" } } } };
-    const { fake, home, workspace } = await setup("decline", [{ text: "Ok." }, limited]);
-    const result = await runCli(fake, workspace, home, ["one", "two", "n", "/exit", ""].join("\n"));
-    assert.equal(result.code, 0, "stderr:\n" + result.stderr);
-    assert.match(result.stderr, /rate limit reached \(HTTP 429/);
-    assert.doesNotMatch(result.stderr, /Switched to/);
-    assert.equal(fake.completions().length, 2, "nothing was resent");
-    assert.match(cookieOf(fake.completions()[1]!), new RegExp("sessionKey=" + DEFAULT_KEY));
+  it("selects the earliest reset across exhausted accounts and restores it on restart", async () => {
+    const limited = (hours: number): FakeTurn => ({
+      httpError: { status: 429, body: { resets_at: Math.floor(Date.now() / 1000) + hours * 3600 } },
+    });
+    const { fake, home, workspace } = await setup("earliest", [
+      limited(10), limited(7), limited(9), { text: "Back." }, { text: "Default." },
+    ], { second: SECOND_KEY, third: THIRD_KEY });
+    const run = (message: string) => runCli(fake, workspace, home, message + "\n/exit\n");
+    const result = await run("one");
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(fake.completions().length, 3, result.stderr);
+    await run("two\n/account use default");
+    await run("three");
+    assert.match(cookieOf(fake.completions()[3]!), new RegExp(SECOND_KEY));
+    assert.match(cookieOf(fake.completions()[4]!), new RegExp(DEFAULT_KEY));
+  });
+
+  it("remembers a manual switch and skips a limited account on retry", async () => {
+    const limited: FakeTurn = { httpError: { status: 429, body: { resets_at: Math.floor(Date.now() / 1000) + 3600 } } };
+    const { fake, home, workspace } = await setup("manual", [limited, limited, { text: "Done." }],
+      { second: SECOND_KEY, third: THIRD_KEY });
+    await runCli(fake, workspace, home, "/account use second\n/exit\n");
+    const result = await runCli(fake, workspace, home, "hello\n/exit\n");
+    assert.match(result.stdout, /Done./, result.stderr);
+    assert.match(cookieOf(fake.completions()[0]!), new RegExp(SECOND_KEY));
+    assert.match(cookieOf(fake.completions()[2]!), new RegExp(DEFAULT_KEY));
+  });
+
+  it("falls back to default if the remembered session expired", async () => {
+    const accounts = { expired: "sk-ant-sid01-nope" };
+    const { fake, home, workspace } = await setup("expired", [{ text: "Back." }], accounts);
+    await fsp.writeFile(path.join(home, "config.json"), JSON.stringify({ accounts, activeAccount: "expired" }));
+    const result = await runCli(fake, workspace, home, "hello\n/exit\n");
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stderr, /Trying default/);
+    assert.match(cookieOf(fake.completions()[0]!), new RegExp(DEFAULT_KEY));
   });
 
   it("does not offer a switch when there is no other account", async () => {
