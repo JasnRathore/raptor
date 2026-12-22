@@ -42,39 +42,39 @@ import { InputHistory, SPINNER_FRAMES, maskText, parseAnsi, stripAnsi, truncateT
 import { Ui, formatPlanLabel, type BannerInfo, type SpinnerOptions, type UiChrome, type UiOptions } from "./ui.js";
 
 const THEME = {
-  bg: "#0b0e14",
-  panel: "#111722",
-  border: "#2a3344",
-  text: "#e6edf3",
-  dim: "#8b949e",
-  faint: "#5b6577",
-  accent: "#56b6c2",
-  amber: "#e0af68",
-  red: "#f7768e",
-  green: "#9ece6a",
-  yellow: "#e0af68",
-  magenta: "#bb9af7",
-  blue: "#7aa2f7",
+  bg: "#0f1117",
+  panel: "#1a1e29",
+  border: "#2c3242",
+  text: "#e4e7ef",
+  dim: "#9aa3b8",
+  faint: "#667089",
+  accent: "#7cc4ff",
+  amber: "#f2c078",
+  red: "#ff7b8a",
+  green: "#8fd694",
+  yellow: "#f2c078",
+  magenta: "#c8a2ff",
+  blue: "#8aadff",
   white: "#ffffff",
 } as const;
 
 const ANSI_HEX: Record<AnsiColor, string> = {
-  black: "#5c6370",
-  red: "#f7768e",
-  green: "#9ece6a",
-  yellow: "#e0af68",
-  blue: "#7aa2f7",
-  magenta: "#bb9af7",
-  cyan: "#56b6c2",
-  white: "#c0caf5",
-  gray: "#6e7681",
-  brightRed: "#ff7a93",
-  brightGreen: "#b9f27c",
-  brightYellow: "#ff9e64",
-  brightBlue: "#7da6ff",
-  brightMagenta: "#d7a6ff",
-  brightCyan: "#2ac3de",
-  brightWhite: "#ffffff",
+  black: "#5c6479",
+  red: THEME.red,
+  green: THEME.green,
+  yellow: THEME.yellow,
+  blue: THEME.blue,
+  magenta: THEME.magenta,
+  cyan: THEME.accent,
+  white: "#c9d1e6",
+  gray: THEME.faint,
+  brightRed: "#ff9aa6",
+  brightGreen: "#b2eab5",
+  brightYellow: "#ffd59a",
+  brightBlue: "#a9c3ff",
+  brightMagenta: "#dcc2ff",
+  brightCyan: "#a6d9ff",
+  brightWhite: THEME.white,
 };
 
 const ATTR_BOLD = 1;
@@ -203,7 +203,8 @@ export class Transcript {
     this.streamEntry = null;
     this.streamText = "";
     this.appendScrollback(`› ${text}\n`);
-    this.addEntry(styled([chunk("› ", { fg: THEME.accent, bold: true }), chunk(text, { fg: THEME.text })]));
+    const entry = this.addEntry(styled([chunk("› ", { fg: THEME.accent, bold: true }), chunk(text, { fg: THEME.white, bold: true })]));
+    entry.marginTop = 1;
     this.renderer.requestRender();
   }
 
@@ -275,6 +276,25 @@ export class TuiUi extends Ui {
   private closeFinished = false;
   private closeChunks: string[] = [];
   private hint: string | null = null;
+  private notice: string | null = null;
+  /** How many typed messages are waiting for the running task. */
+  queued: () => number = () => 0;
+  /** Told when a task starts or stops, to restyle the composer. */
+  onBusy: (busy: boolean) => void = () => {};
+
+  /** A task started: drop the last notice. */
+  taskStarted(): void {
+    this.notice = null;
+    this.onBusy(true);
+    this.setHint(null);
+  }
+
+  /** The prompt is free again; says how long a task took if it was noticeable. */
+  taskFinished(seconds: number): void {
+    this.onBusy(false);
+    this.notice = seconds >= 2 ? `✓ Finished in ${seconds}s` : null;
+    this.setHint(null);
+  }
 
   private uiSpinnerTimer: ReturnType<typeof setInterval> | undefined;
   private uiSpinnerFrame = 0;
@@ -353,6 +373,11 @@ export class TuiUi extends Ui {
         fg: pct !== undefined && pct >= 70 ? THEME.yellow : THEME.dim,
       }),
     );
+    if (pct !== undefined) {
+      const filled = Math.max(0, Math.min(10, Math.round(pct / 10)));
+      const level = pct >= 90 ? THEME.red : pct >= 70 ? THEME.yellow : THEME.green;
+      first.push(chunk(" " + "█".repeat(filled), { fg: level }), chunk("░".repeat(10 - filled), { fg: THEME.border }));
+    }
     this.host.headerLine1.content = styled(first);
 
     const bits: string[] = [];
@@ -490,9 +515,19 @@ export class TuiUi extends Ui {
       if (elapsedSec >= (this.uiSpinnerOpts.hintDelaySeconds ?? 3)) parts.push(this.uiSpinnerOpts.hint ?? "Esc to interrupt");
       const output = this.livePreview(120);
       if (output.length > 0) parts.push(output);
-      this.host.statusLine.content = styled([chunk(` ${frame} ${parts.join(" · ")}`, { fg: THEME.dim })]);
+      const [label = "", ...details] = parts;
+      const queued = this.queued();
+      this.host.statusLine.content = styled([
+        chunk(` ${frame} `, { fg: THEME.amber, bold: true }),
+        chunk(label, { fg: THEME.text, bold: true }),
+        ...(queued > 0 ? [chunk(` · ${queued} queued`, { fg: THEME.accent })] : []),
+        chunk(details.map((part) => ` · ${part}`).join(""), { fg: THEME.dim }),
+      ]);
     } else {
-      this.host.statusLine.content = styled([chunk(` ${this.hint ?? DEFAULT_IDLE_HINT}`, { fg: THEME.faint })]);
+      this.host.statusLine.content = styled([
+        ...(this.hint === null && this.notice !== null ? [chunk(` ${this.notice} ·`, { fg: THEME.green })] : []),
+        chunk(` ${this.hint ?? DEFAULT_IDLE_HINT}`, { fg: this.hint === null ? THEME.faint : THEME.dim }),
+      ]);
     }
     this.host.renderer.requestRender();
   }
@@ -567,6 +602,7 @@ export class TuiReader implements PromptReader {
   private showingCandidates = false;
   private secret = "";
   private closed = false;
+  private taskStartedAt: number | null = null;
 
   private readonly keyHandler: (key: KeyEvent) => void;
   private readonly pasteHandler: (event: PasteEvent) => void;
@@ -602,9 +638,14 @@ export class TuiReader implements PromptReader {
       }
       const queued = this.queue.shift();
       if (queued !== undefined) {
+        this.taskStartedAt ??= Date.now();
+        this.ctx.ui.taskStarted();
         this.ctx.focusComposer();
         return Promise.resolve(queued);
       }
+      const started = this.taskStartedAt;
+      this.taskStartedAt = null;
+      this.ctx.ui.taskFinished(started === null ? 0 : Math.round((Date.now() - started) / 1000));
       return new Promise((resolve) => {
         this.pendingMain = { resolve, kind };
         this.ctx.focusComposer();
@@ -723,6 +764,8 @@ export class TuiReader implements PromptReader {
       this.pendingMain = null;
       if (pending.kind === "continuation") this.ctx.transcript.addContinuation(text);
       else this.ctx.transcript.addUser(text);
+      this.taskStartedAt = Date.now();
+      this.ctx.ui.taskStarted();
       pending.resolve(text);
       return;
     }
@@ -1198,6 +1241,9 @@ export function createTuiApp(renderer: CliRenderer, options: TuiAppOptions = {})
       // The modal row draws its own "› "; drop the trailing chevron from the prompt text.
       const labelText = clean.replace(/[›>]\s*$/, "").trim();
       modalBox.title = MODAL_TITLES[kind] ?? " prompt ";
+      const tone = kind === "approval" || kind === "write-approval" ? THEME.amber : THEME.accent;
+      modalBox.borderColor = tone;
+      modalBox.titleColor = tone;
       modalLabel.content = styled([chunk(" " + labelText, { fg: THEME.text })]);
       const children = modalRow.getChildren();
       if (masked) {
@@ -1225,7 +1271,14 @@ export function createTuiApp(renderer: CliRenderer, options: TuiAppOptions = {})
     showPicker: (title, body) => {
       modalVisible = true;
       modalBox.title = " choose ";
-      modalLabel.content = styled([chunk(title + "\n" + body, { fg: THEME.text })]);
+      modalBox.borderColor = THEME.accent;
+      modalBox.titleColor = THEME.accent;
+      const rows = body.split("\n").map((row) =>
+        row.startsWith("› ")
+          ? chunk("\n" + row, { fg: THEME.accent, bold: true })
+          : chunk("\n" + row, { fg: row.startsWith("  ") ? THEME.text : THEME.faint }),
+      );
+      modalLabel.content = styled([chunk(title, { fg: THEME.white, bold: true }), ...rows]);
       const children = modalRow.getChildren();
       if (children.includes(modalInput)) modalRow.remove(modalInput);
       if (children.includes(modalSecret)) modalRow.remove(modalSecret);
@@ -1261,6 +1314,10 @@ export function createTuiApp(renderer: CliRenderer, options: TuiAppOptions = {})
     syncComposerHeight,
     scrollTranscript: (direction) => {
       transcriptBox.scrollBy(direction * 0.5, "viewport");
+      if (!modalVisible) {
+        const below = transcriptBox.scrollHeight - transcriptBox.viewport.height - transcriptBox.scrollTop;
+        ui.setHint(below > 0 ? "↓ Scrolled back · PgDn to return to the latest" : null);
+      }
       renderer.requestRender();
     },
     shutdown: () => {
@@ -1278,6 +1335,13 @@ export function createTuiApp(renderer: CliRenderer, options: TuiAppOptions = {})
   };
 
   const reader = new TuiReader(ctx, options.history ?? []);
+  ui.queued = () => reader.queuedCount;
+  ui.onBusy = (busy) => {
+    composerMarker.content = styled([chunk("› ", { fg: busy ? THEME.amber : THEME.accent, bold: true })]);
+    composer.placeholder = busy
+      ? "Type to steer the running task…"
+      : "Message Claude… (/help for commands, @path to attach)";
+  };
 
   const onResize = (): void => {
     ui.refreshChrome();
