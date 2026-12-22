@@ -29,7 +29,7 @@ type ReadResult = { kind: "missing" } | { kind: "skip"; reason: string } | { kin
 /**
  * Read one instructions file. A file inside the workspace is only used when it
  * really lives there: a link pointing outside is skipped, so a repository
- * cannot make codemode send an arbitrary file from your machine to the model.
+ * cannot make freecode send an arbitrary file from your machine to the model.
  */
 async function readInstructionFile(file: string, root: string | null): Promise<ReadResult> {
   let real: string;
@@ -112,10 +112,10 @@ export function describeProject(project: ProjectInstructions): string {
 /** Sent ahead of the next user message when the project instructions changed mid-conversation. */
 export function projectNotice(project: ProjectInstructions | null): string {
   if (project === null) {
-    return "[codemode] The project instructions were removed. Ignore the project instructions from earlier in this conversation.";
+    return "[freecode] The project instructions were removed. Ignore the project instructions from earlier in this conversation.";
   }
   return (
-    "[codemode] The project instructions were updated and now read as follows. They replace the earlier version.\n" +
+    "[freecode] The project instructions were updated and now read as follows. They replace the earlier version.\n" +
     "<project_instructions>\n" +
     project.text +
     "\n" +

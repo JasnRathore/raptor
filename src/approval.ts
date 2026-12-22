@@ -3,7 +3,22 @@ import type { PromptReader } from "./input.js";
 import type { Verdict } from "./rules.js";
 import type { Ui } from "./ui.js";
 
+/** What the user chose to always allow. Saved with the session, so it survives a restart. */
+export interface Grants {
+  allShell: boolean;
+  prefixes: string[];
+  allWrites: boolean;
+}
+
+export function noGrants(): Grants {
+  return { allShell: false, prefixes: [], allWrites: false };
+}
+
 export interface ShellApprovalOptions {
+  /** Shared, mutable: replaced contents when another session is resumed. */
+  grants?: Grants;
+  /** Called after the user adds a grant. */
+  onGrant?: () => void;
   /** Allow every command without asking (`--yes`, or permission mode auto). A function is checked on every command. */
   autoApprove: boolean | (() => boolean);
   /** The user's rules for a command: allow skips the prompt, ask forces it in every mode, deny refuses. */
@@ -67,8 +82,7 @@ export function commandMatchesPrefix(command: string, prefix: string): boolean {
 export function createShellApprover(opts: ShellApprovalOptions): ShellApprover {
   const { ui } = opts;
   const c = ui.c;
-  let sessionAllowAll = false;
-  const allowedPrefixes: string[] = [];
+  const grants = opts.grants ?? noGrants();
 
   const denyNonInteractive = (command: string, forcedBy: string | null): false => {
     ui.printWarning(
@@ -88,8 +102,8 @@ export function createShellApprover(opts: ShellApprovalOptions): ShellApprover {
     if (verdict?.action === "allow") return true;
     const forced = verdict?.action === "ask";
     const auto = typeof opts.autoApprove === "function" ? opts.autoApprove() : opts.autoApprove;
-    if (!forced && (auto || sessionAllowAll)) return true;
-    if (!forced && allowedPrefixes.some((prefix) => commandMatchesPrefix(command, prefix))) return true;
+    if (!forced && (auto || grants.allShell)) return true;
+    if (!forced && grants.prefixes.some((prefix) => commandMatchesPrefix(command, prefix))) return true;
     const reader = opts.reader;
     if (reader === null) return denyNonInteractive(command, forced && verdict !== null ? verdict.rule.text : null);
     if (signal?.aborted) return false;
@@ -124,16 +138,18 @@ export function createShellApprover(opts: ShellApprovalOptions): ShellApprover {
         if (reason !== null) return reason;
         if (choice === "a" || choice === "always") {
           if (prefix.length > 0) {
-            if (!allowedPrefixes.includes(prefix)) allowedPrefixes.push(prefix);
+            if (!grants.prefixes.includes(prefix)) grants.prefixes.push(prefix);
             ui.printInfo(`  Commands starting with "${prefix}" will be allowed without asking for the rest of this session.`);
           } else {
-            sessionAllowAll = true;
+            grants.allShell = true;
             ui.printInfo("  Shell commands will be allowed without asking for the rest of this session.");
           }
+          opts.onGrant?.();
           return true;
         }
         if (choice === "s" || choice === "session") {
-          sessionAllowAll = true;
+          grants.allShell = true;
+          opts.onGrant?.();
           ui.printInfo("  All shell commands will be allowed without asking for the rest of this session.");
           return true;
         }
@@ -180,6 +196,8 @@ export interface WriteRequest {
 export type WriteApprover = (request: WriteRequest) => Promise<ApprovalDecision>;
 
 export interface WriteApprovalOptions {
+  grants?: Grants;
+  onGrant?: () => void;
   /** The reader to ask on, or null when running non-interactively (deny). */
   reader: PromptReader | null;
   ui: Ui;
@@ -197,10 +215,10 @@ export interface WriteApprovalOptions {
 export function createWriteApprover(opts: WriteApprovalOptions): WriteApprover {
   const { ui } = opts;
   const c = ui.c;
-  let allowAll = false;
+  const grants = opts.grants ?? noGrants();
 
   const approveNow = async (request: WriteRequest, signal: AbortSignal | undefined): Promise<ApprovalDecision> => {
-    if (allowAll && request.forced !== true) return true;
+    if (grants.allWrites && request.forced !== true) return true;
     const reader = opts.reader;
     if (reader === null) {
       ui.printWarning(
@@ -235,7 +253,8 @@ export function createWriteApprover(opts: WriteApprovalOptions): WriteApprover {
         const reason = denialReason(outcome.answer);
         if (reason !== null) return reason;
         if (request.forced !== true && (choice === "a" || choice === "all" || choice === "always")) {
-          allowAll = true;
+          grants.allWrites = true;
+          opts.onGrant?.();
           ui.printInfo("  File changes will be applied without asking for the rest of this session.");
           return true;
         }

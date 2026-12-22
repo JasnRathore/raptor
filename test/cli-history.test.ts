@@ -48,3 +48,12 @@ test("replay strips control sequences, collapses attachments and limits old mess
   assert.ok(out.includes("1 earlier message not shown") && !out.includes("old one"));
   assert.ok(out.includes("abc") && !/[\u001b\u0007\u0008\r]/.test(out));
 });
+
+test("replay keeps early messages but only the newest tool detail", () => {
+  let log = row({ type: "user", text: "early question" });
+  for (let i = 0; i < 100; i++) log += row({ type: "tool", ok: true, text: "read file-" + i + ".ts" });
+  const out = replay(parseSession(log).history);
+  assert.ok(out.includes("early question"));
+  assert.ok(out.includes("file-99.ts") && out.includes("file-70.ts") && !out.includes("file-69.ts"));
+  assert.ok(out.includes("tool output of 70 earlier steps not shown"));
+});

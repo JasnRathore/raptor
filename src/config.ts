@@ -4,7 +4,7 @@ import path from "node:path";
 import { normalizeCookieInput, parseCookieHeader, sessionKeyOf } from "./claude-web.js";
 
 export interface StoredConfig {
-  /** Saved claude.ai `sessionKey` cookie value (the shape codemode writes). */
+  /** Saved claude.ai `sessionKey` cookie value (the shape freecode writes). */
   sessionKey?: string;
   /** Alternative: a full Cookie header. */
   cookie?: string;
@@ -50,7 +50,7 @@ function mergeCookie(jar: Map<string, string>, raw: string): void {
   for (const [name, value] of parseCookieHeader(normalizeCookieInput(raw))) jar.set(name, value);
 }
 
-/** Where codemode keeps its config. `CODEMODE_HOME` overrides `~/.codemode`. */
+/** Where freecode keeps its config. `CODEMODE_HOME` overrides `~/.codemode`. */
 export function getConfigPaths(env: NodeJS.ProcessEnv = process.env): ConfigPaths {
   const override = env.CODEMODE_HOME?.trim();
   const home = override && override.length > 0 ? path.resolve(override) : path.join(os.homedir(), ".codemode");

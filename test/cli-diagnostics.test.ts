@@ -62,7 +62,7 @@ describe("diagnostics.run namespace (fake claude.ai web API)", () => {
 
   before(async () => {
     assert.ok(existsSync(cliPath), "run npm run build first (npm test does)");
-    tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "codemode-cli-diagnostics-"));
+    tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "freecode-cli-diagnostics-"));
   });
   after(async () => {
     await fsp.rm(tmpRoot, { recursive: true, force: true });

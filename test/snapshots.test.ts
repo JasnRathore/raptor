@@ -13,7 +13,7 @@ describe("SnapshotStore (/undo, /redo)", () => {
   let base: string;
   let n = 0;
   before(async () => {
-    base = await fsp.mkdtemp(path.join(os.tmpdir(), "codemode-snap-"));
+    base = await fsp.mkdtemp(path.join(os.tmpdir(), "freecode-snap-"));
   });
   after(async () => {
     await fsp.rm(base, { recursive: true, force: true });

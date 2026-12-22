@@ -63,7 +63,7 @@ describe("custom slash commands and @file mentions (fake claude.ai web API)", ()
 
   before(async () => {
     assert.ok(existsSync(cliPath), "run npm run build first (npm test does)");
-    tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "codemode-cli-commands-"));
+    tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "freecode-cli-commands-"));
   });
   after(async () => {
     await fsp.rm(tmpRoot, { recursive: true, force: true });

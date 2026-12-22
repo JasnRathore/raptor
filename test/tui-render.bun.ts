@@ -93,7 +93,7 @@ test("renders header, transcript, spinner and typed status", async () => {
     app.ui.printExec("const x = 1;");
     app.ui.printExecResult({ isError: false, hasOutput: true, output: "ok", logs: [], durationMs: 12 });
     frame = await h.frame();
-    assert.match(frame, /⏺ exec/);
+    assert.match(frame, /▸ exec/);
     assert.match(frame, /✓/);
 
     app.ui.startSpinner("Claude is thinking", { hintDelaySeconds: 0 });
@@ -502,6 +502,7 @@ test("streamed Markdown is formatted and edit diffs are shown", async () => {
     app.ui.writeText("ing\n\nSome **bold** text\n");
     app.ui.ensureNewline();
     app.ui.printToolTrace({ ok: true, text: "edit a.ts +1 −1", diff: ["-old", "+new"] });
+    h.setup.mockInput.pressKey("o", { ctrl: true });
     const frame = await h.frame();
     assert.match(frame, /Heading/);
     assert.match(frame, /Some bold text/);
@@ -558,6 +559,29 @@ test("an arrow-key list opens, moves, chooses and cancels", async () => {
     await setup.mockInput.typeText("typed");
     setup.mockInput.pressEnter();
     assert.equal(await main, "typed");
+  } finally {
+    await h.close();
+  }
+});
+
+test("tool calls and output are collapsed until Ctrl+O", async () => {
+  const h = await makeHarness();
+  try {
+    const { app, setup } = h;
+    app.ui.printExec("const secretScript = 1;");
+    app.ui.printToolTrace({ ok: true, text: "read a.ts" });
+    app.ui.printToolTrace({ ok: true, text: "edit b.ts", diff: ["+added line"] });
+    app.ui.printExecResult({ output: "script output", hasOutput: true, isError: false, logs: [], durationMs: 5 });
+    let frame = await h.frame();
+    assert.ok(frame.includes("▸ exec · 2 calls"), frame);
+    for (const hidden of ["secretScript", "read a.ts", "added line", "script output"]) assert.ok(!frame.includes(hidden), hidden);
+
+    setup.mockInput.pressKey("o", { ctrl: true });
+    frame = await h.frame();
+    for (const part of ["▾ exec", "secretScript", "read a.ts", "added line", "script output"]) assert.ok(frame.includes(part), part);
+
+    setup.mockInput.pressKey("o", { ctrl: true });
+    assert.ok(!(await h.frame()).includes("secretScript"));
   } finally {
     await h.close();
   }

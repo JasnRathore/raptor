@@ -13,7 +13,7 @@ import {
 import type { ToolSpec } from "../src/tools/types.js";
 
 const gitAvailable = spawnSync("git", ["--version"], { encoding: "utf8" }).status === 0;
-const missingConfig = path.join(os.tmpdir(), "codemode-test-no-gitconfig");
+const missingConfig = path.join(os.tmpdir(), "freecode-test-no-gitconfig");
 
 function testGitEnv(): NodeJS.ProcessEnv {
   return {
@@ -107,7 +107,7 @@ describe("git tools", () => {
 
   before(async () => {
     if (!gitAvailable) return;
-    base = await fsp.mkdtemp(path.join(os.tmpdir(), "codemode-git-"));
+    base = await fsp.mkdtemp(path.join(os.tmpdir(), "freecode-git-"));
   });
   after(async () => {
     if (base !== undefined) await fsp.rm(base, { recursive: true, force: true });

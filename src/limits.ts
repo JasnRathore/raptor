@@ -1,6 +1,6 @@
 import { ClaudeWebError, type WebUsage } from "./claude-web.js";
 
-/** Longest wait for a usage limit that codemode sits out by itself; longer resets are only reported. */
+/** Longest wait for a usage limit that freecode sits out by itself; longer resets are only reported. */
 export const MAX_LIMIT_WAIT_MS = 6 * 60 * 60 * 1000;
 
 /**

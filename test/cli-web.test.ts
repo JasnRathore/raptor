@@ -65,7 +65,7 @@ describe("web namespace (local HTTP server + fake claude.ai web API)", () => {
 
   before(async () => {
     assert.ok(existsSync(cliPath), "run npm run build first (npm test does)");
-    tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "codemode-cli-web-"));
+    tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "freecode-cli-web-"));
     pageServer = http.createServer((req, res) => {
       if (req.url === "/page") {
         res.writeHead(200, { "content-type": "text/html" });

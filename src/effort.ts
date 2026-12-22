@@ -33,5 +33,5 @@ export function effortNote(level: EffortLevel): string {
 
 /** Sent ahead of the next user message when the level changes mid-conversation. */
 export function effortNotice(level: EffortLevel): string {
-  return "[codemode] Effort changed to " + level + ". " + GUIDANCE[level];
+  return "[freecode] Effort changed to " + level + ". " + GUIDANCE[level];
 }

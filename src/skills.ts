@@ -38,7 +38,7 @@ export async function loadSkills(
   const warnings: string[] = [];
   const realRoot = await fsp.realpath(workspaceRoot).catch(() => workspaceRoot);
   const sources = [
-    // Claude Code's global skills; codemode's own (next) replace them by name.
+    // Claude Code's global skills; freecode's own (next) replace them by name.
     { dir: path.join(userHome, ".claude", "skills"), root: null },
     { dir: path.join(home, "skills"), root: null },
     { dir: path.join(workspaceRoot, ".claude", "skills"), root: realRoot },

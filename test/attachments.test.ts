@@ -86,7 +86,7 @@ describe("prepareAttachments", () => {
   let root: string;
 
   before(async () => {
-    root = await fsp.mkdtemp(path.join(os.tmpdir(), "codemode-attachments-"));
+    root = await fsp.mkdtemp(path.join(os.tmpdir(), "freecode-attachments-"));
   });
   after(async () => {
     await fsp.rm(root, { recursive: true, force: true });

@@ -10,7 +10,8 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { Command, InvalidArgumentError } from "commander";
 import { runTurn, type CompletionRequest, type TurnSummary, type TurnUi } from "./agent.js";
-import { createShellApprover, createWriteApprover } from "./approval.js";
+import { createShellApprover, createWriteApprover, noGrants } from "./approval.js";
+import { notifyOnPrompts } from "./notify.js";
 import { createUserAsker } from "./ask.js";
 import { ToolError } from "./tools/types.js";
 import type { RunSubagent, SubagentRequest, SubagentResult } from "./tools/agent.js";
@@ -362,7 +363,7 @@ async function showWorkspaceDiff(ui: Ui, workspaceRoot: string): Promise<void> {
   }
   if (inside.code !== 0 || inside.stdout.trim() !== "true") {
     ui.printInfo(
-      "This workspace is not a git repository, so there is no history to diff against.\nRun `git init` and commit before letting codemode edit files to get /diff and easy undo.",
+      "This workspace is not a git repository, so there is no history to diff against.\nRun `git init` and commit before letting freecode edit files to get /diff and easy undo.",
     );
     return;
   }
@@ -408,7 +409,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
     promptText = (await readAllStdin()).trim();
     if (promptText.length === 0) {
       ui.printError(
-        "No prompt given. Pass a prompt, pipe one on stdin, or run codemode in a terminal for an interactive session.",
+        "No prompt given. Pass a prompt, pipe one on stdin, or run freecode in a terminal for an interactive session.",
       );
       return 1;
     }
@@ -434,7 +435,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
           verbose: opts.verbose,
           quiet: opts.quiet,
           color: opts.color === false ? false : undefined,
-          title: "codemode",
+          title: "freecode",
         });
         ui = tuiApp.ui;
         reader = tuiApp.reader;
@@ -444,6 +445,8 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       }
     }
     if (reader === null) reader = new LineReader({ output: process.stderr, history });
+    // Only at a real terminal; CODEMODE_NOTIFY=off silences it.
+    if (stdinIsTty && process.env.CODEMODE_NOTIFY !== "off") notifyOnPrompts(reader);
   }
   let temporaryReader = false;
   let saveChain: Promise<void> = Promise.resolve();
@@ -608,7 +611,13 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
     /** Files queued for the next user message (--attach, /attach); consumed by sendPreparedMessage. */
     let queuedAttachments: string[] = [...(opts.attach ?? [])];
 
+    const grants = noGrants();
+    const startMode = mode;
+    const modeFromFlags = opts.mode !== undefined || opts.yes === true;
+    let savePermissions = (): void => {};
     const approver = createShellApprover({
+      grants,
+      onGrant: () => savePermissions(),
       autoApprove: () => mode === "auto",
       shellVerdict: (command) => evaluateShell(rules, command),
       reader,
@@ -626,6 +635,8 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
     });
 
     const writeApprover = createWriteApprover({
+      grants,
+      onGrant: () => savePermissions(),
       reader,
       ui,
       getSignal,
@@ -664,7 +675,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         if (nsName !== "agent") subagentTools[nsName] = fns;
       }
       const notes: string[] = [
-        "You are a sub-agent spawned by another codemode agent for one self-contained task. You have the same tools except tools.agent. When the task is done, finish with a concise plain-text report and no exec block: it is returned to the parent agent, not shown directly to the user.",
+        "You are a sub-agent spawned by another freecode agent for one self-contained task. You have the same tools except tools.agent. When the task is done, finish with a concise plain-text report and no exec block: it is returned to the parent agent, not shown directly to the user.",
       ];
       if (mode !== "edit") notes.push(describeMode(mode));
       if (effort !== "medium") notes.push(effortNote(effort));
@@ -971,7 +982,14 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
     const sessionLog = (event: SessionEvent): void => {
       writer?.append(event);
     };
+    /** True once the active session has a file, so changing a setting never creates an empty one. */
+    let sessionOnDisk = false;
+    savePermissions = (): void => {
+      sessionLog({ type: "permissions", mode, ...grants, prefixes: [...grants.prefixes] });
+    };
     const saveState = (): void => {
+      sessionOnDisk = true;
+      if (mode !== startMode || grants.allShell || grants.allWrites || grants.prefixes.length > 0) savePermissions();
       sessionLog({
         type: "state",
         conversationId,
@@ -1027,6 +1045,16 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         activeModel = state.model;
       }
       writer = sessions !== null ? sessions.open(loaded.id) : null;
+      sessionOnDisk = true;
+      // Each session has its own approvals, and they only apply in the workspace where they were given.
+      const here = loaded.parsed.header !== null && sameWorkspace(loaded.parsed.header.workspace, workspaceRoot);
+      const saved = here ? loaded.parsed.permissions : undefined;
+      Object.assign(grants, noGrants(), saved ? { allShell: saved.allShell, allWrites: saved.allWrites, prefixes: [...saved.prefixes] } : {});
+      // --mode and --yes win over the saved mode when resuming at startup.
+      if (!(restoreModel && modeFromFlags)) {
+        mode = parseMode(saved?.mode ?? "") ?? startMode;
+        ui.updateChrome({ mode, autoApprove: mode === "auto" });
+      }
       if (interactive) ui.printHistory(loaded.parsed.history);
       const header = loaded.parsed.header;
       if (header !== null && !sameWorkspace(header.workspace, workspaceRoot)) {
@@ -1998,6 +2026,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         return;
       }
       mode = next;
+      if (sessionOnDisk) savePermissions();
       ui.updateChrome({ mode: next, autoApprove: next === "auto" });
       ui.printInfo("Permission mode: " + next + ". " + modeRule(next), { force: true });
     };
@@ -2491,7 +2520,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       await deleteRunConversation(conversationId, "current");
       if (writer !== null) {
         await writer.flush();
-        if (writer.wrote) ui.printInfo("Session " + writer.id + " saved. Resume it with: codemode --resume " + writer.id);
+        if (writer.wrote) ui.printInfo("Session " + writer.id + " saved. Resume it with: freecode --resume " + writer.id);
         if (writer.failed) ui.printWarning("Could not write the session transcript (is " + paths.home + " writable?).");
       }
     }
@@ -2520,7 +2549,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
 
 async function main(argv: string[]): Promise<void> {
   const program = new Command()
-    .name("codemode")
+    .name("freecode")
     .description(
       "Code Mode coding agent for Claude via your own claude.ai account (free tier works): one `exec` tool, typed TypeScript tools, your local workspace.",
     )
@@ -2616,7 +2645,7 @@ async function main(argv: string[]): Promise<void> {
           return;
         }
         if (outcome.kind === "fallback") {
-          process.stderr.write("codemode: --tui unavailable: " + outcome.reason + ". " + outcome.hint + "\n");
+          process.stderr.write("freecode: --tui unavailable: " + outcome.reason + ". " + outcome.hint + "\n");
           options.tui = false;
         }
       }

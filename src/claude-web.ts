@@ -1053,13 +1053,13 @@ export class ClaudeWebClient {
 export function noCredentialsMessage(configFile: string): string {
   return `No claude.ai session was found.
 
-codemode signs in with your own claude.ai account's session cookie (a free account works). To provide one:
+freecode signs in with your own claude.ai account's session cookie (a free account works). To provide one:
 
   1. Open https://claude.ai in your browser and sign in.
   2. Open DevTools (F12) → Application → Storage → Cookies → https://claude.ai
   3. Copy the value of the \`sessionKey\` cookie (starts with sk-ant-sid01-…).
 
-Then run codemode in a terminal and paste it when asked, or set one of these:
+Then run freecode in a terminal and paste it when asked, or set one of these:
 
   PowerShell:  $env:CLAUDE_SESSION_KEY = "sk-ant-sid01-..."
   bash / zsh:   export CLAUDE_SESSION_KEY=sk-ant-sid01-...
@@ -1074,9 +1074,9 @@ export function describeWebError(err: unknown, opts: { models?: WebModel[] } = {
       case "aborted":
         return "Interrupted.";
       case "auth":
-        return `${err.message}\nYour claude.ai sessionKey is probably missing or expired. Open https://claude.ai, sign in, copy a fresh sessionKey from DevTools → Application → Cookies → https://claude.ai and paste it when codemode asks (or update CLAUDE_SESSION_KEY).`;
+        return `${err.message}\nYour claude.ai sessionKey is probably missing or expired. Open https://claude.ai, sign in, copy a fresh sessionKey from DevTools → Application → Cookies → https://claude.ai and paste it when freecode asks (or update CLAUDE_SESSION_KEY).`;
       case "rate_limit":
-        return `${err.message}\nFree claude.ai accounts have a rolling usage limit. Wait for it to reset and try again — /usage shows what codemode knows about your limit.`;
+        return `${err.message}\nFree claude.ai accounts have a rolling usage limit. Wait for it to reset and try again — /usage shows what freecode knows about your limit.`;
       case "model_unavailable": {
         const list = opts.models && opts.models.length > 0 ? `\nAvailable on your plan: ${opts.models.map((m) => m.id).join(", ")}` : "";
         return `That model is not available on your claude.ai plan.${list}${err.message ? `\n(${err.message})` : ""}`;

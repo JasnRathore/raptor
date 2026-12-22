@@ -71,7 +71,7 @@ describe("permission rules (fake claude.ai web API)", () => {
 
   before(async () => {
     assert.ok(existsSync(cliPath), "run npm run build first (npm test does)");
-    tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "codemode-cli-rules-"));
+    tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "freecode-cli-rules-"));
   });
   after(async () => {
     await fsp.rm(tmpRoot, { recursive: true, force: true });

@@ -46,7 +46,7 @@ describe("StreamRecorder", () => {
   });
 
   it("records a real client stream and the file replays to the same reply", async () => {
-    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "codemode-rec-"));
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "freecode-rec-"));
     dirs.push(dir);
     const out = path.join(dir, "streams");
 
@@ -88,7 +88,7 @@ describe("StreamRecorder", () => {
   });
 
   it("writes nothing for a stream with no events and numbers files per request", async () => {
-    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "codemode-rec-"));
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "freecode-rec-"));
     dirs.push(dir);
     const recorder = new StreamRecorder(path.join(dir, "s"));
     assert.equal(await recorder.begin().end(), null);

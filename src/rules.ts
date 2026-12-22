@@ -98,7 +98,7 @@ export function parseRuleLists(
       }
       if (source === "project" && action === "allow") {
         warnings.push(
-          "Ignored allow rule " + JSON.stringify(entry) + " in " + label + ": allow rules are only read from your global " + RULES_FILE_NAME + " in the codemode folder, never from a repository.",
+          "Ignored allow rule " + JSON.stringify(entry) + " in " + label + ": allow rules are only read from your global " + RULES_FILE_NAME + " in the freecode folder, never from a repository.",
         );
         continue;
       }

@@ -24,7 +24,7 @@ describe("fs tools", () => {
   let grep: ToolSpec;
 
   before(async () => {
-    const base = await fsp.mkdtemp(path.join(os.tmpdir(), "codemode-fs-"));
+    const base = await fsp.mkdtemp(path.join(os.tmpdir(), "freecode-fs-"));
     root = path.join(base, "workspace");
     outside = path.join(base, "outside.txt");
     await fsp.mkdir(root, { recursive: true });

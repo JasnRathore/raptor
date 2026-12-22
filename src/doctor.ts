@@ -35,7 +35,7 @@ export const KNOWN_EVENT_TYPES: ReadonlySet<string> = new Set([
   "completion",
 ]);
 
-const PING_PROMPT = "This is a connectivity check from codemode. Reply with exactly one word: pong";
+const PING_PROMPT = "This is a connectivity check from freecode. Reply with exactly one word: pong";
 
 export function eventType(eventName: string, data: string): string {
   try {
@@ -73,11 +73,11 @@ export async function runDoctor(opts: DoctorOptions): Promise<DoctorCheck[]> {
   const nodeVersion = opts.nodeVersion ?? process.versions.node;
   const major = Number(nodeVersion.split(".")[0]);
   if (Number.isFinite(major) && major >= 20) add("node", "ok", "Node " + nodeVersion);
-  else add("node", "fail", "Node " + nodeVersion + " is too old; codemode needs Node 20 or newer");
+  else add("node", "fail", "Node " + nodeVersion + " is too old; freecode needs Node 20 or newer");
 
   const client = opts.client;
   if (opts.credentialSource === null || client === null) {
-    add("credentials", "fail", 'no sessionKey found. Set CLAUDE_SESSION_KEY, or run "codemode" once to sign in');
+    add("credentials", "fail", 'no sessionKey found. Set CLAUDE_SESSION_KEY, or run "freecode" once to sign in');
     for (const name of ["account", "models", "stream"]) add(name, "skip", "needs credentials");
     return checks;
   }
@@ -100,7 +100,7 @@ export async function runDoctor(opts: DoctorOptions): Promise<DoctorCheck[]> {
   const picked = pickDefaultModel(account.models);
   const model = picked ?? DEFAULT_MODEL;
   if (picked === undefined) {
-    add("models", "warn", "the account lists no usable Sonnet model; codemode will fall back to " + DEFAULT_MODEL);
+    add("models", "warn", "the account lists no usable Sonnet model; freecode will fall back to " + DEFAULT_MODEL);
   } else {
     add("models", "ok", "default model " + picked + " (" + account.models.length + " listed for this plan)");
   }
@@ -109,7 +109,7 @@ export async function runDoctor(opts: DoctorOptions): Promise<DoctorCheck[]> {
     add(
       "stream",
       "skip",
-      'not tested. Run "codemode doctor --ping" to send one short message (it uses a little of your usage limit and the test chat is deleted afterwards)',
+      'not tested. Run "freecode doctor --ping" to send one short message (it uses a little of your usage limit and the test chat is deleted afterwards)',
     );
     return checks;
   }
@@ -147,7 +147,7 @@ export async function runDoctor(opts: DoctorOptions): Promise<DoctorCheck[]> {
     if (result.messageUuid !== null && result.messageUuid.length > 0) {
       add("threading", "ok", "the stream reports the assistant message id");
     } else {
-      add("threading", "warn", "no message id in the stream; codemode will have to look it up after every reply");
+      add("threading", "warn", "no message id in the stream; freecode will have to look it up after every reply");
     }
     if (result.stopReason === "end_turn") add("stop reason", "ok", "end_turn");
     else add("stop reason", "warn", "got " + JSON.stringify(result.stopReason) + " instead of end_turn");
@@ -164,7 +164,7 @@ export async function runDoctor(opts: DoctorOptions): Promise<DoctorCheck[]> {
         "unrecognised events: " + [...unknown].join(", ") + '. claude.ai may have changed; run with --record and compare the stream',
       );
     } else if (reply.length > 0) {
-      add("event types", "ok", "all events are ones codemode understands");
+      add("event types", "ok", "all events are ones freecode understands");
     }
   } catch (err) {
     add("stream", "fail", describeWebError(err));
@@ -204,10 +204,10 @@ export function formatDoctor(checks: DoctorCheck[]): string {
       : warns > 0
         ? paint.yellow("Works, with " + warns + " warning" + (warns === 1 ? "" : "s") + ".")
         : paint.green("All checks passed.");
-  return [paint.bold("codemode doctor"), "", ...lines, "", summary].join("\n") + "\n";
+  return [paint.bold("freecode doctor"), "", ...lines, "", summary].join("\n") + "\n";
 }
 
-/** Entry point for the "codemode doctor" subcommand. Returns the process exit code. */
+/** Entry point for the "freecode doctor" subcommand. Returns the process exit code. */
 export async function runDoctorCommand(ping: boolean, env: NodeJS.ProcessEnv = process.env): Promise<number> {
   const paths = getConfigPaths(env);
   const stored = await loadConfig(paths);

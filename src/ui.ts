@@ -10,6 +10,8 @@ import type { ToolTrace } from "./trace.js";
 
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const SPINNER_INTERVAL_MS = 90;
+/** Scripts, tool lines and results shown again when a session is resumed (newest first to be kept). */
+const MAX_REPLAYED_DETAILS = 30;
 const EXEC_PREVIEW_LINES = 20;
 const ERROR_PREVIEW_LINES = 8;
 const RESULT_PREVIEW_CHARS = 110;
@@ -120,6 +122,8 @@ export class Ui {
   readonly tty: boolean;
   verbose: boolean;
   quiet: boolean;
+  /** How many tool-detail items a resumed session shows again; older ones are only counted. */
+  protected maxReplayedDetails = MAX_REPLAYED_DETAILS;
 
   private spinnerTimer: ReturnType<typeof setInterval> | undefined;
   private spinnerFrame = 0;
@@ -343,7 +347,7 @@ export class Ui {
     const { c } = this;
     const endpoint = info.customEndpoint ? " (custom endpoint)" : "";
     this.status();
-    this.status(`  ${c.bold(c.cyan("codemode"))} ${c.dim("·")} ${c.bold(info.model)} ${c.dim(`· claude.ai${endpoint}`)}`);
+    this.status(`  ${c.bold(c.cyan("freecode"))} ${c.dim("·")} ${c.bold(info.model)} ${c.dim(`· claude.ai${endpoint}`)}`);
     const accountParts: string[] = [];
     if (info.email !== undefined && info.email.length > 0) accountParts.push(info.email);
     if (info.plan !== undefined && info.plan.length > 0) accountParts.push(`${formatPlanLabel(info.plan)} plan`);
@@ -501,7 +505,16 @@ export class Ui {
     const from = skipped > 0 ? (starts[skipped] as number) : 0;
     this.status();
     if (skipped > 0) this.status(this.c.dim(`… ${skipped} earlier message${skipped === 1 ? "" : "s"} not shown`));
-    for (const item of items.slice(from)) {
+    // Tool detail is by far the bulkiest part, and the TUI keeps a limited number of
+    // entries: replay it only for the newest steps so earlier messages stay on screen.
+    const shown = items.slice(from);
+    const isDetail = (item: HistoryItem) => item.kind === "exec" || item.kind === "tool" || item.kind === "result";
+    const details = shown.flatMap((item, i) => (isDetail(item) ? [i] : []));
+    const hidden = Math.max(0, details.length - this.maxReplayedDetails);
+    const detailFrom = hidden > 0 ? (details[hidden] as number) : 0;
+    if (hidden > 0) this.status(this.c.dim(`… tool output of ${hidden} earlier step${hidden === 1 ? "" : "s"} not shown`));
+    for (const [i, item] of shown.entries()) {
+      if (i < detailFrom && isDetail(item)) continue;
       switch (item.kind) {
         case "user":
           this.status();

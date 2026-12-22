@@ -63,7 +63,7 @@ describe("--stop-at-exec (fake claude.ai web API)", () => {
 
   before(async () => {
     assert.ok(existsSync(cliPath), "run npm run build first (npm test does)");
-    tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "codemode-cli-stopat-"));
+    tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "freecode-cli-stopat-"));
   });
   after(async () => {
     await fsp.rm(tmpRoot, { recursive: true, force: true });

@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import type { Grants } from "./approval.js";
 import { promises as fsp } from "node:fs";
 import path from "node:path";
 import type { ConversationExchange, ExecOutcome } from "./prompt.js";
@@ -43,6 +44,8 @@ export type SessionEvent =
   /** The one-line trace of a host tool call, as it was shown. */
   | { type: "tool"; ok: boolean; text: string; diff?: string[] }
   | { type: "new" }
+  /** The user's standing approvals and chosen mode; the latest one wins. */
+  | ({ type: "permissions"; mode: string } & Grants)
   /** /rewind: the last `dropped` exchanges no longer belong to the conversation. */
   | { type: "rewind"; dropped: number }
   | { type: "compact"; summaryChars: number }
@@ -64,6 +67,7 @@ export type HistoryItem =
   | { kind: "break"; reason: "new" | "compact" | "rewind" };
 
 export interface ParsedSession {
+  permissions?: Grants & { mode: string };
   /** Everything recorded, across /new and /compact. */
   history: HistoryItem[];
   header: SessionHeader | null;
@@ -164,6 +168,7 @@ export function parseSession(text: string): ParsedSession {
   let exchanges: ConversationExchange[] = [];
   let state: SessionState | null = null;
   let title = "";
+  let permissions: ParsedSession["permissions"];
   let userMessages = 0;
   let updatedAt = "";
   const history: HistoryItem[] = [];
@@ -236,6 +241,14 @@ export function parseSession(text: string): ParsedSession {
           output: str(ev["output"]) ?? "",
         });
         break;
+      case "permissions":
+        permissions = {
+          mode: str(ev["mode"]) ?? "",
+          allShell: ev["allShell"] === true,
+          allWrites: ev["allWrites"] === true,
+          prefixes: Array.isArray(ev["prefixes"]) ? ev["prefixes"].filter((p): p is string => typeof p === "string") : [],
+        };
+        break;
       case "new":
       case "compact":
         history.push({ kind: "break", reason: ev["type"] === "compact" ? "compact" : "new" });
@@ -257,7 +270,7 @@ export function parseSession(text: string): ParsedSession {
     }
   }
   if (updatedAt === "" && header !== null) updatedAt = header.createdAt;
-  return { header, history, exchanges, state, title, userMessages, updatedAt };
+  return { header, history, exchanges, state, title, userMessages, updatedAt, ...(permissions ? { permissions } : {}) };
 }
 
 /**

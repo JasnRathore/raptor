@@ -119,7 +119,7 @@ describe("formatDoctor", () => {
       { name: "node", status: "ok", detail: "Node 22" },
       { name: "stream", status: "warn", detail: "slow", ms: 1200 },
     ]);
-    assert.match(text, /codemode doctor/);
+    assert.match(text, /freecode doctor/);
     assert.match(text, /node\s+Node 22/);
     assert.match(text, /\(1200 ms\)/);
     assert.match(text, /Works, with 1 warning\./);

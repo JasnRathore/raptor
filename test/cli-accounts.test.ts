@@ -73,7 +73,7 @@ let tmpRoot = "";
 const fakes: FakeClaude[] = [];
 
 before(async () => {
-  tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "codemode-accounts-"));
+  tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "freecode-accounts-"));
 });
 
 after(async () => {

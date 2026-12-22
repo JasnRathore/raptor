@@ -98,7 +98,7 @@ const ATTR_UNDERLINE = 8;
 const ATTR_INVERSE = 32;
 const ATTR_STRIKETHROUGH = 128;
 
-const DEFAULT_IDLE_HINT = "Enter send · Tab complete · Shift+Tab mode · Ctrl+P commands";
+const DEFAULT_IDLE_HINT = "Enter send · Tab complete · Shift+Tab mode · Ctrl+O details · Ctrl+P commands";
 
 /** The command palette (Ctrl+P); `key` is the letter that follows Ctrl+X. */
 const PALETTE: ReadonlyArray<{ label: string; command: string; key?: string }> = [
@@ -167,6 +167,17 @@ function runsToStyledText(runs: readonly AnsiRun[]): StyledText {
   return new StyledText(chunks);
 }
 
+/** One exec script with its tool calls and output, shown as a single line until expanded. */
+interface ToolGroup {
+  entry: TextRenderable;
+  lines: string[];
+  calls: number;
+  failed: number;
+  last: string;
+  outcome: string;
+  open: boolean;
+}
+
 /** The scrollable transcript: styled status lines plus one live assistant entry. */
 export class Transcript {
   private readonly entries: Array<TextRenderable | BoxRenderable> = [];
@@ -174,6 +185,10 @@ export class Transcript {
   private streamEntry: TextRenderable | null = null;
   private streamText = "";
   private scrollback = "";
+  private group: ToolGroup | null = null;
+  private readonly groups: ToolGroup[] = [];
+  /** Whether tool blocks are expanded (Ctrl+O, or --verbose). */
+  toolsExpanded = false;
 
   constructor(
     private readonly renderer: CliRenderer,
@@ -210,9 +225,74 @@ export class Transcript {
         this.streamEntry = null;
         this.streamText = "";
       }
+      const at = this.groups.findIndex((g) => g.entry === oldest);
+      if (at >= 0 && this.groups.splice(at, 1)[0] === this.group) this.group = null;
       this.box.remove(oldest);
       oldest.destroyRecursively();
     }
+  }
+
+  /** Start a collapsed block for one exec script. */
+  startToolGroup(): void {
+    this.streamEntry = null;
+    this.streamText = "";
+    const entry = this.addEntry(styled([chunk(" ")]));
+    const group: ToolGroup = { entry, lines: [], calls: 0, failed: 0, last: "", outcome: "", open: this.toolsExpanded };
+    entry.onMouseUp = () => {
+      group.open = !group.open;
+      this.drawGroup(group);
+    };
+    this.group = group;
+    this.groups.push(group);
+    this.drawGroup(group);
+  }
+
+  /** Add detail lines (ANSI) to the current block, starting one if there is none. */
+  addToolDetail(lines: string[], info: { call?: { text: string; ok: boolean }; outcome?: string } = {}): void {
+    if (this.group === null) this.startToolGroup();
+    const group = this.group as ToolGroup;
+    group.lines.push(...lines);
+    if (info.call !== undefined) {
+      group.calls++;
+      if (!info.call.ok) group.failed++;
+      group.last = info.call.text;
+    }
+    if (info.outcome !== undefined) {
+      group.outcome = info.outcome;
+      this.appendScrollback(stripAnsi(this.groupSummary(group)) + "\n");
+      this.group = null;
+    }
+    this.drawGroup(group);
+  }
+
+  /** Expand or collapse every tool block. */
+  toggleTools(): void {
+    this.toolsExpanded = !this.toolsExpanded;
+    for (const group of this.groups) {
+      group.open = this.toolsExpanded;
+      this.drawGroup(group);
+    }
+  }
+
+  private groupSummary(group: ToolGroup): string {
+    const parts = ["exec"];
+    if (group.calls > 0) parts.push(group.calls + (group.calls === 1 ? " call" : " calls"));
+    if (group.failed > 0) parts.push(group.failed + " failed");
+    // While the script runs, name the latest call; afterwards, how it ended.
+    const tail = group.outcome.length > 0 ? group.outcome : group.last;
+    if (tail.length > 0) parts.push(tail);
+    return parts.join(" · ");
+  }
+
+  private drawGroup(group: ToolGroup): void {
+    const summary = truncateText(stripAnsi(this.groupSummary(group)), Math.max(20, this.renderer.width - 10));
+    const color = group.failed > 0 || group.outcome.includes("✗") ? THEME.red : THEME.dim;
+    const chunks = [chunk((group.open ? "▾ " : "▸ ") + summary, { fg: color })];
+    if (group.open && group.lines.length > 0) {
+      chunks.push(chunk("\n"), ...runsToStyledText(parseAnsi(group.lines.join("\n"))).chunks);
+    }
+    group.entry.content = styled(chunks);
+    this.renderer.requestRender();
   }
 
   /** The start screen, shown until the conversation begins. */
@@ -349,6 +429,8 @@ export class TuiUi extends Ui {
   private closed = false;
   private closeFinished = false;
   private closeChunks: string[] = [];
+  /** Set while the lines of a print method are being collected for a tool block. */
+  private captured: string[] | null = null;
   private hint: string | null = null;
   private notice: string | null = null;
   /** How many typed messages are waiting for the running task. */
@@ -382,6 +464,8 @@ export class TuiUi extends Ui {
   constructor(host: TuiUiHost, opts: UiOptions) {
     super({ ...opts, tty: true, color: opts.color ?? true });
     this.host = host;
+    // Collapsed blocks take one entry each, so a resumed session can keep all of its tool detail.
+    this.maxReplayedDetails = Number.POSITIVE_INFINITY;
     this.renderHeader();
     this.updateStatusLine();
   }
@@ -504,15 +588,50 @@ export class TuiUi extends Ui {
       this.writeClosed(text);
       return;
     }
+    if (this.captured !== null) {
+      this.captured.push(text);
+      return;
+    }
     this.host.transcript.addStatusAnsi(text);
     this.host.renderer.requestRender();
+  }
+
+  /** The full (verbose) lines a print method produces, kept for a collapsible block. */
+  private capture(print: () => void): string[] {
+    const lines: string[] = [];
+    const verbose = this.verbose;
+    this.captured = lines;
+    this.verbose = true;
+    try {
+      print();
+    } finally {
+      this.captured = null;
+      this.verbose = verbose;
+    }
+    return lines;
+  }
+
+  override printExec(code: string): void {
+    if (this.closed || this.quiet) return super.printExec(code);
+    this.host.transcript.startToolGroup();
+    // The first captured line is the "exec" title, which the block's own header replaces.
+    this.host.transcript.addToolDetail(this.capture(() => super.printExec(code)).slice(1));
+  }
+
+  override printExecResult(result: Parameters<Ui["printExecResult"]>[0]): void {
+    if (this.closed || this.quiet) return super.printExecResult(result);
+    const lines = this.capture(() => super.printExecResult(result));
+    const outcome = stripAnsi(lines[0] ?? "").replace(/^\s*└\s*/, "");
+    this.host.transcript.addToolDetail(lines, { outcome });
   }
 
   override printToolTrace(trace: Parameters<Ui["printToolTrace"]>[0]): void {
     const verb = /^[a-z]+/.exec(trace.text)?.[0] ?? "";
     const icon = TOOL_ICONS[verb];
-    if (icon === undefined) return super.printToolTrace(trace);
-    super.printToolTrace({ ...trace, text: `${icon} ${trace.text}` });
+    const shown = icon === undefined ? trace : { ...trace, text: `${icon} ${trace.text}` };
+    if (this.closed || this.quiet) return super.printToolTrace(shown);
+    const lines = this.capture(() => super.printToolTrace(shown));
+    this.host.transcript.addToolDetail(lines, { call: { text: trace.text, ok: trace.ok } });
   }
 
   override writeText(delta: string): void {
@@ -993,6 +1112,13 @@ export class TuiReader implements PromptReader {
       return;
     }
 
+    if (ctrl && !meta && !shift && name === "o") {
+      key.preventDefault();
+      key.stopPropagation();
+      this.ctx.transcript.toggleTools();
+      return;
+    }
+
     if (this.leader) {
       this.leader = false;
       this.ctx.ui.setHint(null);
@@ -1303,6 +1429,7 @@ export function createTuiApp(renderer: CliRenderer, options: TuiAppOptions = {})
   renderer.root.add(root);
 
   const transcript = new Transcript(renderer, transcriptBox, options.maxTranscriptEntries ?? MAX_TRANSCRIPT_ENTRIES);
+  transcript.toolsExpanded = options.verbose === true;
   transcript.showHome();
 
   const ui = new TuiUi(
@@ -1510,7 +1637,7 @@ export async function openTuiSession(options: OpenTuiOptions = {}): Promise<TuiA
   try {
     const app = createTuiApp(renderer, options);
     try {
-      renderer.setTerminalTitle(options.title ?? "codemode");
+      renderer.setTerminalTitle(options.title ?? "freecode");
     } catch {
       // Setting the window title is cosmetic.
     }

@@ -9,7 +9,7 @@ import { writeFileAtomic } from "./tools/fsutil.js";
  * Every snapshot is a manifest of the workspace's files (path, size, sha256)
  * pointed at by the age of content-addressed blobs. Snapshots are taken before
  * and after each interactive turn, so /undo steps back one change at a time
- * (whether codemode or you made it) and /redo steps forward again. Nothing
+ * (whether freecode or you made it) and /redo steps forward again. Nothing
  * here touches git; it works the same in any directory.
  */
 

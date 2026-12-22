@@ -1,10 +1,10 @@
 {
-  "name": "codemode-cli",
+  "name": "freecode-cli",
   "version": "0.1.0",
   "description": "A Code Mode coding agent CLI for Claude via your own claude.ai account: one `exec` tool, typed TypeScript tools, local workspace.",
   "type": "module",
   "bin": {
-    "codemode": "dist/cli.js"
+    "freecode": "dist/cli.js"
   },
   "files": [
     "dist"

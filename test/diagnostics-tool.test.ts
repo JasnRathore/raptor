@@ -16,7 +16,7 @@ describe("diagnostics.run", () => {
   let base: string;
 
   before(async () => {
-    base = await fsp.mkdtemp(path.join(os.tmpdir(), "codemode-diagnostics-"));
+    base = await fsp.mkdtemp(path.join(os.tmpdir(), "freecode-diagnostics-"));
   });
   after(async () => {
     await fsp.rm(base, { recursive: true, force: true });

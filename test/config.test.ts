@@ -83,7 +83,7 @@ describe("config file", () => {
   let tmp: string;
 
   before(async () => {
-    tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "codemode-config-"));
+    tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "freecode-config-"));
   });
 
   after(async () => {
@@ -135,7 +135,7 @@ describe("REPL history file", () => {
   let tmp: string;
 
   before(async () => {
-    tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "codemode-history-"));
+    tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "freecode-history-"));
   });
 
   after(async () => {

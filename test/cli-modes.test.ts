@@ -66,7 +66,7 @@ describe("permission modes, models, thinking and effort (fake claude.ai web API)
 
   before(async () => {
     assert.ok(existsSync(cliPath), "run npm run build first (npm test does)");
-    tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "codemode-cli-modes-"));
+    tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "freecode-cli-modes-"));
   });
   after(async () => {
     await fsp.rm(tmpRoot, { recursive: true, force: true });
@@ -144,7 +144,7 @@ describe("permission modes, models, thinking and effort (fake claude.ai web API)
     assert.equal(await exists(path.join(workspace, "out.txt")), false);
     assert.match(completions[0]!.body.prompt as string, /- Permission mode: plan\./, "a new conversation gets the mode in its instructions");
     assert.ok(!(completions[0]!.body.prompt as string).includes("Permission mode changed"));
-    assert.match(completions[2]!.body.prompt as string, /^\[codemode\] Permission mode changed to edit\./);
+    assert.match(completions[2]!.body.prompt as string, /^\[freecode\] Permission mode changed to edit\./);
   });
 
   it("rejects an unknown --mode or --effort before making any request", async () => {
@@ -186,7 +186,7 @@ describe("permission modes, models, thinking and effort (fake claude.ai web API)
     assert.match(cmd.result.stderr, /Effort: medium\./);
     assert.match(cmd.result.stderr, /guidance sent to Claude with your next message/);
     assert.match(cmd.completions[0]!.body.prompt as string, /- Effort: low\. Work quickly/);
-    assert.match(cmd.completions[1]!.body.prompt as string, /^\[codemode\] Effort changed to high\./);
+    assert.match(cmd.completions[1]!.body.prompt as string, /^\[freecode\] Effort changed to high\./);
     assert.ok(!(cmd.completions[2]!.body.prompt as string).includes("Effort changed"));
   });
 
@@ -242,7 +242,7 @@ describe("permission modes, models, thinking and effort (fake claude.ai web API)
       assert.equal(again.code, 0, again.stderr);
       const prompts = fake.completions().map((c) => c.body.prompt as string);
       assert.equal(prompts[1], "second", "same mode: no notice");
-      assert.match(prompts[2]!, /^\[codemode\] Permission mode changed to auto\./);
+      assert.match(prompts[2]!, /^\[freecode\] Permission mode changed to auto\./);
       assert.equal(prompts[3], "fourth", "the notice was delivered once and is remembered");
     } finally {
       await fake.close();

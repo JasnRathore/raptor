@@ -168,7 +168,7 @@ describe("loadRules", () => {
   let base: string;
   let n = 0;
   before(async () => {
-    base = await fsp.mkdtemp(path.join(os.tmpdir(), "codemode-rules-"));
+    base = await fsp.mkdtemp(path.join(os.tmpdir(), "freecode-rules-"));
   });
   after(async () => {
     await fsp.rm(base, { recursive: true, force: true });
@@ -228,7 +228,7 @@ describe("applyPermissions with rules", () => {
   let linkOk = true;
 
   before(async () => {
-    base = await fsp.mkdtemp(path.join(os.tmpdir(), "codemode-rules-perm-"));
+    base = await fsp.mkdtemp(path.join(os.tmpdir(), "freecode-rules-perm-"));
     root = path.join(base, "ws");
     await fsp.mkdir(root, { recursive: true });
     await fsp.writeFile(path.join(root, ".env"), "SECRET=1", "utf8");

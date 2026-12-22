@@ -82,7 +82,7 @@ describe("--delete-conversations (fake claude.ai web API)", () => {
 
   before(async () => {
     assert.ok(existsSync(cliPath), "run npm run build first (npm test does)");
-    tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "codemode-cli-delete-"));
+    tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "freecode-cli-delete-"));
   });
   after(async () => {
     await fsp.rm(tmpRoot, { recursive: true, force: true });
@@ -236,7 +236,7 @@ describe("--delete-conversations (fake claude.ai web API)", () => {
     try {
       const first = await runCli(["first task"], workspace, fake, home);
       assert.equal(first.code, 0, first.stderr);
-      const idMatch = /Session (\S+) saved\. Resume it with: codemode --resume \1/.exec(first.stderr);
+      const idMatch = /Session (\S+) saved\. Resume it with: freecode --resume \1/.exec(first.stderr);
       assert.ok(idMatch !== null, first.stderr);
       const sessionId = idMatch[1]!;
       assert.equal(fake.requests.filter((r) => r.method === "DELETE").length, 0);

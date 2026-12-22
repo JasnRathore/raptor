@@ -9,7 +9,7 @@ describe("expandFileMentions", () => {
   let base: string;
   let n = 0;
   before(async () => {
-    base = await fsp.mkdtemp(path.join(os.tmpdir(), "codemode-mentions-"));
+    base = await fsp.mkdtemp(path.join(os.tmpdir(), "freecode-mentions-"));
   });
   after(async () => {
     await fsp.rm(base, { recursive: true, force: true });

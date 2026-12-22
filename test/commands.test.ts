@@ -104,7 +104,7 @@ describe("loadCustomCommands", () => {
   let base: string;
   let n = 0;
   before(async () => {
-    base = await fsp.mkdtemp(path.join(os.tmpdir(), "codemode-commands-"));
+    base = await fsp.mkdtemp(path.join(os.tmpdir(), "freecode-commands-"));
   });
   after(async () => {
     await fsp.rm(base, { recursive: true, force: true });
