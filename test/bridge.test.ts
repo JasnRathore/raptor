@@ -271,6 +271,63 @@ describe("desktop bridge", () => {
     }
   });
 
+  it("switches accounts manually in bridge mode without printing a switch message", async () => {
+    const bridge = await startBridge([], {
+      sessionKeys: ["sk-ant-sid01-test", "sk-ant-sid01-second"],
+      accounts: { second: "sk-ant-sid01-second" },
+    });
+    try {
+      await bridge.next("idle");
+      await bridge.next("catalog");
+      const from = bridge.events.length;
+      bridge.send({ type: "submit", text: "/account use second", silent: true });
+      await bridge.next("idle");
+      const updated = await bridge.next("catalog");
+      assert.equal(updated.account, "second");
+      assert.equal(updated.usage, null);
+      const notes = bridge.events
+        .slice(from)
+        .filter((event) => event.type === "note" && event.level !== "plain");
+      assert.deepEqual(notes, [], "no Switched to notice in the timeline");
+    } finally {
+      await bridge.stop();
+    }
+  });
+
+  it("reports kept exec results only once after rate limits exhaust all accounts", async () => {
+    const limited: FakeTurn = {
+      httpError: { status: 429, body: { error: { type: "rate_limit_error", message: "Limit reached" } } },
+    };
+    const bridge = await startBridge(
+      [
+        { text: `${F}exec\ntext("checked");\n${F}\n` },
+        limited,
+        limited,
+        limited,
+      ],
+      {
+        sessionKeys: ["sk-ant-sid01-test", "sk-ant-sid01-second", "sk-ant-sid01-third"],
+        accounts: { second: "sk-ant-sid01-second", third: "sk-ant-sid01-third" },
+      },
+    );
+    try {
+      await bridge.next("idle");
+      await bridge.next("catalog");
+      const from = bridge.events.length;
+      bridge.send({ type: "submit", text: "run a check" });
+      await bridge.next("exec_result");
+      await bridge.next("idle");
+
+      const kept = bridge.events
+        .slice(from)
+        .filter((event) => event.type === "note" && /exec result.*kept/i.test(String(event.text)));
+      assert.equal(kept.length, 1, "expected exactly one kept exec result note: " + JSON.stringify(kept));
+      assert.equal(bridge.fake.completions().length, 4);
+    } finally {
+      await bridge.stop();
+    }
+  });
+
   it("resumes a session belonging to another account without warnings or a new-conversation notice", async () => {
     const id = "20260101-000000-abcd";
     const bridge = await startBridge([{ text: "Carried on." }], {

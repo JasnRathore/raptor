@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { PromptReader } from "../src/input.js";
-import { notificationCommands, notifyOnPrompts } from "../src/notify.js";
+import { notificationCommands, notifyOnPrompts, WINDOWS_APP_ID } from "../src/notify.js";
 import { parseSession } from "../src/sessions.js";
 
 test("a session keeps its latest permissions", () => {
@@ -29,5 +29,13 @@ test("prompts notify; the main prompt only after a long turn", async () => {
   time = 60_000;
   await reader.question("> ", { kind: "main" });
   assert.equal(sent.length, 2);
-  assert.equal(notificationCommands("hi", "win32")[0]?.[0], "powershell.exe");
+  const [cmd, args] = notificationCommands("hi", "win32", { iconPath: "C:\\raptor\\brand\\raptor.png" })[0]!;
+  assert.equal(cmd, "powershell.exe");
+  const encoded = args[args.indexOf("-EncodedCommand") + 1]!;
+  const script = Buffer.from(encoded, "base64").toString("utf16le");
+  assert.match(script, new RegExp(WINDOWS_APP_ID.replace(/\./g, "\\.")));
+  assert.match(script, /Set-ItemProperty -Path \$reg -Name 'DisplayName' -Value 'raptor'/);
+  assert.match(script, /Set-ItemProperty -Path \$reg -Name 'IconUri' -Value 'C:\\raptor\\brand\\raptor\.png'/);
+  assert.match(script, /appLogoOverride/);
+  assert.doesNotMatch(script, /\$id = '\{1AC14E77.*\n.*CreateToastNotifier/);
 });

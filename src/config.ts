@@ -205,7 +205,7 @@ const CONFIG_LOCK_STALE_MS = 60_000;
  * one config.json). The lock is an exclusively created sibling file; a stale
  * one left by a crashed process is cleared after a minute.
  */
-async function withConfigLock<T>(paths: ConfigPaths, fn: () => Promise<T>): Promise<T> {
+export async function withConfigLock<T>(paths: ConfigPaths, fn: () => Promise<T>): Promise<T> {
   await fsp.mkdir(paths.home, { recursive: true, mode: 0o700 });
   const lockFile = `${paths.file}.lock`;
   const started = Date.now();

@@ -3,16 +3,47 @@ import { Tooltip } from "radix-ui";
 import { cn } from "@/lib/utils";
 import type { Usage } from "@/bridge";
 
-/** Keep the last report of each account, to show while a new one loads or if asking fails. */
-function lastReport(account: string, usage: Usage | null | undefined): Usage | null {
+/** Keep the last report of each account (with its fetch time) to show while loading or if asking fails. */
+type CachedUsage = { usage: Usage; fetchedAt: number };
+
+const STALE_AFTER_MS = 10 * 60 * 1000;
+
+function readCachedUsage(account: string): CachedUsage | null {
   try {
-    const key = "usage:" + account;
-    if (usage) localStorage.setItem(key, JSON.stringify(usage));
-    return usage ?? JSON.parse(localStorage.getItem(key) ?? "null");
+    const raw = JSON.parse(localStorage.getItem("usage:" + account) ?? "null") as unknown;
+    if (raw === null || typeof raw !== "object") return null;
+    const obj = raw as Record<string, unknown>;
+    if (obj.usage && typeof obj.usage === "object" && typeof obj.fetchedAt === "number") {
+      return { usage: obj.usage as Usage, fetchedAt: obj.fetchedAt };
+    }
+    // Backwards compatibility with older entries that stored raw Usage without a timestamp.
+    return { usage: raw as Usage, fetchedAt: 0 };
   } catch {
-    return usage ?? null;
+    return null;
   }
 }
+
+function lastReport(account: string, usage: Usage | null | undefined, fetchedAt?: number): { usage: Usage; fetchedAt: number; cached: boolean } | null {
+  if (usage) {
+    const at = fetchedAt ?? Date.now();
+    try {
+      localStorage.setItem("usage:" + account, JSON.stringify({ usage, fetchedAt: at }));
+    } catch {
+      /* storage is optional */
+    }
+    return { usage, fetchedAt: at, cached: false };
+  }
+  const stored = readCachedUsage(account);
+  return stored ? { ...stored, cached: true } : null;
+}
+
+const ageText = (at: number, now: number) => {
+  if (at <= 0) return "cached";
+  const minutes = Math.max(1, Math.floor((now - at) / 60000));
+  if (minutes < 60) return "as of " + minutes + "m ago";
+  if (minutes < 24 * 60) return "as of " + Math.floor(minutes / 60) + "h ago";
+  return "as of " + new Date(at).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+};
 
 const resetText = (at: number, now: number) => {
   const minutes = Math.ceil((at - now) / 60000);
@@ -21,26 +52,53 @@ const resetText = (at: number, now: number) => {
   return "resets " + new Date(at).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
 };
 
-export function UsageMeter({ account, usage, mini }: { account: string; usage: Usage | null | undefined; mini: boolean }) {
+export function UsageMeter({
+  account,
+  usage,
+  fetchedAt,
+  mini,
+}: {
+  account: string;
+  usage: Usage | null | undefined;
+  fetchedAt?: number;
+  mini: boolean;
+}) {
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 30000);
     return () => clearInterval(timer);
   }, []);
-  const report = lastReport(account, usage);
+  const entry = lastReport(account, usage, fetchedAt);
+  const report = entry?.usage ?? null;
+  const isStale = entry !== null && (entry.cached || (entry.fetchedAt > 0 && now - entry.fetchedAt >= STALE_AFTER_MS));
   const windows = (report?.windows ?? []).flatMap((w) => {
     if (w.utilizationPercent === undefined) return [];
     // A window that has reset since the report starts again from zero.
     const reset = w.resetsAtMs !== null && w.resetsAtMs <= now;
-    return [{ ...w, percent: reset ? 0 : Math.min(100, Math.round(w.utilizationPercent)), resetsAtMs: reset ? null : w.resetsAtMs }];
+    const mainWindow = ["5h", "five_hour", "limit"].includes(w.key);
+    const exhausted = !reset && report?.withinLimit === false && mainWindow;
+    const rawPercent = reset ? 0 : Math.min(100, Math.round(w.utilizationPercent));
+    return [{
+      ...w,
+      percent: exhausted ? 100 : rawPercent,
+      resetsAtMs: reset ? null : w.resetsAtMs,
+    }];
   });
   if (windows.length === 0 && report?.percent !== undefined) {
     const at = report.resetsAt ? Date.parse(report.resetsAt) : null;
     const reset = at !== null && at <= now;
-    windows.push({ key: "limit", label: "Usage limit", percent: reset ? 0 : Math.min(100, Math.round(report.percent)), resetsAtMs: reset ? null : at, utilizationPercent: report.percent });
+    const exhausted = !reset && report.withinLimit === false;
+    windows.push({
+      key: "limit",
+      label: "Usage limit",
+      percent: reset ? 0 : exhausted ? 100 : Math.min(100, Math.round(report.percent)),
+      resetsAtMs: reset ? null : at,
+      utilizationPercent: report.percent,
+    });
   }
   const color = (percent: number) => (percent >= 90 ? "bg-destructive" : "bg-brand");
-  const describe = (w: (typeof windows)[number]) => w.label + ": " + w.percent + "% used" + (w.resetsAtMs ? ", " + resetText(w.resetsAtMs, now) : "");
+  const describe = (w: (typeof windows)[number]) =>
+    w.label + ": " + w.percent + "% used" + (w.resetsAtMs ? ", " + resetText(w.resetsAtMs, now) : "") + (isStale && entry ? " (" + ageText(entry.fetchedAt, now) + ")" : "");
 
   if (mini) {
     // Limits are keyed "5h" / "7d" or "five_hour" / "seven_day", depending on where the report came from.
@@ -83,7 +141,7 @@ export function UsageMeter({ account, usage, mini }: { account: string; usage: U
     <section aria-label={"Usage for " + account} className="flex flex-col gap-2 border-t px-2 pt-2 pb-1 text-xs">
       {windows.length === 0 && <p className="text-muted-foreground">No usage reported yet.</p>}
       {windows.map((w) => (
-        <div key={w.key} className="flex flex-col gap-1">
+        <div key={w.key} className={cn("flex flex-col gap-1", isStale && "opacity-75")}>
           <div className="flex justify-between gap-2"><span className="truncate">{w.label}</span><span>{w.percent}%</span></div>
           <div role="meter" aria-label={describe(w)} aria-valuemin={0} aria-valuemax={100} aria-valuenow={w.percent} className="bg-muted h-1.5 overflow-hidden rounded-full">
             <div className={cn("h-full rounded-full", color(w.percent))} style={{ width: w.percent + "%" }} />
@@ -91,6 +149,7 @@ export function UsageMeter({ account, usage, mini }: { account: string; usage: U
           {w.resetsAtMs !== null && <span className="text-muted-foreground">{resetText(w.resetsAtMs, now)}</span>}
         </div>
       ))}
+      {isStale && entry && <span className="text-muted-foreground text-[11px]">{ageText(entry.fetchedAt, now)}</span>}
     </section>
   );
 }

@@ -1,4 +1,4 @@
-import { ArrowDown, Cpu, FileDiff, FolderOpen, Gauge, KeyRound, LoaderCircle, LogIn, PanelLeft, Plus, Shield, SquareSlash, User } from "lucide-react";
+import { ArrowDown, ArrowLeft, Cpu, FileDiff, FolderOpen, Gauge, KeyRound, LoaderCircle, LogIn, PanelLeft, Plus, Settings, Shield, SquareSlash, User } from "lucide-react";
 import { AnimatePresence, motion, MotionConfig } from "motion/react";
 import { useEffect, useLayoutEffect, useReducer, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
@@ -7,6 +7,7 @@ import { AddAccount, type AddMethod } from "@/components/add-account";
 import { Composer } from "@/components/composer";
 import { dismiss, PromptCard } from "@/components/prompt-card";
 import { Review } from "@/components/review";
+import { SettingsView } from "@/components/settings-view";
 import { Sidebar, type LiveInfo } from "@/components/sidebar";
 import { TimelineItem } from "@/components/timeline";
 import { WindowControls } from "@/components/title-bar";
@@ -58,6 +59,9 @@ export function App() {
   const [sidebar, setSidebar] = useState(true);
   const [review, setReview] = useState(false);
   const [palette, setPalette] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [reopenLast, setReopenLast] = useState(() => { try { return localStorage.getItem("reopenLast") !== "0"; } catch { return true; } });
+  const [startMinimized, setStartMinimized] = useState(() => { try { return localStorage.getItem("startMinimized") === "1"; } catch { return false; } });
   const [adding, setAdding] = useState<AddMethod | null>(null);
   const scroll = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
@@ -69,6 +73,7 @@ export function App() {
   const transcriptWaiters = useRef(new Map<number, { key: number; helper: number }>());
   const nextRequest = useRef(1000);
   const changesWaiters = useRef(new Map<number, number>()); // request id → previewed session waiting for its diff
+  const rpcWaiters = useRef(new Map<number, { helper: number; resolve: (value: unknown) => void; reject: (err: Error) => void }>());
   const liveKeys = useRef<number[]>([]);
   liveKeys.current = Object.values(store.sessions)
     .filter((s) => s.live && !s.attaching && !s.state.ended)
@@ -121,6 +126,23 @@ export function App() {
   const command = (text: string) => {
     const key = activeKey ?? liveBridge();
     if (key !== null) sendTo(key, { type: "submit", text, silent: true });
+  };
+  const bridgeRequest = <T,>(method: string, params: Record<string, unknown> = {}): Promise<T> => {
+    const helper = liveBridge();
+    if (helper === null) return Promise.reject(new Error("No running session is available."));
+    const id = ++nextRequest.current;
+    return new Promise<T>((resolve, reject) => {
+      rpcWaiters.current.set(id, { helper, resolve: (value) => resolve(value as T), reject });
+      postTo(helper, { type: "request", id, method, params });
+    });
+  };
+  const updateReopenLast = (value: boolean) => {
+    setReopenLast(value);
+    try { localStorage.setItem("reopenLast", value ? "1" : "0"); } catch {}
+  };
+  const updateStartMinimized = (value: boolean) => {
+    setStartMinimized(value);
+    try { localStorage.setItem("startMinimized", value ? "1" : "0"); } catch {}
   };
 
   // Untouched idle sessions not in the saved list would otherwise run hidden in the background.
@@ -179,6 +201,7 @@ export function App() {
     postTo(helper, { type: "request", id, method: "transcript", params: { id: session.id } });
   };
   const open = (s: Session) => {
+    setSettingsOpen(false);
     const current = storeRef.current;
     const liveSession = Object.values(current.sessions).find(
       (x) => x.live && !x.state.ended && (x.savedId === s.id || x.state.catalog?.sessionId === s.id),
@@ -215,10 +238,22 @@ export function App() {
     const last = remember();
     if (last && folderKey(last) === key) { try { localStorage.removeItem("folder"); } catch {} }
   };
+  const restoreProject = (key: string) => {
+    setHiddenProjects((all) => {
+      const next = all.filter((k) => k !== key);
+      try { localStorage.setItem("hiddenProjects", JSON.stringify(next)); } catch {}
+      return next;
+    });
+  };
+  const restoreAllProjects = () => {
+    setHiddenProjects([]);
+    try { localStorage.setItem("hiddenProjects", "[]"); } catch {}
+  };
   // New sessions get their own bridge, so they run alongside any session that is already busy.
   const newSession = (path: string) => {
     // No project is chosen on the home screen, so ask for one.
     if (!path) return void openFolder();
+    setSettingsOpen(false);
     revealProject(path);
     const empty = Object.values(storeRef.current.sessions).find(
       (x) => x.live && !x.state.ended && !x.savedId && !x.attaching && x.state.catalog !== null &&
@@ -229,18 +264,35 @@ export function App() {
   };
   const openFolder = async () => {
     const dir = await tauri().dialog.open({ directory: true });
-    if (typeof dir === "string" && dir) { revealProject(dir); await start(dir); }
+    if (typeof dir === "string" && dir) { setSettingsOpen(false); revealProject(dir); await start(dir); }
   };
 
-  // Ask for usage when the account changes or a task ends, and every few minutes.
+  // Ask a live bridge on the displayed account for usage (including from Home,
+  // previews, or while a session is busy) whenever the account changes, a background
+  // session syncs or finishes a turn, and periodically while running.
   const account = sidebarCatalog?.account;
+  const usageBridgeKey = (() => {
+    if (!account) return null;
+    if (activeKey !== null && activeLive && !active?.attaching && active?.state.catalog?.account === account) return activeKey;
+    const match = Object.values(store.sessions).find(
+      (s) => s.live && !s.attaching && !s.state.ended && s.state.catalog?.account === account,
+    );
+    if (match) return match.key;
+    if (activeKey !== null && activeLive && !active?.attaching) return activeKey;
+    const fallback = Object.values(store.sessions).find((s) => s.live && !s.attaching && !s.state.ended);
+    return fallback ? fallback.key : null;
+  })();
+  const anyBusy = Object.values(store.sessions).some((s) => s.live && !s.state.ended && s.state.busy);
   useEffect(() => {
-    if (activeKey === null || !activeLive || !account || state.busy) return;
-    const ask = () => postTo(activeKey, { type: "request", id: 4, method: "usage" });
-    ask();
-    const timer = setInterval(ask, 180000);
-    return () => clearInterval(timer);
-  }, [activeKey, activeLive, account, state.busy]);
+    if (usageBridgeKey === null || !account) return;
+    const ask = () => postTo(usageBridgeKey, { type: "request", id: 4, method: "usage" });
+    const initialTimer = setTimeout(ask, 250);
+    const timer = setInterval(ask, anyBusy ? 60000 : 180000);
+    return () => {
+      clearTimeout(initialTimer);
+      clearInterval(timer);
+    };
+  }, [usageBridgeKey, account, anyBusy, store.usageEpoch]);
 
   const renameSession = (id: string, title: string) => {
     const key = liveBridge();
@@ -303,6 +355,13 @@ export function App() {
           dispatch({ type: "bridge", key: previewKey, event: { ...event, id: 1 } });
           return;
         }
+        if (event.type === "response" && typeof event.id === "number" && rpcWaiters.current.has(event.id)) {
+          const waiter = rpcWaiters.current.get(event.id)!;
+          rpcWaiters.current.delete(event.id);
+          if (event.error) waiter.reject(new Error(String(event.error)));
+          else waiter.resolve(event.result);
+          return;
+        }
         dispatch({ type: "bridge", key: id, event });
         if (event.type === "catalog") {
           const queued = pendingSends.current.get(id);
@@ -319,6 +378,11 @@ export function App() {
             if (waiter.helper !== id) continue;
             transcriptWaiters.current.delete(requestId);
             dispatch({ type: "previewLoaded", key: waiter.key, result: null, error: "The bridge ended before loading this session." });
+          }
+          for (const [requestId, waiter] of rpcWaiters.current) {
+            if (waiter.helper !== id) continue;
+            rpcWaiters.current.delete(requestId);
+            waiter.reject(new Error("The bridge ended before answering."));
           }
         }
       });
@@ -344,8 +408,16 @@ export function App() {
       } catch {
         // No daemon (or listing failed): the normal foreground startup below applies.
       }
-      if (attached === 0) await start(remember() ?? "", undefined, true);
+      const initialDir = (() => {
+        try { return localStorage.getItem("reopenLast") !== "0" ? (remember() ?? "") : ""; } catch { return remember() ?? ""; }
+      })();
+      if (attached === 0) await start(initialDir, undefined, true);
       if (urgentKey !== null) dispatch({ type: "activate", key: urgentKey });
+      try {
+        if (localStorage.getItem("startMinimized") === "1") {
+          void tauri().core.invoke("hide_window").catch(() => {});
+        }
+      } catch {}
     })();
   }, []);
 
@@ -391,7 +463,8 @@ export function App() {
       else if (e.ctrlKey && key === "b") setSidebar((v) => !v);
       else if (e.ctrlKey && key === "d") setReview((v) => !v);
       else if (e.key === "Escape") {
-        if (escape) escape();
+        if (settingsOpen) setSettingsOpen(false);
+        else if (escape) escape();
         else if (state.busy) send({ type: "interrupt" });
         else setReview(false);
       } else return;
@@ -410,13 +483,16 @@ export function App() {
   const title = !active ? "Home" :
     (selectedId ? sidebarCatalog?.sessions.find((s) => s.id === selectedId)?.title : "") ||
     (active?.savedId && active.savedId === selectedId ? "Untitled session" : "New session");
-  const usage = active?.usage && active.usage.account === account ? active.usage.usage : sidebarCatalog?.usage;
+  const usageEntry = account ? store.usageByAccount[account] : undefined;
+  const usage = usageEntry?.usage;
+  const usageAt = usageEntry?.at;
   const live: LiveInfo[] = Object.values(store.sessions)
     .filter((s) => s.live && !s.state.ended)
     .map((s) => ({
       sessionId: s.state.catalog?.sessionId ?? s.savedId ?? null,
       busy: s.state.busy,
       live: true,
+      ...(s.state.catalog?.account ? { account: s.state.catalog.account } : {}),
     }));
   const completion = active?.completion ?? null;
   const history = active?.history ?? [];
@@ -427,17 +503,42 @@ export function App() {
       <div className="relative flex h-full">
         <WindowControls />
         <motion.aside initial={false} animate={{ width: sidebar ? 256 : 56 }} transition={{ type: "spring", stiffness: 400, damping: 40 }} className="shrink-0 overflow-hidden">
-          <Sidebar renameSession={renameSession} deleteSession={deleteSession} deleteProject={deleteProject} usage={usage} state={sidebarState} selectedId={selectedId} cwd={sidebarCwd} mini={!sidebar} live={live} open={open} projects={projects.filter((p) => !hidden.has(folderKey(p)))} newSession={newSession} openFolder={openFolder} search={() => setPalette(true)} command={command} />
+          <Sidebar renameSession={renameSession} deleteSession={deleteSession} deleteProject={deleteProject} usage={usage} usageAt={usageAt} state={sidebarState} selectedId={settingsOpen ? null : selectedId} cwd={sidebarCwd} mini={!sidebar} live={live} open={open} projects={projects.filter((p) => !hidden.has(folderKey(p)))} newSession={newSession} openFolder={openFolder} search={() => setPalette(true)} openSettings={() => setSettingsOpen((v) => !v)} settingsOpen={settingsOpen} command={command} />
         </motion.aside>
-        <main className={"bg-background my-2 flex min-w-0 flex-1 flex-col overflow-hidden rounded-xl border shadow-sm" + (review && active ? "" : " mr-2")}>
-          <header data-tauri-drag-region className={"flex h-11 shrink-0 items-center gap-2 border-b px-2" + (review && active ? "" : " pr-[118px]")}>
+        <main className={"bg-background my-2 flex min-w-0 flex-1 flex-col overflow-hidden rounded-xl border shadow-sm" + (review && active && !settingsOpen ? "" : " mr-2")}>
+          <header data-tauri-drag-region className={"flex h-11 shrink-0 items-center gap-2 border-b px-2" + (review && active && !settingsOpen ? "" : " pr-[118px]")}>
             <Button variant="ghost" size="icon" className="size-7" title="Toggle sidebar (Ctrl B)" onClick={() => setSidebar(!sidebar)}><PanelLeft /></Button>
-            <h1 data-tauri-drag-region className="flex-1 truncate font-medium">{title}</h1>
-            {active && <Button variant={review ? "secondary" : "ghost"} size="sm" title="Ctrl D" onClick={() => setReview(!review)}><FileDiff />Review</Button>}
+            <h1 data-tauri-drag-region className="flex-1 truncate font-medium">{settingsOpen ? "Settings" : title}</h1>
+            {settingsOpen ? (
+              <Button variant="ghost" size="sm" onClick={() => setSettingsOpen(false)}><ArrowLeft />Back</Button>
+            ) : (
+              active && <Button variant={review ? "secondary" : "ghost"} size="sm" title="Ctrl D" onClick={() => setReview(!review)}><FileDiff />Review</Button>
+            )}
           </header>
           <div ref={scroll} className="min-h-0 flex-1 overflow-y-auto px-5"
             onScroll={(e) => { const v = e.currentTarget; stick.current = v.scrollHeight - v.scrollTop - v.clientHeight < 60; setAway(!stick.current); }}>
-            {!active ? (
+            {settingsOpen ? (
+              <SettingsView
+                onClose={() => setSettingsOpen(false)}
+                accounts={sidebarCatalog?.accounts ?? []}
+                activeAccount={account ?? ""}
+                busy={state.busy}
+                projects={projects}
+                hiddenProjects={hiddenProjects}
+                sessions={sidebarCatalog?.sessions ?? []}
+                reopenLast={reopenLast}
+                setReopenLast={updateReopenLast}
+                startMinimized={startMinimized}
+                setStartMinimized={updateStartMinimized}
+                command={command}
+                addProject={() => void openFolder()}
+                hideProject={deleteProject}
+                restoreProject={restoreProject}
+                restoreAllProjects={restoreAllProjects}
+                newSession={newSession}
+                request={bridgeRequest}
+              />
+            ) : !active ? (
               <motion.div initial={{ opacity: 0, scale: 0.97 }} animate={{ opacity: 1, scale: 1 }} className="text-muted-foreground flex h-full flex-col items-center justify-center gap-3 text-center">
                 <h2 className="text-foreground text-2xl font-semibold tracking-tight">Welcome to raptor</h2>
                 <p>Open a folder to start, or pick a session from the sidebar.</p>
@@ -461,7 +562,7 @@ export function App() {
               <div key={activeKey ?? 0} className="mx-auto flex max-w-3xl flex-col gap-3 py-6">{state.items.map((item) => <TimelineItem key={item.id} item={item} />)}</div>
             )}
           </div>
-          {active && <div className="relative mx-auto w-full max-w-3xl shrink-0 px-4 pb-4">
+          {active && !settingsOpen && <div className="relative mx-auto w-full max-w-3xl shrink-0 px-4 pb-4">
             {away && state.items.length > 0 && (
               <Button variant="secondary" size="sm" className="absolute -top-10 left-1/2 -translate-x-1/2 rounded-full shadow-md"
                 onClick={() => scroll.current?.scrollTo({ top: scroll.current.scrollHeight })}><ArrowDown />Latest</Button>
@@ -473,10 +574,17 @@ export function App() {
             </AnimatePresence>
             <Composer key={activeKey ?? 0} state={state} history={history} completion={completion} suggestions={active?.suggestions} send={send} command={command} />
           </div>}
+          {settingsOpen && state.question && (
+            <div className="mx-auto w-full max-w-3xl shrink-0 px-4 pb-4">
+              <AnimatePresence>
+                <PromptCard key={(activeKey ?? 0) + ":" + state.question.id} q={state.question} send={send} />
+              </AnimatePresence>
+            </div>
+          )}
         </main>
         <AnimatePresence initial={false}>
-          {review && active && <ResizeHandle key="resize" width={clampReview(reviewWidth)} resize={resizeReview} dragging={setResizing} />}
-          {review && active && (
+          {review && active && !settingsOpen && <ResizeHandle key="resize" width={clampReview(reviewWidth)} resize={resizeReview} dragging={setResizing} />}
+          {review && active && !settingsOpen && (
             <motion.section key="review" initial={{ width: 0, opacity: 0 }} animate={{ width: clampReview(reviewWidth), opacity: 1 }} exit={{ width: 0, opacity: 0 }}
               transition={resizing ? { duration: 0 } : { type: "spring", stiffness: 400, damping: 40 }} className="bg-background my-2 mr-2 shrink-0 overflow-hidden rounded-xl border">
               <Review changes={active?.changes ?? null} refresh={refresh} close={() => setReview(false)} />
@@ -493,6 +601,7 @@ export function App() {
             <CommandItem onSelect={run(openFolder)}><FolderOpen />Open folder</CommandItem>
             <CommandItem onSelect={run(() => setReview(true))}><FileDiff />Review changes</CommandItem>
             <CommandItem onSelect={run(() => setSidebar((v) => !v))}><PanelLeft />Toggle sidebar</CommandItem>
+            <CommandItem onSelect={run(() => setSettingsOpen(true))}><Settings />Settings</CommandItem>
           </CommandGroup>
           <CommandGroup heading="Accounts">
             <CommandItem disabled={state.busy} onSelect={run(() => setAdding("login"))}><LogIn />Add account: sign in</CommandItem>

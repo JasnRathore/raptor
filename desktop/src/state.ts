@@ -98,14 +98,32 @@ export type LiveSession = {
   attaching: boolean;
 };
 
+export type AccountUsage = { usage: Usage; source: "live" | "catalog"; at: number };
+
 export type LiveStore = {
   active: number | null;
   sessions: Record<number, LiveSession>;
   /** Last catalog seen from any bridge: keeps the sidebar's lists stable while another session opens. */
   lastCatalog: Catalog | null;
+  /** Latest known usage per account, shared across all sessions. Live /usage responses beat catalog snapshots. */
+  usageByAccount: Record<string, AccountUsage>;
+  /** Bumped when a live session syncs, switches accounts, or finishes a turn so App refreshes usage. */
+  usageEpoch: number;
 };
 
-export const initialStore: LiveStore = { active: null, sessions: {}, lastCatalog: null };
+export const initialStore: LiveStore = { active: null, sessions: {}, lastCatalog: null, usageByAccount: {}, usageEpoch: 0 };
+
+function recordCatalogUsage(
+  map: Record<string, AccountUsage>,
+  account: string,
+  usage: Usage | null | undefined,
+): Record<string, AccountUsage> {
+  if (!account || !usage) return map;
+  // Never let a potentially stale catalog snapshot (from another session or
+  // daemon event replay) overwrite an authoritative live /usage response.
+  if (map[account]?.source === "live") return map;
+  return { ...map, [account]: { usage, source: "catalog", at: Date.now() } };
+}
 
 export type StoreAction =
   | { type: "start"; key: number; cwd: string; resumeId?: string; background?: boolean; daemonSession?: string }
@@ -377,11 +395,16 @@ export function reduceStore(store: LiveStore, action: StoreAction): LiveStore {
     return patch(store, key, { completion: typeof line === "string" ? { line } : null });
   }
   if (event.type === "exit") {
+    if (current.state.ended) return store;
     const ended = reduce(current.state, event);
     return patch(store, key, { live: false, attaching: false, state: { ...ended, loading: false } });
   }
+  if (event.type === "synced") {
+    return { ...store, usageEpoch: store.usageEpoch + 1 };
+  }
   if (event.type === "catalog") {
     const catalog = event as unknown as Catalog;
+    const accountChanged = current.state.catalog?.account !== catalog.account;
     const next = patch(store, key, {
       state: { ...reduce(current.state, event), loading: false },
       live: true,
@@ -392,15 +415,25 @@ export function reduceStore(store: LiveStore, action: StoreAction): LiveStore {
     const sessions = Object.fromEntries(Object.entries(next.sessions).map(([k, s]) => [k, s.state.catalog
       ? { ...s, state: { ...s.state, catalog: { ...s.state.catalog, sessions: catalog.sessions } } }
       : s]));
-    return { ...next, sessions, lastCatalog: catalog };
+    const usageByAccount = recordCatalogUsage(store.usageByAccount, catalog.account, catalog.usage);
+    return {
+      ...next,
+      sessions,
+      lastCatalog: catalog,
+      usageByAccount,
+      usageEpoch: accountChanged ? store.usageEpoch + 1 : store.usageEpoch,
+    };
   }
   if (event.type === "response") {
     const id = event.id;
     if (id === 4) {
       if (event.result?.usage) {
-        return patch(store, key, {
-          usage: { account: String(event.result.account ?? ""), usage: event.result.usage as Usage },
-        });
+        const account = String(event.result.account ?? "");
+        const usage = event.result.usage as Usage;
+        const usageByAccount = account
+          ? { ...store.usageByAccount, [account]: { usage, source: "live" as const, at: Date.now() } }
+          : store.usageByAccount;
+        return { ...patch(store, key, { usage: { account, usage } }), usageByAccount };
       }
       return store;
     }
@@ -411,12 +444,14 @@ export function reduceStore(store: LiveStore, action: StoreAction): LiveStore {
       // A catalog refresh requested when switching back to a live session.
       const result = event.result as Partial<Catalog> | null;
       if (!result || typeof result !== "object") return store;
+      const catalog = result as Catalog;
       const next = withState(store, key, {
         ...current.state,
-        catalog: result as Catalog,
+        catalog,
         mode: typeof result.mode === "string" ? result.mode : current.state.mode,
       });
-      return { ...next, lastCatalog: result as Catalog };
+      const usageByAccount = recordCatalogUsage(store.usageByAccount, catalog.account, catalog.usage);
+      return { ...next, lastCatalog: catalog, usageByAccount };
     }
     if (id === 5 || id === 6) {
       const result = event.result;
@@ -458,5 +493,9 @@ export function reduceStore(store: LiveStore, action: StoreAction): LiveStore {
     }
     return store;
   }
-  return withState(store, key, reduce(current.state, event));
+  const next = withState(store, key, reduce(current.state, event));
+  if (event.type === "idle" && current.state.busy) {
+    return { ...next, usageEpoch: store.usageEpoch + 1 };
+  }
+  return next;
 }

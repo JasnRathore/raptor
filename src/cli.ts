@@ -62,6 +62,16 @@ import {
   type ResolvedCredential,
 } from "./config.js";
 import { formatDuration } from "./format.js";
+import {
+  checkAccountStatus,
+  clearAccountCooldown,
+  exportAccountsBundle,
+  formatPendingExecNotice,
+  importAccountsBundle,
+  loadAccountCooldowns,
+  partitionCooldownCandidates,
+  recordAccountCooldown,
+} from "./accounts.js";
 import { MAX_LIMIT_WAIT_MS, limitResetAt } from "./limits.js";
 import { LineReader, canSteer, stripLineContinuation, type PromptReader } from "./input.js";
 import { ensureTuiRuntime } from "./tui-runtime.js";
@@ -204,9 +214,10 @@ function isAuthError(err: unknown): boolean {
  * how long to wait (Retry-After); a plain 429 usually means the plan's usage
  * window is exhausted and waiting a second will not help.
  */
-function retryDelayMs(err: unknown, attempt: number): number | null {
+function retryDelayMs(err: unknown, attempt: number, hasFallbackAccount = false): number | null {
   if (!(err instanceof ClaudeWebError)) return null;
   if (err.kind === "rate_limit") {
+    if (hasFallbackAccount) return null;
     if (err.retryAfterMs !== undefined && err.retryAfterMs <= MAX_RETRY_WAIT_MS) return err.retryAfterMs;
     return null;
   }
@@ -546,6 +557,9 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       });
     }
   }
+  // In the desktop bridge and TUI, the chrome/sidebar already shows the active account
+  // and usage, so limit handoffs and account switches stay out of the chat timeline.
+  const quietLimits = bridge !== null || tuiApp !== null;
   let temporaryReader = false;
   let saveChain: Promise<void> = Promise.resolve();
 
@@ -612,14 +626,16 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
             if (mayWrite) {
               if (opts.verbose) ui.printInfo("claude.ai rotated the session key; saved the new one.");
             } else if (source === "login") {
-              ui.printInfo(`claude.ai rotated your sessionKey; saved the new one to ${paths.file}.`);
+              if (!quietLimits) ui.printInfo(`claude.ai rotated your sessionKey; saved the new one to ${paths.file}.`);
             } else {
-              ui.printWarning(
-                `claude.ai rotated your sessionKey (this is normal). The new one was saved to ${paths.file}, but ${source} takes priority next run — update it or unset it to use the saved key.`,
-              );
+              if (!quietLimits) {
+                ui.printWarning(
+                  `claude.ai rotated your sessionKey (this is normal). The new one was saved to ${paths.file}, but ${source} takes priority next run — update it or unset it to use the saved key.`,
+                );
+              }
             }
           } catch {
-            if (!mayWrite) {
+            if (!mayWrite && !quietLimits) {
               ui.printWarning(
                 "claude.ai rotated your sessionKey. If the next run fails to sign in, copy a fresh sessionKey from your browser.",
               );
@@ -640,28 +656,53 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
     try {
       account = await client.getAccount();
     } catch (err) {
-      if (!isAuthError(err) || activeAccountName === null || !startCred) {
+      if (!isAuthError(err)) {
         ui.printError(describeWebError(err));
         return 1;
       }
-      ui.printWarning("Saved account " + activeAccountName + " could not sign in. Trying default.");
-      await saveChain;
-      activeAccountName = null;
-      activeCred = startCred;
-      lastSavedKey = activeCred.sessionKey;
-      client = new ClaudeWebClient({
-        cookie: activeCred.cookie,
-        ...(baseUrl ? { baseUrl } : {}),
-        onCookieChange: persistRotation,
-      });
-      try {
-        await client.warmUp();
-        account = await client.getAccount();
-        await rememberAccount();
-      } catch (fallbackError) {
-        ui.printError(describeWebError(fallbackError));
+      const triedKeys = new Set<string>([activeCred.sessionKey]);
+      const fallbacks: Array<{ name: string | null; cred: ResolvedCredential }> = [];
+      if (activeAccountName !== null && startCred && !triedKeys.has(startCred.sessionKey)) {
+        fallbacks.push({ name: null, cred: startCred });
+      }
+      for (const [name, key] of Object.entries(stored?.accounts ?? {}).sort(([a], [b]) => a.localeCompare(b))) {
+        if (name === activeAccountName || triedKeys.has(key)) continue;
+        fallbacks.push({ name, cred: { cookie: "sessionKey=" + key, sessionKey: key, source: "login" } });
+      }
+      let lastAuthError: unknown = err;
+      let recovered: WebAccount | null = null;
+      for (const candidate of fallbacks) {
+        if (triedKeys.has(candidate.cred.sessionKey)) continue;
+        triedKeys.add(candidate.cred.sessionKey);
+        const currentLabel = activeAccountName ?? "default";
+        const nextLabel = candidate.name ?? "default";
+        if (!quietLimits || candidate.name === null) {
+          ui.printWarning("Saved account " + currentLabel + " could not sign in. Trying " + nextLabel + ".");
+        }
+        await saveChain;
+        activeAccountName = candidate.name;
+        activeCred = candidate.cred;
+        lastSavedKey = activeCred.sessionKey;
+        client = new ClaudeWebClient({
+          cookie: activeCred.cookie,
+          ...(baseUrl ? { baseUrl } : {}),
+          onCookieChange: persistRotation,
+        });
+        try {
+          await client.warmUp();
+          recovered = await client.getAccount();
+          await rememberAccount();
+          break;
+        } catch (fallbackError) {
+          lastAuthError = fallbackError;
+          if (!isAuthError(fallbackError)) break;
+        }
+      }
+      if (recovered === null) {
+        ui.printError(describeWebError(lastAuthError));
         return 1;
       }
+      account = recovered;
     }
 
     const requestedModel = opts.model?.trim() ?? "";
@@ -1276,6 +1317,10 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       };
       currentReply = "";
       currentUserText = text;
+      // If another saved account is configured, fail over straight away on rate limits
+      // instead of waiting out a short Retry-After on the exhausted account.
+      const allowFastFailover = (await accountEntries()).some((e) => e.key !== activeCred.sessionKey) ||
+        (activeAccountName !== null && (resolveCookie(process.env, await loadConfig(paths)) ?? startCred) !== null);
       let preparedAttachments: PreparedAttachments = { attachments: [], files: [], included: [], warnings: [] };
       if (attachmentPaths.length > 0) {
         try {
@@ -1379,9 +1424,10 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
             }
             if (result.model !== null && result.model.length > 0) activeModel = result.model;
             if (result.usage !== null) lastUsage = result.usage;
+            void clearAccountCooldown(paths, activeCred.sessionKey);
             return result;
           } catch (err) {
-            const delay = !sawDelta && !signal?.aborted ? retryDelayMs(err, attempt) : null;
+            const delay = !sawDelta && !signal?.aborted ? retryDelayMs(err, attempt, allowFastFailover) : null;
             if (delay === null || attempt >= MAX_REQUEST_ATTEMPTS - 1) throw err;
             const rateLimited = err instanceof ClaudeWebError && err.kind === "rate_limit";
             const label = rateLimited ? "Rate limited by claude.ai — retrying in" : "Connection problem — retrying in";
@@ -1440,8 +1486,8 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         const warning = usageWarning(summary.usage);
         if (warning !== null && warning !== lastUsageWarning) {
           lastUsageWarning = warning;
-          // The desktop shows usage in its meter; an inline limit warning there is noise.
-          if (bridge === null) ui.printWarning(warning);
+          // The desktop and TUI show usage outside the timeline; an inline limit warning there is noise.
+          if (!quietLimits) ui.printWarning(warning);
         }
         if (pendingExec.length > 0) {
           ui.printWarning(
@@ -1471,20 +1517,19 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         if (turnController.signal.aborted) {
           if (!quitRequested) ui.printWarning("Interrupted.");
           if (pendingExec.length > 0 && !quitRequested) {
-            ui.printInfo(
-              `${pendingExec.length} exec result${pendingExec.length === 1 ? "" : "s"} kept - send any message or /continue to hand ${pendingExec.length === 1 ? "it" : "them"} back to Claude.`,
-            );
+            ui.printInfo(formatPendingExecNotice(pendingExec.length));
           }
         } else {
-          // In the desktop bridge, usage limits are recovered silently (switch
+          const rateLimited = err instanceof ClaudeWebError && err.kind === "rate_limit";
+          // In the desktop bridge and TUI, usage limits are recovered silently (switch
           // account or wait and retry) so an automatic handoff never interrupts.
-          if (!(err instanceof ClaudeWebError && err.kind === "rate_limit" && bridge !== null)) {
+          if (!(rateLimited && quietLimits)) {
             ui.printError(`\n${describeWebError(err, { models: account.models })}`);
           }
-          if (pendingExec.length > 0) {
-            ui.printInfo(
-              `${pendingExec.length} exec result${pendingExec.length === 1 ? "" : "s"} kept - send any message or /continue to hand ${pendingExec.length === 1 ? "it" : "them"} back to Claude.`,
-            );
+          // Rate limits are retried across accounts in sendUserMessage; announce kept
+          // exec results once there if recovery stops instead of once per failed account.
+          if (pendingExec.length > 0 && !rateLimited) {
+            ui.printInfo(formatPendingExecNotice(pendingExec.length));
           }
         }
         return null;
@@ -1531,7 +1576,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
           model: activeModel,
           account: [account.email, account.plan].filter(Boolean).join(" · "),
         });
-        if (bridge === null) {
+        if (!quietLimits) {
           ui.printInfo("Using the sessionKey saved by another session for " + (activeAccountName ?? "the default account") + ".", { force: true });
         }
         return true;
@@ -1592,8 +1637,9 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
      * old account and cannot be opened from the new one, so the recent exchanges
      * are carried over as a transcript that seeds a fresh conversation.
      */
-    const switchAccount = async (target: string, opts: { quiet?: boolean } = {}): Promise<boolean> => {
+    const switchAccount = async (target: string, opts: { quiet?: boolean; quietSuccess?: boolean } = {}): Promise<boolean> => {
       const quiet = opts.quiet === true;
+      const quietSuccess = quiet || opts.quietSuccess === true;
       let cookie: string;
       let key: string;
       let name: string | null;
@@ -1663,7 +1709,8 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       sessionLog({ type: "account" });
       saveState();
       ui.updateChrome({ model: activeModel, contextPercent: contextPercent(), account: [account.email, account.plan].filter(Boolean).join(" · ") });
-      if (!quiet) ui.printInfo("Switched to " + (name ?? "default") + " (" + account.email + " · " + account.plan + ").", { force: true });
+      bridge?.publishCatalog();
+      if (!quietSuccess) ui.printInfo("Switched to " + (name ?? "default") + " (" + account.email + " · " + account.plan + ").", { force: true });
       return true;
     };
 
@@ -1677,7 +1724,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
           const labels = names.map((n, i) => n + (i === current ? "  (current · " + account.email + ")" : ""));
           const choice = await reader.pick("Account", labels, current);
           const chosen = choice === null || choice === current ? undefined : names[choice];
-          if (chosen !== undefined) await switchAccount(chosen);
+          if (chosen !== undefined) await switchAccount(chosen, { quietSuccess: quietLimits });
           return;
         }
       }
@@ -1689,11 +1736,11 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         ui.printInfo("/account use <name|default> · next · login <name> · add <name> · remove <name>", { force: true });
       } else if (sub === "use" || sub === "switch") {
         if (nameArg === "") ui.printError("Usage: /account use <name|default>");
-        else await switchAccount(nameArg);
+        else await switchAccount(nameArg, { quietSuccess: quietLimits });
       } else if (sub === "next") {
         const target = await nextAccountName();
         if (target === null) ui.printInfo("There is no other account to switch to. Add one with /account login <name>.", { force: true });
-        else await switchAccount(target);
+        else await switchAccount(target, { quietSuccess: quietLimits });
       } else if (sub === "add" || sub === "login") {
         if (!ACCOUNT_NAME_RE.test(nameArg) || nameArg.toLowerCase() === "default") {
           ui.printError('Usage: /account ' + sub + ' <name> (letters, digits, ".", "_" or "-", max 32 characters, not "default").');
@@ -1892,12 +1939,13 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       const delay = Math.max(0, resetAt - Date.now()) + 5_000;
       const deadline = Date.now() + delay;
       const clock = new Date(resetAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-      if (bridge === null) {
+      if (!quietLimits) {
         ui.printInfo("Usage limit reached. Waiting until it resets at " + clock + ", then carrying on. Esc cancels.", { force: true });
       }
-      ui.startSpinner(bridge !== null ? "Continuing automatically" : "Waiting for the limit to reset", {
-        ...(bridge !== null ? {} : { detail: () => formatDuration(Math.max(0, deadline - Date.now())) }),
-        ...(bridge !== null ? {} : { hint: "Esc to cancel", hintDelaySeconds: 0 }),
+      ui.startSpinner(bridge !== null ? "Waiting for limit reset" : "Waiting for the limit to reset", {
+        detail: () => formatDuration(Math.max(0, deadline - Date.now())),
+        hint: "Esc to cancel",
+        hintDelaySeconds: 0,
         showElapsed: false,
       });
       try {
@@ -1950,48 +1998,84 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         const original = activeAccountName ?? "default";
         let target = original;
         let resetAt = limitResetAt(lastTurnError, lastUsage);
+        if (resetAt !== null) await recordAccountCooldown(paths, activeCred.sessionKey, resetAt);
         let continuing = anyCompletedThisTurn;
         const retry = () => continuing
           ? handleMessage("Continue from where you left off.")
           : handleMessage(text, attachmentPaths);
 
-        for (const entry of candidates) {
+        const cooldowns = await loadAccountCooldowns(paths);
+        const remaining = candidates.filter((entry) => entry.name !== original && !tried.has(entry.key));
+        const { ready, cooling } = partitionCooldownCandidates(remaining, cooldowns);
+        for (const entry of cooling) {
+          if (resetAt === null || entry.resetsAtMs < resetAt) {
+            target = entry.name;
+            resetAt = entry.resetsAtMs;
+          }
+        }
+
+        for (const entry of ready) {
           if (quitRequested) return null;
-          if (entry.name === original || tried.has(entry.key)) continue;
+          if (tried.has(entry.key)) continue;
           tried.add(entry.key);
-          if (!(await switchAccount(entry.name, { quiet: bridge !== null }))) continue;
+          if (!(await switchAccount(entry.name, { quiet: quietLimits }))) continue;
           tried.add(lastSavedKey);
           if (quitRequested) return null;
           const result = await retry();
           if (result !== null || !limited(lastTurnError)) return result;
           continuing ||= anyCompletedThisTurn;
           const reset = limitResetAt(lastTurnError, lastUsage);
+          if (reset !== null) await recordAccountCooldown(paths, activeCred.sessionKey, reset);
           if (reset !== null && (resetAt === null || reset < resetAt)) {
             target = entry.name;
             resetAt = reset;
           }
         }
         if (quitRequested) return null;
+        const refreshUsageAfterLimit = async (): Promise<void> => {
+          if (bridge === null) return;
+          const reqClient = client;
+          const reqOrgId = account.orgId;
+          try {
+            const fetched = await reqClient.getUsage(reqOrgId, AbortSignal.timeout(5_000));
+            if (client === reqClient) lastUsage = fetched;
+          } catch {
+            if (client === reqClient) lastUsage = null;
+          }
+          bridge.publishCatalog();
+        };
+        const reportPendingExec = () => {
+          if (pendingExec.length > 0) ui.printInfo(formatPendingExecNotice(pendingExec.length));
+        };
         const reportLimit = () => {
           // In a terminal the failed attempt already printed the limit error.
-          if (bridge !== null) ui.printError(`\n${describeWebError(lastTurnError, { models: account.models })}`);
+          if (quietLimits) ui.printError(`\n${describeWebError(lastTurnError, { models: account.models })}`);
+          reportPendingExec();
         };
-        if (target !== (activeAccountName ?? "default") && !(await switchAccount(target, { quiet: bridge !== null }))) {
+        if (target !== (activeAccountName ?? "default") && !(await switchAccount(target, { quiet: quietLimits }))) {
+          await refreshUsageAfterLimit();
           reportLimit();
           return null;
         }
         if (resetAt === null) {
+          await refreshUsageAfterLimit();
           reportLimit();
           return null;
         }
+        await refreshUsageAfterLimit();
         if (interactive && reader && resetAt - Date.now() <= MAX_LIMIT_WAIT_MS) {
           if (await waitForReset(resetAt)) {
             const result = await retry();
-            if (result === null && limited(lastTurnError)) reportLimit();
+            if (result === null && limited(lastTurnError)) {
+              await refreshUsageAfterLimit();
+              reportLimit();
+            }
             return result;
           }
+          reportPendingExec();
         } else {
           ui.printInfo("The usage limit resets " + new Date(resetAt).toLocaleString() + ".", { force: true });
+          reportPendingExec();
         }
         return null;
       } finally {
@@ -2465,7 +2549,74 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       // Tagged with the account, so a late answer is never shown under another one.
       usage: async () => {
         const name = activeAccountName ?? "default";
-        return { account: name, usage: await client.getUsage(account.orgId, AbortSignal.timeout(15000)) };
+        const reqClient = client;
+        const reqOrgId = account.orgId;
+        const fetched = await reqClient.getUsage(reqOrgId, AbortSignal.timeout(15000));
+        if (client === reqClient && fetched !== null) lastUsage = fetched;
+        return { account: name, usage: fetched };
+      },
+      removeAccount: async (params) => {
+        const name = String(params.name ?? "").trim();
+        if (name.length === 0 || name.toLowerCase() === "default") {
+          throw new Error("The default account cannot be removed here.");
+        }
+        await saveChain;
+        const removed = await removeAccount(paths, name);
+        bridge?.publishCatalog();
+        return { removed, accounts: ["default", ...(await accountEntries()).map((entry) => entry.name)] };
+      },
+      exportAccounts: async (params) => {
+        await saveChain;
+        return exportAccountsBundle(paths, { includeDefault: params.includeDefault === true });
+      },
+      importAccounts: async (params) => {
+        await saveChain;
+        const result = await importAccountsBundle(paths, params.data, {
+          overwrite: params.overwrite !== false,
+          includeDefault: params.includeDefault === true,
+        });
+        bridge?.publishCatalog();
+        return result;
+      },
+      checkAccounts: async (params) => {
+        await saveChain;
+        const requested = typeof params.name === "string" ? params.name.trim() : "";
+        const cfg = await loadConfig(paths);
+        const defaultCred = resolveCookie(process.env, cfg) ?? startCred;
+        const targets: Array<{ name: string; cookie: string | null; isDefault: boolean }> = [
+          { name: "default", cookie: defaultCred?.cookie ?? null, isDefault: true },
+          ...Object.entries(cfg?.accounts ?? {})
+            .sort(([a], [b]) => a.localeCompare(b))
+            .map(([name, key]) => ({ name, cookie: "sessionKey=" + key, isDefault: false })),
+        ].filter((entry) => requested.length === 0 || entry.name === requested);
+        const results = await Promise.all(
+          targets.map((entry) => checkAccountStatus(paths, entry.name, entry.cookie, { baseUrl, isDefault: entry.isDefault })),
+        );
+        return { results };
+      },
+      saveAccountKey: async (params) => {
+        const name = String(params.name ?? "").trim();
+        const isDefault = name.toLowerCase() === "default";
+        if (!isDefault && !ACCOUNT_NAME_RE.test(name)) {
+          throw new Error('Account names use letters, digits, ".", "_" or "-" (max 32 characters).');
+        }
+        const normalized = normalizeCookieInput(String(params.key ?? "").trim());
+        const key = sessionKeyOf(normalized);
+        if (key.length === 0) {
+          throw new Error("That does not look like a claude.ai sessionKey.");
+        }
+        await saveChain;
+        const checked = await checkAccountStatus(paths, isDefault ? "default" : name, normalized, { baseUrl, isDefault });
+        if (checked.status !== "valid") {
+          throw new Error(checked.error ?? "Could not verify that sessionKey.");
+        }
+        if (isDefault) await saveConfigCookie(paths, normalized);
+        else await saveAccount(paths, name, normalized);
+        bridge?.publishCatalog();
+        return {
+          result: checked,
+          accounts: ["default", ...(await accountEntries()).map((entry) => entry.name)],
+        };
       },
       // Read a saved session's transcript without attaching to it (for viewing only).
       transcript: async (params) => {
@@ -3027,6 +3178,26 @@ async function runEntry(argv: string[]): Promise<void> {
     const info = await liveDaemon();
     const sessions = info === null ? [] : await daemonListSessions(info).catch(() => []);
     process.stdout.write(JSON.stringify({ daemon: info !== null, sessions }) + "\n");
+    return;
+  }
+  if (first === "--daemon-stop-all") {
+    const { daemonListSessions, daemonStopSession, liveDaemon } = await import("./daemon.js");
+    const info = await liveDaemon();
+    if (info === null) {
+      process.stdout.write(JSON.stringify({ daemon: false, stopped: 0 }) + "\n");
+      return;
+    }
+    const sessions = await daemonListSessions(info).catch(() => []);
+    let stopped = 0;
+    for (const s of sessions) {
+      try {
+        await daemonStopSession(info, s.id);
+        stopped += 1;
+      } catch {
+        /* session may have already ended */
+      }
+    }
+    process.stdout.write(JSON.stringify({ daemon: true, stopped }) + "\n");
     return;
   }
   if (first === "--client") {

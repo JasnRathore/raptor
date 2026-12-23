@@ -35,6 +35,7 @@ export const folderName = (path: string) => path.split(/[\\/]/).filter(Boolean).
 /** Just the last path segment, for showing a file by name with its full path in a tooltip. */
 export const fileName = (path: string) => path.split(/[\\/]/).filter(Boolean).pop() ?? path;
 export type Usage = {
+  withinLimit?: boolean;
   percent?: number; resetsAt: string | null;
   windows: { key: string; label: string; utilizationPercent?: number; resetsAtMs: number | null }[];
 };

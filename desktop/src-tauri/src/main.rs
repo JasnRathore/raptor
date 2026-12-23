@@ -2,13 +2,16 @@
 //! Runs one lightweight `raptor --client` proxy per open desktop session and
 //! relays its JSON lines to and from the window. The proxies attach to background
 //! daemon sessions, so closing the window detaches while work keeps running.
+//! Also maintains a system tray icon showing live daemon session status.
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 #[derive(Default)]
 struct Bridge(Mutex<HashMap<u32, ChildStdin>>);
@@ -25,15 +28,74 @@ impl Drop for SignInGuard {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DaemonSessionSummary {
+    id: String,
+    title: String,
+    status: String,
+    busy: bool,
+    pending: Option<String>,
+}
+
+#[derive(Default)]
+struct TrayStatus {
+    has_sessions: AtomicBool,
+    wake: (Mutex<bool>, Condvar),
+}
+
+impl TrayStatus {
+    fn notify_refresh(&self) {
+        if let Ok(mut pending) = self.wake.0.lock() {
+            *pending = true;
+            self.wake.1.notify_all();
+        }
+    }
+
+    fn wait_timeout(&self, duration: Duration) {
+        if let Ok(mut pending) = self.wake.0.lock() {
+            if !*pending {
+                let (next, _) = self
+                    .wake
+                    .1
+                    .wait_timeout(pending, duration)
+                    .unwrap_or_else(|e| e.into_inner());
+                pending = next;
+            }
+            *pending = false;
+        }
+    }
+}
+
 const LOGIN_WINDOW: &str = "signin";
+const TRAY_ID: &str = "raptor-tray";
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const COOKIE_POLL: Duration = Duration::from_millis(300);
+const TRAY_POLL: Duration = Duration::from_secs(3);
+const MAX_TRAY_SESSIONS: usize = 8;
 
 fn domain_matches(cookie_domain: &str, host: &str) -> bool {
     let cookie_domain = cookie_domain.trim_start_matches('.').to_ascii_lowercase();
     let host = host.to_ascii_lowercase();
     !cookie_domain.is_empty()
         && (host == cookie_domain || host.ends_with(&format!(".{cookie_domain}")))
+}
+
+fn show_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+fn clip_label(text: &str, max_chars: usize) -> String {
+    let cleaned = text.trim();
+    let count = cleaned.chars().count();
+    if count <= max_chars {
+        return cleaned.to_string();
+    }
+    let prefix: String = cleaned.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{prefix}…")
 }
 
 /// Opens an ephemeral webview at `url` and resolves with the claude.ai
@@ -116,20 +178,338 @@ fn cli_path() -> String {
         .unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../../dist/cli.js").into())
 }
 
-/// Lists running background daemon sessions as JSON (never starts a daemon).
-#[tauri::command]
-fn daemon_sessions() -> Result<String, String> {
+fn run_cli_flag(flag: &str) -> Result<String, String> {
     let mut command = Command::new("node");
-    command.arg(cli_path()).arg("--daemon-list");
+    command.arg(cli_path()).arg(flag);
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
     let output = command.output().map_err(|e| format!("Could not run node: {e}"))?;
     if !output.status.success() {
         let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(if detail.is_empty() { "Could not list background sessions.".into() } else { detail });
+        return Err(if detail.is_empty() {
+            "Command failed.".into()
+        } else {
+            detail
+        });
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// Lists running background daemon sessions as JSON (never starts a daemon).
+#[tauri::command]
+fn daemon_sessions() -> Result<String, String> {
+    run_cli_flag("--daemon-list").map_err(|e| {
+        if e == "Command failed." {
+            "Could not list background sessions.".into()
+        } else {
+            e
+        }
+    })
+}
+
+/// Stops all running background daemon sessions cleanly.
+#[tauri::command]
+fn stop_all_daemon_sessions(app: AppHandle, tray: State<TrayStatus>) -> Result<String, String> {
+    let result = run_cli_flag("--daemon-stop-all");
+    tray.notify_refresh();
+    let _ = app.emit("daemon-changed", ());
+    result
+}
+
+const STARTUP_REG_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+const STARTUP_VALUE_NAME: &str = "raptor";
+
+#[tauri::command]
+fn get_launch_at_startup() -> bool {
+    #[cfg(windows)]
+    {
+        let mut command = Command::new("reg");
+        command.args(["query", STARTUP_REG_KEY, "/v", STARTUP_VALUE_NAME]);
+        command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+        return command.status().map(|s| s.success()).unwrap_or(false);
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+#[tauri::command]
+fn set_launch_at_startup(enabled: bool) -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        let mut command = Command::new("reg");
+        if enabled {
+            let exe = std::env::current_exe().map_err(|e| format!("Could not find app path: {e}"))?;
+            let value = format!("\"{}\"", exe.display());
+            command.args([
+                "add",
+                STARTUP_REG_KEY,
+                "/v",
+                STARTUP_VALUE_NAME,
+                "/t",
+                "REG_SZ",
+                "/d",
+                &value,
+                "/f",
+            ]);
+        } else {
+            command.args(["delete", STARTUP_REG_KEY, "/v", STARTUP_VALUE_NAME, "/f"]);
+        }
+        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+        let output = command.output().map_err(|e| format!("Could not update startup setting: {e}"))?;
+        if enabled && !output.status.success() {
+            let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(if detail.is_empty() {
+                "Could not enable launch at startup.".into()
+            } else {
+                detail
+            });
+        }
+        return Ok(get_launch_at_startup());
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enabled;
+        Err("Launch at startup is currently supported on Windows only.".into())
+    }
+}
+
+#[tauri::command]
+fn hide_window(app: AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.hide();
+    }
+}
+
+fn fetch_tray_sessions() -> (bool, Vec<DaemonSessionSummary>) {
+    let Ok(raw) = run_cli_flag("--daemon-list") else {
+        return (false, Vec::new());
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return (false, Vec::new());
+    };
+    let daemon = parsed.get("daemon").and_then(|v| v.as_bool()).unwrap_or(false);
+    let mut sessions = Vec::new();
+    if let Some(arr) = parsed.get("sessions").and_then(|v| v.as_array()) {
+        for item in arr {
+            let status = item
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("idle")
+                .to_string();
+            if status == "ended" {
+                continue;
+            }
+            let id = item
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if id.is_empty() {
+                continue;
+            }
+            let title_raw = item
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let title = if title_raw.is_empty() {
+                let cwd = item.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
+                cwd.rsplit(['/', '\\'])
+                    .find(|s| !s.is_empty())
+                    .unwrap_or("Untitled session")
+                    .to_string()
+            } else {
+                title_raw.to_string()
+            };
+            let busy = item.get("busy").and_then(|v| v.as_bool()).unwrap_or(false);
+            let pending = item
+                .get("pending")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            sessions.push(DaemonSessionSummary {
+                id,
+                title,
+                status,
+                busy,
+                pending,
+            });
+        }
+    }
+    (daemon, sessions)
+}
+
+fn format_tray_tooltip(daemon: bool, sessions: &[DaemonSessionSummary]) -> String {
+    if sessions.is_empty() {
+        return if daemon {
+            "raptor — daemon running (0 sessions)".into()
+        } else {
+            "raptor — no background sessions".into()
+        };
+    }
+    let busy_count = sessions.iter().filter(|s| s.busy).count();
+    let waiting_count = sessions
+        .iter()
+        .filter(|s| matches!(s.pending.as_deref(), Some("question") | Some("pick")))
+        .count();
+    let noun = if sessions.len() == 1 {
+        "session"
+    } else {
+        "sessions"
+    };
+    let mut details = Vec::new();
+    if busy_count > 0 {
+        details.push(format!("{busy_count} busy"));
+    }
+    if waiting_count > 0 {
+        details.push(format!("{waiting_count} waiting"));
+    }
+    if details.is_empty() {
+        format!("raptor — {} background {noun} (idle)", sessions.len())
+    } else {
+        format!(
+            "raptor — {} background {noun} ({})",
+            sessions.len(),
+            details.join(", ")
+        )
+    }
+}
+
+fn build_tray_menu(
+    app: &AppHandle,
+    daemon: bool,
+    sessions: &[DaemonSessionSummary],
+) -> tauri::Result<Menu<tauri::Wry>> {
+    let menu = Menu::new(app)?;
+    let header_text = if sessions.is_empty() {
+        if daemon {
+            "Daemon running (0 sessions)".to_string()
+        } else {
+            "No daemon sessions running".to_string()
+        }
+    } else if sessions.len() == 1 {
+        "1 daemon session running".to_string()
+    } else {
+        format!("{} daemon sessions running", sessions.len())
+    };
+    let header = MenuItem::with_id(app, "header", header_text, false, None::<&str>)?;
+    menu.append(&header)?;
+
+    if !sessions.is_empty() {
+        menu.append(&PredefinedMenuItem::separator(app)?)?;
+        for session in sessions.iter().take(MAX_TRAY_SESSIONS) {
+            let needs_input = matches!(session.pending.as_deref(), Some("question") | Some("pick"));
+            let tag = if needs_input {
+                "! input"
+            } else if session.busy {
+                "● busy"
+            } else {
+                "○ idle"
+            };
+            let label = format!("[{tag}] {}", clip_label(&session.title, 40));
+            let id = format!("session:{}", session.id);
+            let item = MenuItem::with_id(app, id, label, true, None::<&str>)?;
+            menu.append(&item)?;
+        }
+        if sessions.len() > MAX_TRAY_SESSIONS {
+            let extra = sessions.len() - MAX_TRAY_SESSIONS;
+            let more = MenuItem::with_id(
+                app,
+                "more",
+                format!("…and {extra} more"),
+                false,
+                None::<&str>,
+            )?;
+            menu.append(&more)?;
+        }
+    }
+
+    menu.append(&PredefinedMenuItem::separator(app)?)?;
+    menu.append(&MenuItem::with_id(app, "show", "Show raptor", true, None::<&str>)?)?;
+    menu.append(&MenuItem::with_id(
+        app,
+        "refresh",
+        "Refresh status",
+        true,
+        None::<&str>,
+    )?)?;
+    menu.append(&MenuItem::with_id(
+        app,
+        "stop-all",
+        "Stop all background sessions",
+        !sessions.is_empty(),
+        None::<&str>,
+    )?)?;
+    menu.append(&PredefinedMenuItem::separator(app)?)?;
+    menu.append(&MenuItem::with_id(app, "quit", "Quit raptor", true, None::<&str>)?)?;
+    Ok(menu)
+}
+
+fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
+    let menu = build_tray_menu(app, false, &[])?;
+    let mut builder = TrayIconBuilder::with_id(TRAY_ID)
+        .menu(&menu)
+        .tooltip("raptor — checking background sessions…")
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| {
+            let id = event.id().as_ref();
+            if id == "show" || id.starts_with("session:") {
+                show_main_window(app);
+            } else if id == "refresh" {
+                app.state::<TrayStatus>().notify_refresh();
+            } else if id == "stop-all" {
+                let handle = app.clone();
+                std::thread::spawn(move || {
+                    let _ = run_cli_flag("--daemon-stop-all");
+                    handle.state::<TrayStatus>().notify_refresh();
+                    let _ = handle.emit("daemon-changed", ());
+                });
+            } else if id == "quit" {
+                app.exit(0);
+            }
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+    let _tray = builder.build(app)?;
+
+    let poll_app = app.clone();
+    std::thread::spawn(move || {
+        let mut last_state: Option<(bool, Vec<DaemonSessionSummary>)> = None;
+        loop {
+            let current = fetch_tray_sessions();
+            poll_app
+                .state::<TrayStatus>()
+                .has_sessions
+                .store(!current.1.is_empty(), Ordering::Release);
+            if last_state.as_ref() != Some(&current) {
+                let (daemon, ref sessions) = current;
+                if let Some(tray) = poll_app.tray_by_id(TRAY_ID) {
+                    if let Ok(menu) = build_tray_menu(&poll_app, daemon, sessions) {
+                        let _ = tray.set_menu(Some(menu));
+                    }
+                    let _ = tray.set_tooltip(Some(format_tray_tooltip(daemon, sessions)));
+                }
+                last_state = Some(current);
+            }
+            poll_app.state::<TrayStatus>().wait_timeout(TRAY_POLL);
+        }
+    });
+    Ok(())
 }
 
 /// Starts a session in `cwd`. Each `session` id is its own child proxy, so
@@ -140,6 +520,7 @@ fn daemon_sessions() -> Result<String, String> {
 fn start(
     app: AppHandle,
     bridge: State<Bridge>,
+    tray: State<TrayStatus>,
     cwd: String,
     session: u32,
     resume: Option<String>,
@@ -164,6 +545,7 @@ fn start(
     let stderr = child.stderr.take().ok_or("no stderr")?;
     // Replacing an entry drops the old child's stdin, which ends that process.
     bridge.0.lock().map_err(|e| e.to_string())?.insert(session, stdin);
+    tray.notify_refresh();
     let errors = app.clone();
     std::thread::spawn(move || {
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
@@ -178,6 +560,7 @@ fn start(
         if let Ok(mut guard) = app.state::<Bridge>().0.lock() {
             guard.remove(&session);
         }
+        app.state::<TrayStatus>().notify_refresh();
         let _ = app.emit("bridge", (session, r#"{"type":"exit"}"#));
     });
     Ok(dir.display().to_string())
@@ -194,11 +577,13 @@ fn send(bridge: State<Bridge>, session: u32, line: String) -> Result<(), String>
 /// the proxy's stdin so the proxy exits. (Closing the window without calling
 /// this only drops stdin, which detaches and leaves the worker running.)
 #[tauri::command]
-fn stop(bridge: State<Bridge>, session: u32) -> Result<(), String> {
+fn stop(app: AppHandle, bridge: State<Bridge>, tray: State<TrayStatus>, session: u32) -> Result<(), String> {
     if let Some(mut stdin) = bridge.0.lock().map_err(|e| e.to_string())?.remove(&session) {
         let _ = writeln!(stdin, "{{\"type\":\"stop\"}}");
         let _ = stdin.flush();
     }
+    tray.notify_refresh();
+    let _ = app.emit("daemon-changed", ());
     Ok(())
 }
 
@@ -207,7 +592,34 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .manage(Bridge::default())
         .manage(SignIn::default())
-        .invoke_handler(tauri::generate_handler![start, send, stop, daemon_sessions, sign_in, cancel_sign_in])
+        .manage(TrayStatus::default())
+        .setup(|app| {
+            setup_tray(app.handle())?;
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    // Keep the tray icon visible while background daemon sessions are running.
+                    if window.app_handle().state::<TrayStatus>().has_sessions.load(Ordering::Acquire) {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            start,
+            send,
+            stop,
+            daemon_sessions,
+            stop_all_daemon_sessions,
+            get_launch_at_startup,
+            set_launch_at_startup,
+            hide_window,
+            sign_in,
+            cancel_sign_in
+        ])
         .run(tauri::generate_context!())
         .expect("failed to run raptor desktop");
 }

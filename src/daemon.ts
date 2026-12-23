@@ -19,6 +19,8 @@ const DAEMON_FILE = "daemon.json";
 const LOCK_FILE = "daemon.lock";
 const MAX_BODY_BYTES = 32 * 1024 * 1024;
 const DEFAULT_IDLE_EXIT_MS = 30_000;
+const DEFAULT_MAX_LOG_EVENTS = 2_000;
+const MAX_OUTPUT_CHUNK_CHARS = 8_000;
 const STOP_GRACE_MS = 2_000;
 const LONG_TURN_MS = 10_000;
 const CLIENT_CONNECT_MS = 15_000;
@@ -108,6 +110,7 @@ export interface DaemonOptions {
   env?: NodeJS.ProcessEnv;
   cliEntry?: string;
   idleExitMs?: number;
+  maxLogEvents?: number;
 }
 
 function nowIso(): string {
@@ -201,6 +204,8 @@ export async function runDaemon(options: DaemonOptions = {}): Promise<void> {
   const cliEntry = path.resolve(options.cliEntry ?? process.argv[1] ?? "");
   const idleExitMs =
     options.idleExitMs ?? (Number(envVar(env, "DAEMON_IDLE_MS")) > 0 ? Number(envVar(env, "DAEMON_IDLE_MS")) : DEFAULT_IDLE_EXIT_MS);
+  const maxLogEvents =
+    options.maxLogEvents !== undefined && options.maxLogEvents > 0 ? Math.floor(options.maxLogEvents) : DEFAULT_MAX_LOG_EVENTS;
   const sessions = new Map<string, Session>();
   const clients = new Map<string, { sessionId: string; client: ClientState }>();
   let info: DaemonInfo | null = null;
@@ -304,11 +309,53 @@ export async function runDaemon(options: DaemonOptions = {}): Promise<void> {
     }
   };
 
+  const appendToLog = (s: Session, logged: LoggedEvent): void => {
+    const tail = s.log.at(-1);
+    if (logged.type === "delta" && tail?.type === "delta") {
+      s.log[s.log.length - 1] = {
+        type: "delta",
+        text: String(tail.text ?? "") + String(logged.text ?? ""),
+        seq: logged.seq,
+      };
+      return;
+    }
+    if (logged.type === "output" && tail?.type === "output") {
+      const merged = (String(tail.chunk ?? "") + String(logged.chunk ?? "")).slice(-MAX_OUTPUT_CHUNK_CHARS);
+      s.log[s.log.length - 1] = { type: "output", chunk: merged, seq: logged.seq };
+      return;
+    }
+    // Keep only the latest snapshot for transient/state events so long sessions stay compact.
+    if (logged.type === "activity" || logged.type === "catalog") {
+      const idx = s.log.findIndex((item) => item.type === logged.type);
+      if (idx !== -1) s.log.splice(idx, 1);
+    }
+    s.log.push(logged);
+    if (s.log.length <= maxLogEvents) return;
+    const pinned = new Set<number>();
+    const keepLatest = (type: string) => {
+      const idx = s.log.findLastIndex((item) => item.type === type);
+      if (idx !== -1) pinned.add(idx);
+    };
+    keepLatest("hello");
+    keepLatest("catalog");
+    keepLatest("chrome");
+    let drop = s.log.length - maxLogEvents;
+    const next: LoggedEvent[] = [];
+    for (let i = 0; i < s.log.length; i++) {
+      if (drop > 0 && !pinned.has(i)) {
+        drop -= 1;
+        continue;
+      }
+      next.push(s.log[i]!);
+    }
+    s.log = next;
+  };
+
   const logEvent = (s: Session, event: BridgeEvent): LoggedEvent => {
     s.seq += 1;
     s.updatedAt = nowIso();
     const logged = { ...event, seq: s.seq } as LoggedEvent;
-    s.log.push(logged);
+    appendToLog(s, logged);
     broadcast(s, logged);
     return logged;
   };

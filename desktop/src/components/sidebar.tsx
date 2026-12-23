@@ -1,4 +1,4 @@
-import { ChevronsUpDown, FolderPlus, KeyRound, LogIn, Plus, Search, Trash2, UserRound } from "lucide-react";
+import { ChevronsUpDown, FolderPlus, KeyRound, LogIn, Plus, Search, Settings, Trash2, UserRound } from "lucide-react";
 import { useState } from "react";
 import { AddAccount, type AddMethod } from "@/components/add-account";
 import { Combobox } from "@/components/combobox";
@@ -11,15 +11,16 @@ import { cn } from "@/lib/utils";
 import { folderKey, folderName, type Session, type Usage } from "@/bridge";
 import type { State } from "@/state";
 
-export type LiveInfo = { sessionId: string | null; busy: boolean; live: boolean };
+export type LiveInfo = { sessionId: string | null; busy: boolean; live: boolean; account?: string };
 
 type Props = {
   renameSession: (id: string, title: string) => void; deleteSession: (id: string) => void;
   deleteProject: (path: string) => void;
   usage: Usage | null | undefined;
+  usageAt?: number;
   state: State; selectedId?: string | null; cwd: string; mini: boolean; live: LiveInfo[];
   projects: string[]; newSession: (path: string) => void;
-  openFolder: () => void; search: () => void; command: (text: string) => void; open: (session: Session) => void;
+  openFolder: () => void; search: () => void; openSettings: () => void; settingsOpen?: boolean; command: (text: string) => void; open: (session: Session) => void;
 };
 
 /** Sessions by project folder: the open folder first, then by latest activity, then folders without any. */
@@ -46,7 +47,7 @@ const branch = [
 
 const initial = (text: string) => (text.match(/[\p{L}\p{N}]/u)?.[0] ?? "?").toUpperCase();
 
-export function Sidebar({ renameSession, deleteSession, deleteProject, usage, state, selectedId, cwd, mini, live, projects: opened, newSession, openFolder, search, command, open }: Props) {
+export function Sidebar({ renameSession, deleteSession, deleteProject, usage, usageAt, state, selectedId, cwd, mini, live, projects: opened, newSession, openFolder, search, openSettings, settingsOpen, command, open }: Props) {
   const { catalog, busy } = state;
   const selected = selectedId !== undefined ? selectedId : catalog?.sessionId;
   const accounts = catalog?.accounts ?? [];
@@ -78,6 +79,7 @@ export function Sidebar({ renameSession, deleteSession, deleteProject, usage, st
     return (
       <div className="flex h-full w-14 flex-col items-center gap-1 px-2 py-2">
         <Button variant="ghost" size="icon" className="size-8" title="Search (Ctrl K)" aria-label="Search" onClick={search}><Search /></Button>
+        <Button variant={settingsOpen ? "secondary" : "ghost"} size="icon" className="size-8" title="Settings" aria-label="Settings" onClick={openSettings}><Settings /></Button>
         {addProject}
         <nav className="flex min-h-0 w-full flex-1 flex-col items-center gap-1 overflow-y-auto">
           {projects.map(([key, project]) => (
@@ -95,7 +97,7 @@ export function Sidebar({ renameSession, deleteSession, deleteProject, usage, st
             </div>
           ))}
         </nav>
-        {catalog && <UsageMeter account={catalog.account} usage={usage} mini />}
+        {catalog && <UsageMeter account={catalog.account} usage={usage} fetchedAt={usageAt} mini />}
         {account("text-muted-foreground hover:text-foreground size-8 p-0", <UserRound className="size-4" />)}
       </div>
     );
@@ -104,6 +106,7 @@ export function Sidebar({ renameSession, deleteSession, deleteProject, usage, st
   return (
     <div className="flex h-full w-64 flex-col gap-1 p-2">
       <Button variant="ghost" className="text-muted-foreground justify-start" onClick={search}><Search />Search<kbd className="ml-auto font-mono text-[11px]">Ctrl K</kbd></Button>
+      <Button variant={settingsOpen ? "secondary" : "ghost"} className={cn("justify-start", !settingsOpen && "text-muted-foreground")} onClick={openSettings}><Settings />Settings</Button>
       <div className="flex items-center justify-between pl-2">
         <h2 className="text-muted-foreground text-xs font-medium">Projects</h2>
         {addProject}
@@ -127,12 +130,16 @@ export function Sidebar({ renameSession, deleteSession, deleteProject, usage, st
               </summary>
               {/* A trunk under the project icon, with a rounded branch into each session. */}
               <div className="ml-5">
-                {project.sessions.map((s) => (
-                  <div key={s.id} className={branch}>
-                    <SessionRow session={s} active={s.id === selected} live={Boolean(liveOf(s.id))} running={Boolean(liveOf(s.id)?.busy)} open={() => open(s)}
-                      rename={(title) => renameSession(s.id, title)} remove={() => deleteSession(s.id)} />
-                  </div>
-                ))}
+                {project.sessions.map((s) => {
+                  const info = liveOf(s.id);
+                  const differs = Boolean(info?.account && catalog?.account && info.account !== catalog.account);
+                  return (
+                    <div key={s.id} className={branch}>
+                      <SessionRow session={s} active={s.id === selected} live={Boolean(info)} running={Boolean(info?.busy)} account={info?.account} showAccount={differs} open={() => open(s)}
+                        rename={(title) => renameSession(s.id, title)} remove={() => deleteSession(s.id)} />
+                    </div>
+                  );
+                })}
               </div>
             </details>
             <div className="absolute top-0.5 right-1 flex items-center gap-0.5">
@@ -144,7 +151,7 @@ export function Sidebar({ renameSession, deleteSession, deleteProject, usage, st
           </div>
         ))}
       </nav>
-      {catalog && <UsageMeter account={catalog.account} usage={usage} mini={false} />}
+      {catalog && <UsageMeter account={catalog.account} usage={usage} fetchedAt={usageAt} mini={false} />}
       {account("w-full justify-between border", <><span className="truncate">{catalog?.account ?? "Account"}</span><ChevronsUpDown className="size-3.5 shrink-0 opacity-50" /></>)}
     </div>
   );

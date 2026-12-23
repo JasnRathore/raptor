@@ -310,6 +310,27 @@ describe("/account in a session", () => {
     assert.match(cookieOf(fake.completions()[0]!), new RegExp(DEFAULT_KEY));
   });
 
+  it("falls back to another saved account at startup when active and default both fail auth", async () => {
+    const accounts = { expired: "sk-ant-sid01-nope", second: SECOND_KEY };
+    const fake = await startFakeClaude([{ text: "Recovered." }], { sessionKeys: [SECOND_KEY] });
+    fakes.push(fake);
+    const home = path.join(tmpRoot, "startup-fallback-home");
+    const workspace = path.join(tmpRoot, "startup-fallback-ws");
+    await fsp.mkdir(home, { recursive: true });
+    await fsp.mkdir(workspace, { recursive: true });
+    await fsp.writeFile(
+      path.join(home, "config.json"),
+      JSON.stringify({ sessionKey: "sk-ant-sid01-dead-default", accounts, activeAccount: "expired" }),
+      "utf8",
+    );
+    const result = await runCli(fake, workspace, home, "hello\n/exit\n");
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, /Recovered\./);
+    assert.match(cookieOf(fake.completions()[0]!), new RegExp(SECOND_KEY));
+    const cfg = await loadConfig(getConfigPaths({ RAPTOR_HOME: home, HOME: home, USERPROFILE: home }));
+    assert.equal(cfg?.activeAccount, "second");
+  });
+
   it("does not offer a switch when there is no other account", async () => {
     const limited: FakeTurn = { httpError: { status: 429, body: { error: { type: "rate_limit_error", message: "Limit reached" } } } };
     const { fake, home, workspace } = await setup("alone", [limited], {});
@@ -350,5 +371,33 @@ describe("/account in a session", () => {
       assert.match(cookieOf(completions[0]!), new RegExp(DEFAULT_KEY));
       assert.match(cookieOf(completions[1]!), new RegExp(SECOND_KEY));
     }
+  });
+
+  it("skips accounts already known to be cooling down in another session", async () => {
+    const limited = (hours: number): FakeTurn => ({
+      httpError: { status: 429, body: { resets_at: Math.floor(Date.now() / 1000) + hours * 3600 } },
+    });
+    const { fake, home, workspace } = await setup(
+      "shared-cooldown",
+      [limited(5), limited(6), { text: "Third ok." }, limited(5), { text: "Third again." }],
+      { second: SECOND_KEY, third: THIRD_KEY },
+    );
+
+    // First session discovers default and second are exhausted and succeeds on third.
+    const first = await runCli(fake, workspace, home, "first run\n/exit\n");
+    assert.equal(first.code, 0, first.stderr);
+    assert.match(first.stdout, /Third ok\./);
+    assert.equal(fake.completions().length, 3);
+
+    // Switch back to default and run a second session: it should skip cooling `second`
+    // and jump straight to `third` without wasting a 429 request on `second`.
+    const switchBack = await runCli(fake, workspace, home, "/account use default\n/exit\n");
+    assert.equal(switchBack.code, 0, switchBack.stderr);
+    const second = await runCli(fake, workspace, home, "second run\n/exit\n");
+    assert.equal(second.code, 0, second.stderr);
+    assert.match(second.stdout, /Third again\./);
+    assert.equal(fake.completions().length, 5, "should only hit default then jump straight to third");
+    assert.match(cookieOf(fake.completions()[3]!), new RegExp(DEFAULT_KEY));
+    assert.match(cookieOf(fake.completions()[4]!), new RegExp(THIRD_KEY));
   });
 });

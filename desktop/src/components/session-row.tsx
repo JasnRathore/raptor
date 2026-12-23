@@ -5,10 +5,10 @@ import { SessionIcon } from "@/components/session-icon";
 import { cn } from "@/lib/utils";
 import type { Session } from "@/bridge";
 
-type Props = { session: Session; active: boolean; live?: boolean; running?: boolean; open: () => void; rename: (title: string) => void; remove: () => void };
+type Props = { session: Session; active: boolean; live?: boolean; running?: boolean; account?: string; showAccount?: boolean; open: () => void; rename: (title: string) => void; remove: () => void };
 
 /** One session in the sidebar. Rename: the pencil or F2. Delete: the bin or the Delete key, then confirm. */
-export function SessionRow({ session, active, live, running, open, rename, remove }: Props) {
+export function SessionRow({ session, active, live, running, account, showAccount, open, rename, remove }: Props) {
   const [mode, setMode] = useState<"" | "rename" | "delete">("");
   const title = session.title || "Untitled session";
   const action = "hover:bg-background grid size-6 place-items-center rounded";
@@ -48,8 +48,8 @@ export function SessionRow({ session, active, live, running, open, rename, remov
       if (e.key === "Delete" && running) return;
       setMode(e.key === "F2" ? "rename" : "delete");
     }}>
-      <button title={title} onClick={open}
-        className={cn("text-muted-foreground group-hover:text-foreground relative block w-full rounded-md py-1.5 pr-14 pl-10 text-left", active && "text-foreground")}>
+      <button title={account ? title + " (" + account + ")" : title} onClick={open}
+        className={cn("text-muted-foreground group-hover:text-foreground relative flex w-full items-center gap-1.5 rounded-md py-1.5 pr-14 pl-10 text-left", active && "text-foreground")}>
         {active && <motion.span layoutId="active-session" className="bg-accent absolute inset-0 rounded-md" transition={{ type: "spring", stiffness: 500, damping: 40 }} />}
         <span className="absolute top-1/2 left-2.5 grid size-5 -translate-y-1/2 place-items-center">
           {running ? (
@@ -61,7 +61,12 @@ export function SessionRow({ session, active, live, running, open, rename, remov
             </>
           )}
         </span>
-        <span className="relative block truncate">{title}</span>
+        <span className="relative min-w-0 flex-1 truncate">{title}</span>
+        {showAccount && account && (
+          <span className="bg-muted text-muted-foreground relative shrink-0 rounded px-1 py-0.5 font-mono text-[9px] leading-none" title={"Using account: " + account}>
+            {account}
+          </span>
+        )}
       </button>
       <div className="text-muted-foreground absolute top-1/2 right-1 flex -translate-y-1/2 opacity-0 group-focus-within:opacity-100 group-hover:opacity-100">
         <button className={action} title="Rename (F2)" aria-label={"Rename " + title} onClick={() => setMode("rename")}><Pencil className="size-3.5" /></button>
