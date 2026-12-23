@@ -16,6 +16,8 @@ export interface ProjectInstructions {
   /** Short content hash; changes whenever the text does. */
   hash: string;
   truncated: boolean;
+  /** Characters of text taken up by the skill list, including its label. */
+  catalogChars: number;
 }
 
 export interface LoadedProject {
@@ -101,12 +103,19 @@ export async function loadProjectInstructions(workspaceRoot: string, home: strin
     warnings.push("Project instructions are longer than " + MAX_PROJECT_CHARS + " characters; the rest was cut off.");
   }
   const hash = createHash("sha256").update(text).digest("hex").slice(0, 12);
-  return { project: { text, sources: parts.map((p) => p.label), hash, truncated }, warnings };
+  // The list is last; count what is left of it after any truncation, with the blank line before it.
+  const at = catalog.length > 0 ? text.indexOf("From your skills:\n") : -1;
+  const catalogChars = at < 0 ? 0 : text.length - Math.max(0, at - 2);
+  return { project: { text, sources: parts.map((p) => p.label), hash, truncated, catalogChars }, warnings };
 }
 
 /** One line for the banner and /reload. */
 export function describeProject(project: ProjectInstructions): string {
-  return project.sources.join(" + ") + " (" + project.text.length + " chars" + (project.truncated ? ", truncated" : "") + ")";
+  // The skill list travels with the instructions but is reported on its own line.
+  const files = project.sources.filter((s) => s !== "your skills");
+  if (files.length === 0) return "skill list only";
+  const chars = project.text.length - project.catalogChars;
+  return files.join(" + ") + " (" + chars + " chars" + (project.truncated ? ", truncated" : "") + ")";
 }
 
 /** Sent ahead of the next user message when the project instructions changed mid-conversation. */

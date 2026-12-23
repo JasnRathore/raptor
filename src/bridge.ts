@@ -92,6 +92,15 @@ export class BridgeUi extends Ui {
     else this.note("info", message);
   }
 
+  override printLoaded(info: { project: string | null; skills: number; commands: readonly string[] }): void {
+    if (info.project === null && info.skills === 0 && info.commands.length === 0) return;
+    this.send({ type: "loaded", ...info });
+  }
+
+  override printSkillList(skills: ReadonlyArray<{ name: string; description: string; project: boolean }>): void {
+    this.send({ type: "skills", skills });
+  }
+
   override printWarning(message: string): void {
     this.note("warning", message);
   }

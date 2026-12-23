@@ -592,6 +592,37 @@ export class Ui {
     this.status(this.c.dim(message));
   }
 
+  /** `/skills`: grouped by where they live, one line each, cut to the terminal width. */
+  printSkillList(skills: ReadonlyArray<{ name: string; description: string; project: boolean }>): void {
+    const columns = Math.min((this.err as { columns?: number }).columns ?? 80, 100);
+    const pad = Math.min(28, Math.max(...skills.map((s) => s.name.length + 1)));
+    this.status();
+    this.status(`  ${this.c.bold("Skills")} ${this.c.dim(`(${skills.length}) · /<name> runs one; Claude also loads them when a task matches`)}`);
+    for (const [title, project] of [["This project", true], ["Global", false]] as const) {
+      const group = skills.filter((s) => s.project === project).sort((a, b) => a.name.localeCompare(b.name));
+      if (group.length === 0) continue;
+      this.status();
+      this.status(`  ${this.c.dim(`${title} (${group.length})`)}`);
+      for (const skill of group) {
+        const name = ("/" + skill.name).padEnd(pad);
+        const room = Math.max(20, columns - name.length - 8);
+        const text = skill.description.replace(/\s+/g, " ").trim();
+        const short = text.length > room ? text.slice(0, room - 1).trimEnd() + "…" : text;
+        this.status(`    ${this.c.cyan(name)}  ${this.c.dim(short)}`);
+      }
+    }
+    this.status();
+  }
+
+  /** What was picked up at startup. */
+  printLoaded(info: { project: string | null; skills: number; commands: readonly string[] }): void {
+    if (info.project !== null) this.printInfo("Project instructions: " + info.project + ".");
+    if (info.skills > 0) this.printInfo("Skills: " + info.skills + " available (/skills lists them).");
+    if (info.commands.length > 0) {
+      this.printInfo("Custom commands: " + info.commands.map((n) => "/" + n).join(" ") + " (/commands lists them).");
+    }
+  }
+
   printWarning(message: string): void {
     this.status(this.c.yellow(message));
   }

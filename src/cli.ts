@@ -666,6 +666,11 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       return map;
     };
     let customCommands = withSkills(initialCommands.commands);
+    /** Commands that come from command files, not skills (those are listed by /skills). */
+    const fileCommands = (): CustomCommand[] =>
+      [...customCommands.values()]
+        .filter((c) => path.basename(c.file) !== "SKILL.md")
+        .sort((a, b) => a.name.localeCompare(b.name));
     /** Workspace snapshots for /undo and /redo (interactive sessions only). */
     const snapshots: SnapshotStore | null = interactive ? await SnapshotStore.open({ workspaceRoot, home: paths.home }) : null;
     /** Files queued for the next user message (--attach, /attach); consumed by sendPreparedMessage. */
@@ -2056,7 +2061,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         ui.printWarning("Usage: /commands");
         return;
       }
-      if (customCommands.size === 0) {
+      if (fileCommands().length === 0) {
         ui.printInfo(
           "No custom commands. Add markdown files to .codemode/commands/ (project) or " + paths.home + "/commands/ (global), then /reload or restart.",
           { force: true },
@@ -2064,10 +2069,10 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         return;
       }
       ui.printInfo(
-        "Custom commands (" + customCommands.size + "). Type /name args; $ARGUMENTS and $1..$9 in the template are replaced, and @file mentions are attached:",
+        "Custom commands (" + fileCommands().length + "). Type /name args; $ARGUMENTS and $1..$9 in the template are replaced, and @file mentions are attached:",
         { force: true },
       );
-      for (const cmd of [...customCommands.values()].sort((a, b) => a.name.localeCompare(b.name))) {
+      for (const cmd of fileCommands()) {
         ui.printInfo(formatCustomCommand(cmd), { force: true });
       }
     };
@@ -2453,7 +2458,6 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
             ".",
         );
       }
-      if (project !== null) ui.printInfo("Project instructions: " + describeProject(project) + ".");
       {
         const own = rules.rules.filter((r) => r.source !== "built-in");
         if (own.length > 0) {
@@ -2464,10 +2468,11 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       }
       for (const w of initialProject.warnings) ui.printWarning(w);
       for (const w of initialCommands.warnings) ui.printWarning(w);
-      if (customCommands.size > 0) {
-        const names = [...customCommands.keys()].sort().map((n) => "/" + n).join(" ");
-        ui.printInfo("Custom commands: " + names + " (/commands lists them).");
-      }
+      ui.printLoaded({
+        project: project !== null && project.sources.some((s) => s !== "your skills") ? describeProject(project) : null,
+        skills: skills.length,
+        commands: fileCommands().map((c) => c.name),
+      });
       if (initialEffort !== "medium") ui.printInfo("Effort: " + initialEffort + ".");
 
       {
@@ -2642,8 +2647,13 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
                 if (skills.length === 0) {
                   ui.printInfo("No skills. Add <name>/SKILL.md under .codemode/skills, .claude/skills, .agents/skills or " + paths.home + "/skills, then /reload.", { force: true });
                 } else {
-                  ui.printInfo("Skills (" + skills.length + "). Claude loads one when a task matches; /<name> runs it now:", { force: true });
-                  for (const s of skills) ui.printInfo("  /" + s.name + "  " + s.description, { force: true });
+                  ui.printSkillList(
+                    skills.map((s) => ({
+                      name: s.name,
+                      description: s.description,
+                      project: !path.relative(workspaceRoot, s.dir).startsWith("..") && !path.isAbsolute(path.relative(workspaceRoot, s.dir)),
+                    })),
+                  );
                 }
                 break;
               case "attach": {

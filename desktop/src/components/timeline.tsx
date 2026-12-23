@@ -1,12 +1,13 @@
-import { Check, ChevronRight, CircleAlert, LoaderCircle, FileDiff, SquareTerminal, Wrench } from "lucide-react";
+import { Check, ChevronRight, CircleAlert, FileText, LoaderCircle, FileDiff, Sparkles, SquareTerminal, Wrench } from "lucide-react";
 import { motion } from "motion/react";
 import { memo, useState, type ReactNode } from "react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { cn } from "@/lib/utils";
-import type { Item, Row } from "@/state";
+import type { Item, Row, SkillEntry } from "@/state";
 
 export const diffColor = (line: string) =>
   line.startsWith("@@") ? "text-muted-foreground" : line.startsWith("+") ? "bg-add/10 text-add" : line.startsWith("-") ? "bg-destructive/10 text-destructive" : "";
@@ -96,6 +97,54 @@ function CodeBlock({ children }: { children?: ReactNode }) {
   );
 }
 
+function Loaded({ project, skills, commands }: Extract<Item, { kind: "loaded" }>) {
+  const chip = "bg-card flex items-center gap-1.5 rounded-full border px-2.5 py-1";
+  return (
+    <div className="text-muted-foreground flex flex-wrap gap-1.5 text-xs">
+      {project && <span className={chip} title={project}><FileText className="size-3" />{project.replace(/ \(.*\)$/, "")}</span>}
+      {skills > 0 && <span className={chip} title="Type /skills to browse them"><Sparkles className="size-3" />{skills} {skills === 1 ? "skill" : "skills"}</span>}
+      {commands.length > 0 && <span className={chip} title={commands.map((name) => "/" + name).join("  ")}><SquareTerminal className="size-3" />{commands.length} {commands.length === 1 ? "command" : "commands"}</span>}
+    </div>
+  );
+}
+
+function Skills({ skills }: { skills: SkillEntry[] }) {
+  const [query, setQuery] = useState("");
+  const needle = query.trim().toLowerCase();
+  const found = skills.filter((s) => (s.name + " " + s.description).toLowerCase().includes(needle)).sort((a, b) => a.name.localeCompare(b.name));
+  return (
+    <Collapsible defaultOpen className="bg-card rounded-lg border text-sm">
+      <CollapsibleTrigger className="group flex w-full items-center gap-2 px-3 py-2 text-left">
+        <Sparkles className="text-brand size-3.5 shrink-0" />
+        <span className="flex-1">Skills <span className="text-muted-foreground">{skills.length}</span></span>
+        <ChevronRight className="text-muted-foreground size-3.5 shrink-0 transition-transform group-data-[state=open]:rotate-90" />
+      </CollapsibleTrigger>
+      <CollapsibleContent className="border-t">
+      <div className="px-3 pt-2">
+        <Input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Filter" aria-label="Filter skills" className="h-7 text-xs" />
+      </div>
+      <div className="max-h-80 overflow-auto px-3 pb-2">
+        {([["This project", true], ["Global", false]] as const).map(([title, project]) => {
+          const group = found.filter((s) => s.project === project);
+          return group.length > 0 && (
+            <div key={title}>
+              <div className="text-muted-foreground pt-2 pb-1 text-xs">{title}</div>
+              {group.map((s) => (
+                <div key={s.name} className="py-1" title={s.description}>
+                  <div className="font-mono text-xs">/{s.name}</div>
+                  <div className="text-muted-foreground truncate text-xs">{s.description}</div>
+                </div>
+              ))}
+            </div>
+          );
+        })}
+        {found.length === 0 && <div className="text-muted-foreground pt-2 text-xs">No skills match.</div>}
+      </div>
+      </CollapsibleContent>
+    </Collapsible>
+  );
+}
+
 function Entry({ item }: { item: Item }) {
   switch (item.kind) {
     case "user":
@@ -115,6 +164,10 @@ function Entry({ item }: { item: Item }) {
       return <div className={cn("text-muted-foreground text-xs whitespace-pre-wrap", item.level === "warning" && "text-warn", item.level === "error" && "text-destructive border-destructive/40 rounded-lg border px-3 py-2")}>{item.text}</div>;
     case "section":
       return <Fold title={item.title} open><Text text={item.body} /></Fold>;
+    case "loaded":
+      return <Loaded {...item} />;
+    case "skills":
+      return <Skills skills={item.skills} />;
     case "step":
       return <Step rows={item.rows} done={item.done} />;
   }

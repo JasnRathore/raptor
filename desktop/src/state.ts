@@ -5,11 +5,14 @@ export type Row =
   | { kind: "script"; code: string }
   | { kind: "tool"; ok: boolean; text: string; diff: string[] }
   | { kind: "output" | "result"; ok: boolean; text: string };
+export type SkillEntry = { name: string; description: string; project: boolean };
 export type Item = { id: number } & (
   | { kind: "user"; text: string }
   | { kind: "assistant"; text: string; open: boolean }
   | { kind: "note"; level: string; text: string }
   | { kind: "section"; title: string; body: string }
+  | { kind: "loaded"; project: string | null; skills: number; commands: string[] }
+  | { kind: "skills"; skills: SkillEntry[] }
   | { kind: "step"; rows: Row[]; done: boolean }
 );
 export type State = {
@@ -41,6 +44,8 @@ export function reduce(state: State, e: BridgeEvent): State {
     case "summary":
       return add({ kind: "note", level: "info", text: `${e.model} · ${e.requests} ${e.requests === 1 ? "request" : "requests"} · ${Math.round(e.ms / 1000)}s` });
     case "section": return add({ kind: "section", title: e.title, body: e.body });
+    case "loaded": return add({ kind: "loaded", project: e.project, skills: e.skills, commands: e.commands });
+    case "skills": return add({ kind: "skills", skills: e.skills });
     case "exec": return add({ kind: "step", rows: [{ kind: "script", code: e.code }], done: false });
     case "tool": return row({ kind: "tool", ok: e.ok, text: e.text, diff: e.diff });
     case "output": {

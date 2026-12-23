@@ -104,7 +104,14 @@ export function parseCommandFile(raw: string): ParsedMarkdown {
       for (let i = 1; i < end; i++) {
         const match = /^([A-Za-z][\w-]*)\s*:\s*(.*)$/.exec(lines[i]!.trim());
         if (match === null) continue;
-        meta[(match[1] ?? "").toLowerCase()] = stripQuotes((match[2] ?? "").trim());
+        let value = (match[2] ?? "").trim();
+        // YAML block scalars (`>-`, `|`): the value is the indented lines that follow.
+        if (/^[>|][+-]?$/.test(value)) {
+          const block: string[] = [];
+          while (i + 1 < end && /^(\s|$)/.test(lines[i + 1]!)) block.push(lines[++i]!.trim());
+          value = block.join(" ").trim();
+        }
+        meta[(match[1] ?? "").toLowerCase()] = stripQuotes(value);
       }
       body = lines.slice(end + 1).join("\n");
     }
