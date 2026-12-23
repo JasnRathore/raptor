@@ -65,6 +65,7 @@ export function App() {
   const pendingSends = useRef(new Map<number, object[]>());
   const transcriptWaiters = useRef(new Map<number, { key: number; helper: number }>());
   const nextRequest = useRef(1000);
+  const changesWaiters = useRef(new Map<number, number>()); // request id → previewed session waiting for its diff
   const liveKeys = useRef<number[]>([]);
   liveKeys.current = Object.values(store.sessions)
     .filter((s) => s.live && !s.attaching && !s.state.ended)
@@ -252,7 +253,19 @@ export function App() {
     setReviewWidth(next);
     try { localStorage.setItem("reviewWidth", String(Math.round(next))); } catch {}
   };
-  const refresh = () => { if (active?.live) send({ type: "request", id: 1, method: "changes" }); };
+  // A previewed session has no bridge of its own, so borrow one running in the same folder; with none, wake it.
+  const refresh = () => {
+    if (activeKey === null || !active || active.state.ended) return;
+    const request = { type: "request", id: 1, method: "changes" };
+    if (active.live) return send(request);
+    const helper = Object.values(storeRef.current.sessions).find(
+      (s) => s.live && !s.attaching && !s.state.ended && folderKey(s.cwd) === folderKey(active.cwd),
+    );
+    if (!helper) return send(request);
+    const id = ++nextRequest.current;
+    changesWaiters.current.set(id, activeKey);
+    postTo(helper.key, { ...request, id });
+  };
 
   useEffect(() => {
     // Listen once, then start the first session (also under StrictMode's double effect).
@@ -268,6 +281,12 @@ export function App() {
             result: event.error ? null : (event.result as Transcript),
             ...(event.error ? { error: String(event.error) } : {}),
           });
+          return;
+        }
+        const previewKey = event.type === "response" && typeof event.id === "number" ? changesWaiters.current.get(event.id) : undefined;
+        if (previewKey !== undefined) {
+          changesWaiters.current.delete(event.id as number);
+          dispatch({ type: "bridge", key: previewKey, event: { ...event, id: 1 } });
           return;
         }
         dispatch({ type: "bridge", key: id, event });
@@ -315,7 +334,7 @@ export function App() {
   }, [activeKey]);
 
   // Keep the diff current: when the panel opens, the session changes, and after each task.
-  useEffect(() => { if (review && activeKey !== null && activeLive && !state.busy) postTo(activeKey, { type: "request", id: 1, method: "changes" }); }, [review, activeKey, activeLive, state.busy]);
+  useEffect(() => { if (review && !state.busy && !state.loading) refresh(); }, [review, activeKey, activeLive, state.busy, state.loading]);
   useEffect(() => { stick.current = true; setAway(false); }, [activeKey]);
   useLayoutEffect(() => {
     if (stick.current) scroll.current?.scrollTo({ top: scroll.current.scrollHeight });

@@ -370,7 +370,7 @@ async function readWorkspaceChanges(workspaceRoot: string): Promise<{ repository
   let patch = await runGit(workspaceRoot, [...diffArgs, "HEAD"]);
   // A repository with no commits yet has no HEAD to compare against.
   if (patch.code !== 0) patch = await runGit(workspaceRoot, diffArgs);
-  return { repository: true, status: status.stdout.slice(0, 20_000), patch: patch.stdout.slice(0, 200_000) };
+  return { repository: true, status: status.stdout.slice(0, 1_000_000), patch: patch.stdout.slice(0, 200_000) };
 }
 
 /** `/diff`: show what changed in the workspace and how to undo it. */

@@ -38,7 +38,7 @@ function byProject(sessions: Session[], cwd: string, opened: string[]) {
 /** Tree lines beside a session: a rounded elbow into the row, and the trunk going on unless it is the last. */
 const branch = [
   "relative flow-root pl-3 [--tree:color-mix(in_oklab,var(--muted-foreground)_40%,var(--background))]",
-  "before:absolute before:top-0 before:left-0 before:h-1/2 before:w-3 before:rounded-bl-lg before:border-b before:border-l before:border-(--tree)",
+  "before:absolute before:top-0 before:left-0 before:h-1/2 before:w-3 before:rounded-bl-[4px] before:border-b before:border-l before:border-(--tree)",
   "after:absolute after:inset-y-0 after:left-0 after:border-l after:border-(--tree) last:after:hidden",
   // The first one reaches up to the project row.
   "first:before:-top-1 first:before:h-[calc(50%+0.25rem)]",
