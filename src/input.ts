@@ -52,6 +52,12 @@ export interface PromptReader {
   takeQueued(accept: (line: string) => boolean): string[];
   /** Set by graphical front ends, which can open a browser for sign-in without a TTY. */
   readonly graphical?: boolean;
+  /**
+   * Sign in through the front end's own window (used by the desktop app's
+   * embedded webview). Returns the sessionKey, or null when cancelled.
+   * Readers without it fall back to an external browser.
+   */
+  signIn?(url: string): Promise<string | null>;
   /** True when pick() can show a list (a real terminal). */
   readonly canPick: boolean;
   /** Choose one item with the arrow keys. Resolves its index, or null when cancelled. */

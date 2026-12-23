@@ -470,7 +470,7 @@ export function App() {
             <CommandItem onSelect={run(() => setSidebar((v) => !v))}><PanelLeft />Toggle sidebar</CommandItem>
           </CommandGroup>
           <CommandGroup heading="Accounts">
-            <CommandItem disabled={state.busy} onSelect={run(() => setAdding("login"))}><LogIn />Add account: sign in with browser</CommandItem>
+            <CommandItem disabled={state.busy} onSelect={run(() => setAdding("login"))}><LogIn />Add account: sign in</CommandItem>
             <CommandItem disabled={state.busy} onSelect={run(() => setAdding("add"))}><KeyRound />Add account: use sessionKey</CommandItem>
             {sidebarCatalog?.accounts.filter((a) => a !== account).map((a) => (
               <CommandItem key={a} value={"account " + a} disabled={state.busy} onSelect={run(() => command("/account use " + a))}><User />Switch to {a}</CommandItem>

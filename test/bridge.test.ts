@@ -14,6 +14,7 @@ type Event = { type: string } & Record<string, any>;
 
 interface BridgeOptions {
   sessionKeys?: string[];
+  sessionKey?: string | null;
   accounts?: Record<string, string>;
   args?: string[];
   setup?: (home: string, cwd: string) => Promise<void>;
@@ -28,9 +29,13 @@ async function startBridge(script: FakeTurn[], opts: BridgeOptions = {}) {
   }
   await opts.setup?.(home, cwd);
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(ANTHROPIC_|CLAUDE|CODEMODE_)/i.test(k)));
+  const sessionKey = opts.sessionKey === undefined ? "sk-ant-sid01-test" : opts.sessionKey;
   const child = spawn(process.execPath, [cliPath, "--bridge", ...(opts.args ?? [])], {
     cwd,
-    env: { ...env, CODEMODE_HOME: home, CODEMODE_NOTIFY: "off", CLAUDE_BASE_URL: fake.url, CLAUDE_SESSION_KEY: "sk-ant-sid01-test" },
+    env: {
+      ...env, CODEMODE_HOME: home, CODEMODE_NOTIFY: "off", CLAUDE_BASE_URL: fake.url,
+      ...(sessionKey ? { CLAUDE_SESSION_KEY: sessionKey } : {}),
+    },
     windowsHide: true,
   });
   const events: Event[] = [];
@@ -100,6 +105,27 @@ describe("desktop bridge", () => {
       bridge.send({ type: "submit", text: "/exit", silent: true });
       await bridge.next("closed");
       assert.equal(await bridge.exited, 0);
+    } finally {
+      await bridge.stop();
+    }
+  });
+
+  it("asks the desktop to sign in in-app with the login url when no session is saved", async () => {
+    const bridge = await startBridge([{ text: "ok" }], { sessionKey: null });
+    try {
+      const login = await bridge.next("question");
+      assert.equal(login.kind, "secret");
+      assert.equal(login.prompt, "Sign in to claude.ai");
+      assert.equal(login.cancellable, true);
+      assert.deepEqual(login.context, { type: "login", url: new URL("/login", bridge.fake.url).href });
+
+      bridge.send({ type: "answer", id: login.id, value: "sk-ant-sid01-test" });
+      const save = await bridge.next("question");
+      assert.equal(save.kind, "confirm");
+      bridge.send({ type: "answer", id: save.id, value: "n" });
+      const catalog = await bridge.next("catalog");
+      assert.equal(catalog.account, "default");
+      assert.ok(catalog.models.length > 0);
     } finally {
       await bridge.stop();
     }

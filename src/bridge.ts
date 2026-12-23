@@ -139,6 +139,11 @@ export class BridgeUi extends Ui {
     this.pendingRequest = { type: "login" };
   }
 
+  /** Marks the next question as a sign-in for the desktop's in-app webview. */
+  requestLogin(url: string): void {
+    this.pendingRequest = { type: "login", url };
+  }
+
   override printExec(code: string): void {
     this.send({ type: "exec", code });
   }
@@ -329,6 +334,13 @@ export class BridgeReader implements PromptReader {
         context: this.ui.takeRequest(),
       });
     });
+  }
+
+  /** Ask the desktop client to sign in in its embedded window (falls back to a prompt). */
+  signIn(url: string): Promise<string | null> {
+    if (this.closed) return Promise.resolve(null);
+    this.ui.requestLogin(url);
+    return this.question("Sign in to claude.ai", { mask: true, kind: "secret", escape: "cancel" });
   }
 
   /** A message typed in the composer: answers the prompt, or queues behind the running task. */

@@ -3,7 +3,7 @@ import { createCompleter } from "./completion.js";
 import { BUILTIN_COMMAND_NAMES } from "./commands.js";
 import { runShellCommand } from "./tools/shell.js";
 import { stripAnsi } from "./tui-core.js";
-import { loginViaBrowser } from "./browser-login.js";
+import { findBrowser, loginViaBrowser, openDefaultBrowser } from "./browser-login.js";
 import { spawn } from "node:child_process";
 import { promises as fsp, mkdtempSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -231,13 +231,32 @@ function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 /**
- * Interactive sign-in: ask for a sessionKey (input hidden), validate it
- * against claude.ai and offer to save it. Invalid or rejected keys re-prompt a
- * few times instead of ending the program. Returns the credential, or null
- * when sign-in failed (the error has already been printed).
+ * Works with any browser on any OS: open the sign-in page in the system
+ * default browser, then ask for the sessionKey cookie value. Used when no
+ * Chromium browser is installed (Firefox, Safari, ...) or automatic sign-in
+ * cannot start.
  */
+async function manualBrowserSignIn(ui: Ui, reader: PromptReader, url: string): Promise<string | null> {
+  const opened = await openDefaultBrowser(url);
+  const host = new URL(url).host;
+  ui.printInfo(
+    (opened ? `Opened ${url} in your default browser.` : `Open ${url} in any browser and sign in.`) +
+      ` To finish, open DevTools (F12, or Develop > Show Web Inspector in Safari), go to Application/Storage > Cookies > ${host}, copy the sessionKey value (starts with sk-ant-sid01-.), and paste it here.`,
+    { force: true },
+  );
+  return reader.question("  Paste your claude.ai sessionKey > ", { mask: true, kind: "secret" });
+}
+
 /** Run the browser sign-in, letting Ctrl+C cancel it. Returns null (after saying why) when it fails. */
 async function browserSignIn(ui: Ui, reader: PromptReader, baseUrl: string | undefined): Promise<string | null> {
+  const url = baseUrl ? new URL("/login", baseUrl).href : "https://claude.ai/login";
+  // A graphical front end with its own sign-in window (the desktop app's
+  // embedded webview) handles the whole flow there. The terminal uses the
+  // external Chromium window or the copy/paste fallback below.
+  if (reader.signIn) return reader.signIn(url);
+  // Without a Chromium browser there is no pipe to read the cookie from, so
+  // use the browser the person already has plus the copy/paste path.
+  if (findBrowser() === null) return manualBrowserSignIn(ui, reader, url);
   const abort = new AbortController();
   const cancel = (): void => abort.abort();
   const previousInterrupt = reader.onInterrupt;
@@ -250,11 +269,14 @@ async function browserSignIn(ui: Ui, reader: PromptReader, baseUrl: string | und
     { force: true },
   );
   try {
-    const url = baseUrl ? new URL("/login", baseUrl).href : undefined;
-    return await loginViaBrowser({ signal: abort.signal, ...(url ? { url } : {}) });
+    return await loginViaBrowser({ signal: abort.signal, ...(baseUrl ? { url: new URL("/login", baseUrl).href } : {}) });
   } catch (err) {
-    ui.printError(errorText(err));
-    return null;
+    if (abort.signal.aborted || /window was closed/i.test(errorText(err))) {
+      ui.printError(errorText(err));
+      return null;
+    }
+    ui.printWarning(`Automatic browser sign-in could not finish (${errorText(err)}). Switching to the manual method.`);
+    return manualBrowserSignIn(ui, reader, url);
   } finally {
     reader.onInterrupt = previousInterrupt;
     reader.onEscape = previousEscape;
@@ -262,6 +284,12 @@ async function browserSignIn(ui: Ui, reader: PromptReader, baseUrl: string | und
   }
 }
 
+/**
+ * Interactive sign-in: ask for a sessionKey (input hidden), validate it
+ * against claude.ai and offer to save it. Invalid or rejected keys re-prompt a
+ * few times instead of ending the program. Returns the credential, or null
+ * when sign-in failed (the error has already been printed).
+ */
 async function loginWithReader(opts: {
   reader: PromptReader;
   ui: Ui;
@@ -271,11 +299,15 @@ async function loginWithReader(opts: {
   const { reader, ui, paths, baseUrl } = opts;
   ui.printLoginIntro();
   for (let attempt = 1; attempt <= MAX_LOGIN_ATTEMPTS; attempt++) {
-    let answer = await reader.question(ui.promptForSessionKey(), { mask: true, kind: "secret" });
-    // Enter on an empty line (in a real terminal) signs in through a browser window instead.
-    if (answer !== null && answer.trim() === "" && (process.stdin.isTTY || reader.graphical === true)) {
+    let answer: string | null;
+    if (reader.signIn) {
       answer = await browserSignIn(ui, reader, baseUrl);
-      if (answer === null) continue;
+    } else {
+      answer = await reader.question(ui.promptForSessionKey(), { mask: true, kind: "secret" });
+      // Enter on an empty line (in a real terminal) signs in through a browser window instead.
+      if (answer !== null && answer.trim() === "" && (process.stdin.isTTY || reader.graphical === true)) {
+        answer = await browserSignIn(ui, reader, baseUrl);
+      }
     }
     if (answer === null) {
       ui.printError(`No sessionKey entered.\n\n${noCredentialsMessage(paths.file)}`);

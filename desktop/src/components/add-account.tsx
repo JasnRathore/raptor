@@ -22,7 +22,7 @@ export function AddAccount({ method, close, command }: { method: AddMethod | nul
         <DialogHeader>
           <DialogTitle>Add account</DialogTitle>
           <DialogDescription>
-            Name it with letters, digits, ".", "_" or "-". {method === "login" ? "A browser opens to sign in." : "You paste its sessionKey next."}
+            Name it with letters, digits, ".", "_" or "-". {method === "login" ? "A sign-in window opens for you to sign in with your email; you can also paste a sessionKey." : "You paste its sessionKey next."}
           </DialogDescription>
         </DialogHeader>
         <Input autoFocus aria-label="Account name" placeholder="work" maxLength={32} value={name}

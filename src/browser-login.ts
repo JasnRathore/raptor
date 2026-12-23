@@ -1,7 +1,11 @@
 /**
- * Sign in through a real browser window instead of pasting a cookie. Edge/Chrome is started with a
- * throwaway profile, the user signs in normally, and the sessionKey cookie is read over the DevTools
- * protocol. The protocol runs over a private pipe (--remote-debugging-pipe), so no port is opened.
+ * Sign in through a real browser window instead of pasting a cookie. A
+ * Chromium-based browser (Edge, Chrome, Brave, Chromium, Vivaldi, Opera, ...) is
+ * started with a throwaway profile, the user signs in normally, and the
+ * sessionKey cookie is read over the DevTools protocol. The protocol runs over
+ * a private pipe (--remote-debugging-pipe), so no port is opened. When no
+ * Chromium browser can be used, callers can fall back to opening the system
+ * default browser and asking for the sessionKey (works with any browser).
  */
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
@@ -12,27 +16,149 @@ import type { Readable, Writable } from "node:stream";
 
 export const BROWSER_LOGIN_TIMEOUT_MS = 5 * 60_000;
 
+/** No usable Chromium-based browser could be launched for automatic sign-in. */
+export class BrowserUnavailableError extends Error {
+  constructor(message = "No usable Chromium browser could be started.") {
+    super(message);
+    this.name = "BrowserUnavailableError";
+  }
+}
+
+/**
+ * Installed Chromium-based browsers in preference order. They all support the
+ * same private DevTools pipe and launch flags, so the sign-in works across
+ * Windows, macOS and Linux without depending on Chrome or Edge specifically.
+ * CODEMODE_BROWSER overrides discovery with one executable.
+ */
+export function findBrowsers(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  exists: (file: string) => boolean = existsSync,
+): string[] {
+  const override = env.CODEMODE_BROWSER?.trim();
+  if (override) return exists(override) ? [override] : [];
+  const candidates: string[] = [];
+  const add = (...files: string[]): void => {
+    for (const file of files) if (file.length > 0 && !candidates.includes(file)) candidates.push(file);
+  };
+  if (platform === "win32") {
+    const roots = [env["ProgramFiles(x86)"], env.ProgramFiles, env.ProgramW6432].filter((r): r is string => !!r);
+    const local = env.LOCALAPPDATA;
+    // Edge and Chrome: the usual installs for most people, first.
+    for (const root of roots) {
+      add(
+        path.win32.join(root, "Microsoft\\Edge\\Application\\msedge.exe"),
+        path.win32.join(root, "Google\\Chrome\\Application\\chrome.exe"),
+      );
+    }
+    if (local) {
+      add(
+        path.win32.join(local, "Microsoft\\Edge\\Application\\msedge.exe"),
+        path.win32.join(local, "Google\\Chrome\\Application\\chrome.exe"),
+      );
+    }
+    // Other Chromium browsers, per-user and machine-wide installs.
+    const apps = [
+      "BraveSoftware\\Brave-Browser\\Application\\brave.exe",
+      "Chromium\\Application\\chrome.exe",
+      "Vivaldi\\Application\\vivaldi.exe",
+      "Programs\\Opera\\opera.exe",
+      "Programs\\Opera\\launcher.exe",
+      "Programs\\Opera GX\\opera.exe",
+      "Programs\\Opera GX\\launcher.exe",
+    ];
+    for (const root of roots) for (const app of apps) add(path.win32.join(root, app));
+    if (local) for (const app of apps) add(path.win32.join(local, app));
+  } else if (platform === "darwin") {
+    const roots = ["/Applications"];
+    for (const home of [env.HOME, env.USERPROFILE]) if (home) roots.push(path.posix.join(home, "Applications"));
+    const apps = [
+      "Google Chrome",
+      "Google Chrome Canary",
+      "Microsoft Edge",
+      "Chromium",
+      "Brave Browser",
+      "Vivaldi",
+      "Opera",
+      "Arc",
+    ];
+    for (const root of roots) {
+      for (const app of apps) add(path.posix.join(root, `${app}.app`, "Contents", "MacOS", app));
+    }
+  } else {
+    const dirs = [
+      ...(env.PATH ?? "").split(":"),
+      "/usr/local/bin",
+      "/usr/bin",
+      "/snap/bin",
+      "/var/lib/flatpak/exports/bin",
+      env.HOME ? path.posix.join(env.HOME, ".local", "bin") : "",
+    ].filter((d) => d.length > 0);
+    const names = [
+      "google-chrome",
+      "google-chrome-stable",
+      "google-chrome-beta",
+      "google-chrome-unstable",
+      "microsoft-edge",
+      "microsoft-edge-stable",
+      "chromium",
+      "chromium-browser",
+      "brave-browser",
+      "brave",
+      "vivaldi",
+      "vivaldi-stable",
+      "opera",
+    ];
+    for (const name of names) for (const dir of dirs) add(path.posix.join(dir, name));
+    // Distro packages and wrappers whose executable is not on PATH.
+    add(
+      "/opt/google/chrome/google-chrome",
+      "/opt/google/chrome/chrome",
+      "/opt/microsoft/msedge/msedge",
+      "/opt/brave.com/brave/brave-browser",
+      "/usr/lib/chromium/chromium",
+      "/usr/lib64/chromium/chromium",
+    );
+    for (const dir of ["/var/lib/flatpak/exports/bin", "/snap/bin"]) {
+      add(
+        path.posix.join(dir, "com.google.Chrome"),
+        path.posix.join(dir, "org.chromium.Chromium"),
+        path.posix.join(dir, "com.microsoft.Edge"),
+        path.posix.join(dir, "com.brave.Browser"),
+        path.posix.join(dir, "com.vivaldi.Vivaldi"),
+        path.posix.join(dir, "com.opera.Opera"),
+      );
+    }
+  }
+  return candidates.filter((file) => exists(file));
+}
+
 /** The first installed Chromium-based browser, or CODEMODE_BROWSER when set. */
 export function findBrowser(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
   exists: (file: string) => boolean = existsSync,
 ): string | null {
-  const override = env.CODEMODE_BROWSER?.trim();
-  if (override) return exists(override) ? override : null;
-  let candidates: string[];
-  if (platform === "win32") {
-    const roots = [env["ProgramFiles(x86)"], env.ProgramFiles, env.LOCALAPPDATA].filter((r): r is string => !!r);
-    const apps = ["Microsoft\\Edge\\Application\\msedge.exe", "Google\\Chrome\\Application\\chrome.exe"];
-    candidates = apps.flatMap((app) => roots.map((root) => path.win32.join(root, app)));
-  } else if (platform === "darwin") {
-    candidates = ["Google Chrome", "Microsoft Edge", "Chromium"].map((n) => `/Applications/${n}.app/Contents/MacOS/${n}`);
-  } else {
-    const names = ["google-chrome", "chromium", "chromium-browser", "microsoft-edge"];
-    const dirs = (env.PATH ?? "").split(":").filter(Boolean);
-    candidates = names.flatMap((n) => dirs.map((d) => path.posix.join(d, n)));
+  return findBrowsers(env, platform, exists)[0] ?? null;
+}
+
+/** Open a URL in the OS default browser without attaching any debugging. */
+export async function openDefaultBrowser(url: string, platform: NodeJS.Platform = process.platform): Promise<boolean> {
+  const [command, args] =
+    platform === "win32" ? ["cmd", ["/c", "start", "", url]]
+    : platform === "darwin" ? ["open", [url]]
+    : ["xdg-open", [url]];
+  try {
+    const child = spawn(command, args, { detached: true, stdio: "ignore", windowsHide: true });
+    await new Promise<void>((resolve, reject) => {
+      child.once("spawn", () => resolve());
+      child.once("error", reject);
+    });
+    child.unref();
+    return true;
+  } catch {
+    return false;
   }
-  return candidates.find((file) => exists(file)) ?? null;
 }
 
 export interface BrowserSession {
@@ -41,20 +167,36 @@ export interface BrowserSession {
   close(): Promise<void>;
 }
 
+/**
+ * Flags for the throwaway sign-in profile. Chromium sets navigator.webdriver
+ * whenever remote debugging is on, which makes Cloudflare/hCaptcha reject the
+ * login as a bot ("human verification fails"); AutomationControlled turns that
+ * signal back off for this ordinary, visible browser window.
+ */
+export const BROWSER_LAUNCH_FLAGS = ["--disable-blink-features=AutomationControlled"] as const;
+
+export function browserLaunchArgs(profile: string, url: string, extraArgs: readonly string[] = []): string[] {
+  return [
+    "--remote-debugging-pipe",
+    `--user-data-dir=${profile}`,
+    "--no-first-run",
+    "--no-default-browser-check",
+    ...BROWSER_LAUNCH_FLAGS,
+    ...extraArgs,
+    url,
+  ];
+}
+
 export async function launchBrowser(executable: string, url: string, extraArgs: string[] = []): Promise<BrowserSession> {
   const profile = await mkdtemp(path.join(tmpdir(), "codemode-login-"));
-  const child = spawn(
-    executable,
-    [
-      "--remote-debugging-pipe",
-      `--user-data-dir=${profile}`,
-      "--no-first-run",
-      "--no-default-browser-check",
-      ...extraArgs,
-      url,
-    ],
-    { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] },
-  );
+  // A throwaway profile should never ask the OS keyring for a password.
+  const platformArgs =
+    process.platform === "darwin" ? ["--use-mock-keychain"]
+    : process.platform === "linux" ? ["--password-store=basic"]
+    : [];
+  const child = spawn(executable, browserLaunchArgs(profile, url, [...platformArgs, ...extraArgs]), {
+    stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"],
+  });
 
   const pending = new Map<number, { resolve: (value: unknown) => void; reject: (err: Error) => void }>();
   let closedError: Error | null = null;
@@ -73,6 +215,23 @@ export async function launchBrowser(executable: string, url: string, extraArgs: 
       resolve();
     });
   });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("The browser did not start.")), 15_000);
+      child.once("spawn", () => {
+        clearTimeout(timer);
+        resolve();
+      });
+      child.once("error", (err) => {
+        clearTimeout(timer);
+        reject(new Error(`Could not start the browser: ${err.message}`));
+      });
+    });
+  } catch (err) {
+    child.kill();
+    await rm(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }).catch(() => {});
+    throw err;
+  }
 
   const input = child.stdio[3] as Writable | null | undefined;
   const output = child.stdio[4] as Readable | null | undefined;
@@ -150,9 +309,22 @@ export async function loginViaBrowser(opts: {
   const host = new URL(url).hostname;
   let launch = opts.launch;
   if (!launch) {
-    const executable = findBrowser();
-    if (executable === null) throw new Error("No Edge or Chrome found. Set CODEMODE_BROWSER, or paste the sessionKey instead.");
-    launch = (target) => launchBrowser(executable, target);
+    const executables = findBrowsers();
+    if (executables.length === 0) {
+      throw new BrowserUnavailableError("No Chromium browser found. Set CODEMODE_BROWSER, or paste the sessionKey instead.");
+    }
+    launch = async (target) => {
+      let lastError: unknown = null;
+      for (const executable of executables) {
+        try {
+          return await launchBrowser(executable, target);
+        } catch (err) {
+          lastError = err;
+        }
+      }
+      const detail = lastError instanceof Error ? ` (${lastError.message})` : "";
+      throw new BrowserUnavailableError(`Could not start a Chromium browser${detail}.`);
+    };
   }
   const deadline = Date.now() + (opts.timeoutMs ?? BROWSER_LOGIN_TIMEOUT_MS);
   const session = await launch(url);
