@@ -3,14 +3,17 @@ type Tauri = {
   core: { invoke<T>(command: string, args?: object): Promise<T> };
   event: { listen(name: string, handler: (event: { payload: [number, string] }) => void): Promise<() => void> };
   window: { getCurrentWindow(): { minimize(): Promise<void>; toggleMaximize(): Promise<void>; isMaximized(): Promise<boolean>; close(): Promise<void> } };
-  dialog: { open(options: { directory: boolean }): Promise<string | null> };
+  dialog: {
+    open(options: { directory?: boolean; multiple?: boolean; title?: string }): Promise<string | string[] | null>;
+  };
 };
 export const tauri = () => (window as unknown as { __TAURI__: Tauri }).__TAURI__;
 export type BridgeEvent = { type: string } & Record<string, any>;
 export type Session = { id: string; title: string; updatedAt: string; workspace: string };
 /** One item of a saved session's transcript, as returned by the `transcript` request. */
 export type HistoryEntry =
-  | { kind: "user" | "assistant"; text: string }
+  | { kind: "user"; text: string; attachments?: string[] }
+  | { kind: "assistant"; text: string }
   | { kind: "exec"; code: string }
   | { kind: "tool"; ok: boolean; text: string; diff?: string[] }
   | { kind: "result"; ok: boolean; ms: number; output: string }
@@ -22,6 +25,8 @@ export type Transcript = {
 /** One key per folder, however its path was written. */
 export const folderKey = (path: string) => path.replace(/\\/g, "/").replace(/\/$/, "").toLowerCase();
 export const folderName = (path: string) => path.split(/[\\/]/).filter(Boolean).pop() ?? "freecode";
+/** Just the last path segment, for showing a file by name with its full path in a tooltip. */
+export const fileName = (path: string) => path.split(/[\\/]/).filter(Boolean).pop() ?? path;
 export type Usage = {
   percent?: number; resetsAt: string | null;
   windows: { key: string; label: string; utilizationPercent?: number; resetsAtMs: number | null }[];

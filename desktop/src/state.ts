@@ -7,7 +7,7 @@ export type Row =
   | { kind: "output" | "result"; ok: boolean; text: string };
 export type SkillEntry = { name: string; description: string; project: boolean };
 export type Item = { id: number } & (
-  | { kind: "user"; text: string }
+  | { kind: "user"; text: string; attachments?: string[] }
   | { kind: "assistant"; text: string; open: boolean }
   | { kind: "note"; level: string; text: string }
   | { kind: "section"; title: string; body: string }
@@ -38,7 +38,12 @@ export function reduce(state: State, e: BridgeEvent): State {
       return last?.kind === "assistant" && last.open ? swap({ ...last, text: last.text + e.text }) : add({ kind: "assistant", text: e.text, open: true });
     case "textEnd": return last?.kind === "assistant" ? swap({ ...last, open: false }) : state;
     case "assistant": return add({ kind: "assistant", text: e.text, open: false });
-    case "user": return add({ kind: "user", text: e.text });
+    case "user": {
+      const attachments = Array.isArray(e.attachments)
+        ? e.attachments.filter((value: unknown): value is string => typeof value === "string" && value.length > 0)
+        : [];
+      return add({ kind: "user", text: e.text, ...(attachments.length > 0 ? { attachments } : {}) });
+    }
     case "note": return add({ kind: "note", level: e.level, text: e.text });
     case "log": return add({ kind: "note", level: "info", text: e.text });
     case "summary":
@@ -137,9 +142,13 @@ function historyItems(history: unknown, firstId: number): { items: Item[]; nextI
     const item = raw as HistoryEntry & Record<string, unknown>;
     const text = typeof item.text === "string" ? item.text : "";
     switch (item.kind) {
-      case "user":
-        add({ kind: "user", text });
+      case "user": {
+        const attachments = Array.isArray(item.attachments)
+          ? item.attachments.filter((value): value is string => typeof value === "string" && value.length > 0)
+          : [];
+        add({ kind: "user", text, ...(attachments.length > 0 ? { attachments } : {}) });
         break;
+      }
       case "assistant":
         add({ kind: "assistant", text, open: false });
         break;

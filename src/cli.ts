@@ -2365,6 +2365,27 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         writeFileSync(file, Buffer.from(String(params.data ?? ""), "base64"));
         queuedAttachments.push(file);
       },
+      // Files picked or dropped in the desktop composer; any absolute path is allowed,
+      // including files outside the workspace. Runs synchronously so the submit message
+      // right after it sees the queue already filled.
+      attachFiles: (params) => {
+        const raw = Array.isArray(params.paths) ? params.paths : [];
+        const seen = new Set(
+          queuedAttachments.map((entry) => {
+            const abs = path.resolve(workspaceRoot, entry);
+            return process.platform === "win32" ? abs.toLowerCase() : abs;
+          }),
+        );
+        for (const value of raw) {
+          if (typeof value !== "string" || value.trim().length === 0) continue;
+          const abs = path.resolve(workspaceRoot, value);
+          const key = process.platform === "win32" ? abs.toLowerCase() : abs;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          queuedAttachments.push(abs);
+        }
+        return { queued: queuedAttachments.length };
+      },
       changes: () => readWorkspaceChanges(workspaceRoot),
       renameSession: async (params) => {
         const title = String(params.title ?? "").trim();

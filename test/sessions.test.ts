@@ -98,6 +98,18 @@ describe("parseSession", () => {
     assert.equal(p.state, null);
     assert.deepEqual(p.exchanges, []);
   });
+
+  it("keeps attachment paths on user history entries", () => {
+    const p = parseSession(
+      row({ type: "session", id: "s", workspace: "/w", createdAt: "t0" }) +
+        row({ type: "user", text: "see these", attachments: ["notes.md", "/tmp/outside.pdf", "", 3] }) +
+        row({ type: "user", text: "plain message" }),
+    );
+    assert.deepEqual(p.history, [
+      { kind: "user", text: "see these", attachments: ["notes.md", "/tmp/outside.pdf"] },
+      { kind: "user", text: "plain message" },
+    ]);
+  });
 });
 
 describe("SessionWriter and SessionStore", () => {

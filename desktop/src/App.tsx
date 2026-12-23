@@ -224,7 +224,7 @@ export function App() {
   };
   const openFolder = async () => {
     const dir = await tauri().dialog.open({ directory: true });
-    if (dir) { revealProject(dir); await start(dir); }
+    if (typeof dir === "string" && dir) { revealProject(dir); await start(dir); }
   };
 
   // Ask for usage when the account changes or a task ends, and every few minutes.

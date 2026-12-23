@@ -1,4 +1,4 @@
-import { Check, ChevronRight, CircleAlert, FileText, LoaderCircle, FileDiff, Sparkles, SquareTerminal, Wrench } from "lucide-react";
+import { Check, ChevronRight, CircleAlert, FileText, LoaderCircle, FileDiff, Paperclip, Sparkles, SquareTerminal, Wrench } from "lucide-react";
 import { motion } from "motion/react";
 import { memo, useState, type ReactNode } from "react";
 import Markdown from "react-markdown";
@@ -6,6 +6,7 @@ import remarkGfm from "remark-gfm";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { fileName } from "@/bridge";
 import { cn } from "@/lib/utils";
 import type { Item, Row, SkillEntry } from "@/state";
 
@@ -148,7 +149,22 @@ function Skills({ skills }: { skills: SkillEntry[] }) {
 function Entry({ item }: { item: Item }) {
   switch (item.kind) {
     case "user":
-      return <div className="bg-muted mt-4 ml-auto w-fit max-w-[85%] rounded-2xl rounded-br-md px-3.5 py-2 text-sm whitespace-pre-wrap">{item.text}</div>;
+      return (
+        <div className="bg-muted mt-4 ml-auto flex w-fit max-w-[85%] flex-col items-end gap-1 rounded-2xl rounded-br-md px-3.5 py-2 text-sm">
+          {item.attachments && item.attachments.length > 0 && (
+            <div className="flex flex-wrap justify-end gap-1">
+              {item.attachments.map((path, i) => (
+                <span key={i} title={path}
+                  className="bg-background/70 text-muted-foreground flex max-w-56 items-center gap-1 rounded-md border px-1.5 py-0.5 text-xs">
+                  <Paperclip className="size-3 shrink-0" />
+                  <span className="truncate">{fileName(path)}</span>
+                </span>
+              ))}
+            </div>
+          )}
+          <div className="whitespace-pre-wrap">{item.text}</div>
+        </div>
+      );
     case "assistant":
       return (
         <div className="prose-chat">

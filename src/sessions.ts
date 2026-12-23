@@ -64,7 +64,8 @@ export interface SessionHeader {
 
 /** One thing that was on screen, for replaying a resumed session. */
 export type HistoryItem =
-  | { kind: "user" | "assistant"; text: string }
+  | { kind: "user"; text: string; attachments?: string[] }
+  | { kind: "assistant"; text: string }
   | { kind: "exec"; code: string }
   | { kind: "tool"; ok: boolean; text: string; diff?: string[] }
   | { kind: "result"; ok: boolean; ms: number; output: string }
@@ -206,9 +207,12 @@ export function parseSession(text: string): ParsedSession {
       case "user": {
         userMessages++;
         const t = str(ev["text"]);
+        const attachments = Array.isArray(ev["attachments"])
+          ? ev["attachments"].filter((value): value is string => typeof value === "string" && value.length > 0)
+          : [];
         // A message sent mid-task belongs to the turn that is already running.
         if (ev["steered"] !== true) sawAssistant = false;
-        if (t !== null) history.push({ kind: "user", text: t });
+        if (t !== null) history.push({ kind: "user", text: t, ...(attachments.length > 0 ? { attachments } : {}) });
         if (title === "" && t !== null) title = oneLine(t, TITLE_CLIP);
         break;
       }

@@ -146,6 +146,41 @@ describe("desktop bridge", () => {
     }
   });
 
+  it("attaches files outside the workspace to the next message and echoes them", async () => {
+    const outside = await fsp.mkdtemp(path.join(os.tmpdir(), "bridge-outside-"));
+    const file = path.join(outside, "notes.md");
+    await fsp.writeFile(file, "outside notes\n", "utf8");
+    const bridge = await startBridge([{ text: "read it" }]);
+    try {
+      await bridge.next("idle");
+      // Both messages are sent together; the attachment request is handled
+      // synchronously before the submit line is read.
+      bridge.send({ type: "request", id: 7, method: "attachFiles", params: { paths: [file] } });
+      bridge.send({ type: "submit", text: "look at this", attachments: [file] });
+      const user = await bridge.next("user");
+      assert.equal(user.text, "look at this");
+      assert.deepEqual(user.attachments, [file]);
+      let note = await bridge.next("note");
+      while (!note.text.startsWith("Attached ")) note = await bridge.next("note");
+      assert.ok(note.text.startsWith("Attached "), note.text);
+      assert.ok(note.text.endsWith("notes.md (document, 1 line, 14 B)"), note.text);
+      await bridge.next("idle");
+      const body = bridge.fake.completions()[0]!.body;
+      assert.deepEqual(body.attachments, [
+        {
+          file_name: "notes.md",
+          file_type: "text/markdown",
+          file_size: 14,
+          extracted_content: "outside notes\n",
+        },
+      ]);
+      assert.deepEqual(body.files, []);
+    } finally {
+      await bridge.stop();
+      await fsp.rm(outside, { recursive: true, force: true });
+    }
+  });
+
   it("reads a saved session's transcript without attaching to it", async () => {
     const bridge = await startBridge([{ text: "unused" }]);
     try {

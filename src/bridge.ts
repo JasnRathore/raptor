@@ -344,12 +344,12 @@ export class BridgeReader implements PromptReader {
   }
 
   /** A message typed in the composer: answers the prompt, or queues behind the running task. */
-  submit(text: string, silent = false): void {
+  submit(text: string, silent = false, attachments: readonly string[] = []): void {
     if (this.closed || text.trim().length === 0) return;
     // Commands sent by the client's buttons are not echoed or remembered.
     if (!silent) {
       this.history.push(text);
-      this.emit({ type: "user", text });
+      this.emit({ type: "user", text, ...(attachments.length > 0 ? { attachments: [...attachments] } : {}) });
     }
     const main = this.main;
     if (main !== null) {
@@ -516,9 +516,15 @@ export function openBridge(options: BridgeOptions = {}): Bridge {
     if (msg === null || typeof msg !== "object") return;
     const id = typeof msg.id === "number" ? msg.id : -1;
     switch (msg.type) {
-      case "submit":
-        if (typeof msg.text === "string") reader.submit(msg.text, msg.silent === true);
+      case "submit": {
+        if (typeof msg.text === "string") {
+          const attachments = Array.isArray(msg.attachments)
+            ? msg.attachments.filter((value): value is string => typeof value === "string" && value.length > 0)
+            : [];
+          reader.submit(msg.text, msg.silent === true, attachments);
+        }
         break;
+      }
       case "answer":
         reader.answer(id, typeof msg.value === "string" ? msg.value : null);
         break;
