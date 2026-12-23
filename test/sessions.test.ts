@@ -115,11 +115,11 @@ describe("parseSession", () => {
 describe("SessionWriter and SessionStore", () => {
   let base: string;
   let dir: string;
-  const WS = path.resolve(os.tmpdir(), "freecode-sessions-ws");
-  const OTHER = path.resolve(os.tmpdir(), "freecode-sessions-other");
+  const WS = path.resolve(os.tmpdir(), "raptor-sessions-ws");
+  const OTHER = path.resolve(os.tmpdir(), "raptor-sessions-other");
 
   before(async () => {
-    base = await fsp.mkdtemp(path.join(os.tmpdir(), "freecode-sess-"));
+    base = await fsp.mkdtemp(path.join(os.tmpdir(), "raptor-sess-"));
     dir = path.join(base, "sessions");
   });
   after(async () => {

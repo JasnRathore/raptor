@@ -9,7 +9,7 @@ import { writeFileAtomic } from "./tools/fsutil.js";
  * Every snapshot is a manifest of the workspace's files (path, size, sha256)
  * pointed at by the age of content-addressed blobs. Snapshots are taken before
  * and after each interactive turn, so /undo steps back one change at a time
- * (whether freecode or you made it) and /redo steps forward again. Nothing
+ * (whether raptor or you made it) and /redo steps forward again. Nothing
  * here touches git; it works the same in any directory.
  */
 
@@ -67,6 +67,8 @@ export interface CaptureResult {
 
 /** Directories never snapshotted (version control and dependencies). */
 const SKIP_DIRS = new Set([".git", "node_modules"]);
+/** Marks a regenerable cache folder, such as Cargo's target/ (https://bford.info/cachedir/). */
+const CACHE_TAG = "CACHEDIR.TAG";
 /** Files bigger than this are left out of snapshots (they are not restored or deleted by undo). */
 export const MAX_SNAPSHOT_FILE_BYTES = 8 * 1024 * 1024;
 const DEFAULT_MAX_SNAPSHOTS = 50;
@@ -160,6 +162,7 @@ export class SnapshotStore {
   private readonly maxSnapshots: number;
   private state: StoreState = { version: 1, cursor: -1, nextSeq: 1, snapshots: [] };
   private readonly manifests = new Map<number, Manifest>();
+  /** Saved to disk so a new process does not re-read and re-hash every file. */
   private statCache = new Map<string, CachedStat>();
   /** Non-null when the store could not be opened; the reason is shown by /undo. */
   unavailableReason: string | null = null;
@@ -203,6 +206,7 @@ export class SnapshotStore {
         }
         store.state = { version: 1, cursor, nextSeq: parsed.nextSeq, snapshots: kept };
       }
+      await store.loadStatCache();
     } catch (err) {
       store.unavailableReason = err instanceof Error ? err.message : String(err);
     }
@@ -255,6 +259,21 @@ export class SnapshotStore {
     return this.state.cursor;
   }
 
+  private get statCachePath(): string {
+    return path.join(this.dir, "stat-cache.json");
+  }
+
+  private async loadStatCache(): Promise<void> {
+    try {
+      // A cached hash skips writing the blob, so drop entries whose blob was pruned.
+      const blobs = new Set(await fsp.readdir(this.blobsDir));
+      const rows = JSON.parse(await fsp.readFile(this.statCachePath, "utf8")) as Array<[string, CachedStat]>;
+      this.statCache = new Map(rows.filter(([, entry]) => blobs.has(entry.hash)));
+    } catch {
+      /* missing or damaged: hash everything again */
+    }
+  }
+
   private manifestPath(seq: number): string {
     return path.join(this.dir, "snapshot-" + seq + ".json");
   }
@@ -301,6 +320,8 @@ export class SnapshotStore {
       } catch {
         continue;
       }
+      // Build output can be gigabytes, and every message would wait while it is read.
+      if (dir.rel !== "" && entries.some((entry) => entry.name === CACHE_TAG && entry.isFile())) continue;
       for (const entry of entries) {
         const rel = dir.rel.length === 0 ? entry.name : dir.rel + "/" + entry.name;
         const abs = path.join(dir.abs, entry.name);
@@ -355,6 +376,8 @@ export class SnapshotStore {
     try {
       const { manifest, cache } = await this.scanWorkspace();
       this.statCache = cache;
+      // Best-effort: without it the next process is only slower.
+      await writeFileAtomic(this.statCachePath, JSON.stringify([...cache])).catch(() => undefined);
       const current = await this.currentManifest();
       if (current !== null && sameManifest(current, manifest)) return { ok: true, changed: false };
 
@@ -416,6 +439,19 @@ export class SnapshotStore {
     }
   }
 
+  private async inCacheDir(rel: string): Promise<boolean> {
+    const parts = rel.split("/").slice(0, -1);
+    for (let depth = parts.length; depth > 0; depth--) {
+      try {
+        await fsp.access(path.join(this.workspaceRoot, ...parts.slice(0, depth), CACHE_TAG));
+        return true;
+      } catch {
+        /* not tagged */
+      }
+    }
+    return false;
+  }
+
   private async restoreManifest(target: Manifest): Promise<{ filesRestored: number; filesRemoved: number }> {
     const current = await this.currentManifest();
     const root = this.workspaceRoot;
@@ -447,7 +483,8 @@ export class SnapshotStore {
       const existing = current?.files[rel];
       if (existing !== undefined && existing.hash === entry.hash) continue;
       const abs = safePath(root, rel);
-      if (abs === null) continue;
+      // Snapshots taken before cache folders were skipped still list their files.
+      if (abs === null || (await this.inCacheDir(rel))) continue;
       let data: Buffer;
       try {
         data = await fsp.readFile(this.blobPath(entry.hash));

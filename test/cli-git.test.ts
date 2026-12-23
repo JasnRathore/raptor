@@ -10,7 +10,7 @@ import { startFakeClaude, type FakeClaude } from "./fake-claude.js";
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const cliPath = path.join(projectRoot, "dist", "cli.js");
 const gitAvailable = spawnSync("git", ["--version"], { encoding: "utf8" }).status === 0;
-const missingConfig = path.join(os.tmpdir(), "freecode-test-no-gitconfig");
+const missingConfig = path.join(os.tmpdir(), "raptor-test-no-gitconfig");
 const F = "```";
 const execBlock = (code: string): string => F + "exec\n" + code + "\n" + F + "\n";
 
@@ -79,7 +79,7 @@ describe("git namespace (fake claude.ai web API)", () => {
 
   before(async () => {
     assert.ok(existsSync(cliPath), "run npm run build first (npm test does)");
-    tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "freecode-cli-git-"));
+    tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "raptor-cli-git-"));
   });
   after(async () => {
     await fsp.rm(tmpRoot, { recursive: true, force: true });

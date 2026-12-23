@@ -4,7 +4,7 @@ import path from "node:path";
 import { normalizeCookieInput, parseCookieHeader, sessionKeyOf } from "./claude-web.js";
 
 export interface StoredConfig {
-  /** Saved claude.ai `sessionKey` cookie value (the shape freecode writes). */
+  /** Saved claude.ai `sessionKey` cookie value (the shape raptor writes). */
   sessionKey?: string;
   /** Alternative: a full Cookie header. */
   cookie?: string;
@@ -51,7 +51,7 @@ function mergeCookie(jar: Map<string, string>, raw: string): void {
   for (const [name, value] of parseCookieHeader(normalizeCookieInput(raw))) jar.set(name, value);
 }
 
-/** Where freecode keeps its config. `CODEMODE_HOME` overrides `~/.codemode`. */
+/** Where raptor keeps its config. `CODEMODE_HOME` overrides `~/.codemode`. */
 export function getConfigPaths(env: NodeJS.ProcessEnv = process.env): ConfigPaths {
   const override = env.CODEMODE_HOME?.trim();
   const home = override && override.length > 0 ? path.resolve(override) : path.join(os.homedir(), ".codemode");
@@ -205,7 +205,15 @@ async function withConfigLock<T>(paths: ConfigPaths, fn: () => Promise<T>): Prom
     try {
       handle = await fsp.open(lockFile, "wx", 0o600);
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      const code = (err as NodeJS.ErrnoException).code;
+      // Windows reports EPERM, not EEXIST, while a released lock is still being deleted.
+      const deleting = code === "EPERM" && process.platform === "win32";
+      if (code !== "EEXIST" && !deleting) throw err;
+      // Checked before the stat so that a lasting EPERM (no lock file to stat) still ends.
+      if (Date.now() - started > CONFIG_LOCK_TIMEOUT_MS) {
+        if (deleting) throw err;
+        throw new Error(`Timed out waiting for ${lockFile}.`);
+      }
       try {
         const info = await fsp.stat(lockFile);
         if (Date.now() - info.mtimeMs > CONFIG_LOCK_STALE_MS) {
@@ -213,10 +221,7 @@ async function withConfigLock<T>(paths: ConfigPaths, fn: () => Promise<T>): Prom
           continue;
         }
       } catch {
-        continue; // the holder released it between our open and stat
-      }
-      if (Date.now() - started > CONFIG_LOCK_TIMEOUT_MS) {
-        throw new Error(`Timed out waiting for ${lockFile}.`);
+        // Released between our open and stat: retry after the usual short wait.
       }
       await new Promise((resolve) => setTimeout(resolve, CONFIG_LOCK_RETRY_MS + Math.random() * 20));
       continue;

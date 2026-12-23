@@ -8,7 +8,7 @@ const row = (o: Record<string, unknown>): string => JSON.stringify(o) + "\n";
 describe("compaction prompts", () => {
   it("asks for a plain-text handoff summary without tools", () => {
     const req = buildCompactionRequest();
-    assert.match(req, /^\[freecode\] This conversation has grown long/);
+    assert.match(req, /^\[raptor\] This conversation has grown long/);
     assert.match(req, /handoff summary/);
     assert.match(req, /do not use an exec block/);
   });

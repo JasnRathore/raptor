@@ -17,4 +17,4 @@ const url="file:///"+file.replace(/\\/g,"/"),base=["--headless=new","--allow-fil
 const dom=cp.execFileSync(edge,[...base,"--dump-dom",url],{encoding:"utf8",timeout:60000,maxBuffer:1e8}).replace(/<(script|style)[\s\S]*?<\/\1>/g,"");
 console.log("error:",(dom.match(/data-error="([^"]*)"/)||[])[1]||"none");
 for(const c of ["Fix the login bug","Why does login fail?","Cause</h2>","<table","Copy","Allow once","read src/auth.ts"])console.log(c,dom.includes(c));
-const shot=path.join(os.tmpdir(),"freecode-ui.png");cp.execFileSync(edge,[...base,"--screenshot="+shot,url],{timeout:60000});console.log("shot",shot);
+const shot=path.join(os.tmpdir(),"raptor-ui.png");cp.execFileSync(edge,[...base,"--screenshot="+shot,url],{timeout:60000});console.log("shot",shot);

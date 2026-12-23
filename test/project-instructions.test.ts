@@ -16,7 +16,7 @@ describe("loadProjectInstructions", () => {
   let n = 0;
 
   before(async () => {
-    base = await fsp.mkdtemp(path.join(os.tmpdir(), "freecode-proj-"));
+    base = await fsp.mkdtemp(path.join(os.tmpdir(), "raptor-proj-"));
   });
   after(async () => {
     await fsp.rm(base, { recursive: true, force: true });
@@ -123,7 +123,7 @@ describe("loadProjectInstructions", () => {
 describe("projectNotice and the prompt section", () => {
   it("wraps updated text in the tag and says when instructions were removed", () => {
     const text = projectNotice({ text: "From AGENTS.md:\nNew.", sources: ["AGENTS.md"], hash: "abc", truncated: false });
-    assert.match(text, /^\[freecode\] The project instructions were updated/);
+    assert.match(text, /^\[raptor\] The project instructions were updated/);
     assert.match(text, /<project_instructions>\nFrom AGENTS\.md:\nNew\.\n<\/project_instructions>$/);
     assert.match(projectNotice(null), /were removed/);
   });

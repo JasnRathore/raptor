@@ -9,7 +9,7 @@ describe("expandFileMentions", () => {
   let base: string;
   let n = 0;
   before(async () => {
-    base = await fsp.mkdtemp(path.join(os.tmpdir(), "freecode-mentions-"));
+    base = await fsp.mkdtemp(path.join(os.tmpdir(), "raptor-mentions-"));
   });
   after(async () => {
     await fsp.rm(base, { recursive: true, force: true });
@@ -27,7 +27,7 @@ describe("expandFileMentions", () => {
   }
 
   it("attaches only the lines a range asks for", async () => {
-    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "freecode-range-"));
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "raptor-range-"));
     await fsp.writeFile(path.join(dir, "n.txt"), "1\n2\n3\n4\n");
     const result = await expandFileMentions("@n.txt#2-3", { workspaceRoot: dir });
     assert.equal(result.text, '<attached_file path="n.txt" lines="2-3">\n2\n3\n</attached_file>');

@@ -193,7 +193,7 @@ async function fetchImpl(args: unknown, getSignal?: () => AbortSignal | undefine
         redirect: "follow",
         signal: controller.signal,
         headers: {
-          "User-Agent": "freecode-cli/0.1 (+https://claude.ai)",
+          "User-Agent": "raptor-cli/0.1 (+https://claude.ai)",
           Accept: "text/html,application/xhtml+xml,application/json,text/plain;q=0.9,*/*;q=0.5",
         },
       });

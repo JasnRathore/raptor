@@ -71,7 +71,7 @@ describe("Ui stream split", () => {
     ui.printTurnSummary({ stopReason: "end_turn", requests: 2, execCalls: 1, durationMs: 1500, usage: null }, "claude-sonnet-5-5");
 
     assert.equal(cap.stdout, "Hello world.\n");
-    assert.match(cap.stderr, /freecode · claude-sonnet-5-5 · claude\.ai/);
+    assert.match(cap.stderr, /raptor · claude-sonnet-5-5 · claude\.ai/);
     assert.match(cap.stderr, /account a@b\.c · free plan/);
     assert.match(cap.stderr, /⏺ exec/);
     assert.match(cap.stderr, /│ read a\.txt/);

@@ -1,5 +1,5 @@
 /**
- * JSON-lines front end for graphical clients (`freecode --bridge`, used by the
+ * JSON-lines front end for graphical clients (`raptor --bridge`, used by the
  * desktop app). It plugs into the same two seams as the TUI: a Ui that emits
  * structured events on stdout and a PromptReader fed by messages on stdin, so
  * commands, approvals, sessions and permission rules behave exactly as they do
@@ -436,6 +436,8 @@ export interface Bridge {
    * commands) is sent to the client every time the prompt becomes free.
    */
   serve(host: BridgeHost): void;
+  /** Send the lists now, for changes a client should see before the prompt is free. */
+  publishCatalog(): void;
 }
 
 export interface BridgeOptions {
@@ -570,5 +572,6 @@ export function openBridge(options: BridgeOptions = {}): Bridge {
       host = next;
       emit({ type: "ready" });
     },
+    publishCatalog: () => void publishCatalog(),
   };
 }

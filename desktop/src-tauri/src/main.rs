@@ -1,5 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-//! Runs one lightweight `freecode --client` proxy per open desktop session and
+//! Runs one lightweight `raptor --client` proxy per open desktop session and
 //! relays its JSON lines to and from the window. The proxies attach to background
 //! daemon sessions, so closing the window detaches while work keeps running.
 use std::collections::HashMap;
@@ -112,7 +112,7 @@ fn cancel_sign_in(app: AppHandle) {
 }
 
 fn cli_path() -> String {
-    std::env::var("FREECODE_CLI")
+    std::env::var("RAPTOR_CLI")
         .unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../../dist/cli.js").into())
 }
 
@@ -209,5 +209,5 @@ fn main() {
         .manage(SignIn::default())
         .invoke_handler(tauri::generate_handler![start, send, stop, daemon_sessions, sign_in, cancel_sign_in])
         .run(tauri::generate_context!())
-        .expect("failed to run freecode desktop");
+        .expect("failed to run raptor desktop");
 }

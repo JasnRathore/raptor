@@ -1,7 +1,7 @@
 {
-  "productName": "freecode",
+  "productName": "raptor",
   "version": "0.1.0",
-  "identifier": "dev.freecode.desktop",
+  "identifier": "dev.raptor.desktop",
   "build": {
     "frontendDist": "../dist",
     "devUrl": "http://localhost:1420",
@@ -12,7 +12,7 @@
     "withGlobalTauri": true,
     "windows": [
       {
-        "title": "freecode",
+        "title": "raptor",
         "decorations": false,
         "width": 1100,
         "height": 760,

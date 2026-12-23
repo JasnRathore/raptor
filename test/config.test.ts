@@ -85,7 +85,7 @@ describe("config file", () => {
   let tmp: string;
 
   before(async () => {
-    tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "freecode-config-"));
+    tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "raptor-config-"));
   });
 
   after(async () => {
@@ -157,7 +157,7 @@ describe("REPL history file", () => {
   let tmp: string;
 
   before(async () => {
-    tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "freecode-history-"));
+    tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "raptor-history-"));
   });
 
   after(async () => {

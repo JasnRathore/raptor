@@ -63,7 +63,7 @@ describe("project instructions (fake claude.ai web API)", () => {
 
   before(async () => {
     assert.ok(existsSync(cliPath), "run npm run build first (npm test does)");
-    tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "freecode-cli-project-"));
+    tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "raptor-cli-project-"));
   });
   after(async () => {
     await fsp.rm(tmpRoot, { recursive: true, force: true });
@@ -130,7 +130,7 @@ describe("project instructions (fake claude.ai web API)", () => {
     assert.ok(!(completions[1]!.body.prompt as string).includes("project instructions were updated"), "no notice without /reload");
     assert.match(result.stderr, /Reloaded project instructions: AGENTS\.md/);
     assert.match(result.stderr, /Project instructions are unchanged/);
-    assert.match(completions[2]!.body.prompt as string, /^\[freecode\] The project instructions were updated[\s\S]*Use tabs\.[\s\S]*<\/project_instructions>\n\nsecond$/);
+    assert.match(completions[2]!.body.prompt as string, /^\[raptor\] The project instructions were updated[\s\S]*Use tabs\.[\s\S]*<\/project_instructions>\n\nsecond$/);
     assert.equal(completions[3]!.body.prompt, "third", "the notice is sent once");
   });
 
@@ -157,7 +157,7 @@ describe("project instructions (fake claude.ai web API)", () => {
       assert.equal(again.code, 0, again.stderr);
       const prompts = fake.completions().map((c) => c.body.prompt as string);
       assert.equal(prompts[1], "second", "unchanged: no notice");
-      assert.match(prompts[2]!, /^\[freecode\] The project instructions were updated[\s\S]*v2[\s\S]*\n\nthird$/);
+      assert.match(prompts[2]!, /^\[raptor\] The project instructions were updated[\s\S]*v2[\s\S]*\n\nthird$/);
       assert.equal(prompts[3], "fourth", "delivered once and remembered");
     } finally {
       await fake.close();

@@ -1092,13 +1092,13 @@ export class ClaudeWebClient {
 export function noCredentialsMessage(configFile: string): string {
   return `No claude.ai session was found.
 
-freecode signs in with your own claude.ai account's session cookie (a free account works). To provide one:
+raptor signs in with your own claude.ai account's session cookie (a free account works). To provide one:
 
   1. Open https://claude.ai in your browser and sign in.
   2. Open DevTools (F12) → Application → Storage → Cookies → https://claude.ai
   3. Copy the value of the \`sessionKey\` cookie (starts with sk-ant-sid01-…).
 
-Then run freecode in a terminal and paste it when asked, or set one of these:
+Then run raptor in a terminal and paste it when asked, or set one of these:
 
   PowerShell:  $env:CLAUDE_SESSION_KEY = "sk-ant-sid01-..."
   bash / zsh:   export CLAUDE_SESSION_KEY=sk-ant-sid01-...
@@ -1113,7 +1113,7 @@ export function describeWebError(err: unknown, opts: { models?: WebModel[] } = {
       case "aborted":
         return "Interrupted.";
       case "auth":
-        return `${err.message}\nYour claude.ai sessionKey is probably missing or expired. Open https://claude.ai, sign in, copy a fresh sessionKey from DevTools → Application → Cookies → https://claude.ai and paste it when freecode asks (or update CLAUDE_SESSION_KEY).`;
+        return `${err.message}\nYour claude.ai sessionKey is probably missing or expired. Open https://claude.ai, sign in, copy a fresh sessionKey from DevTools → Application → Cookies → https://claude.ai and paste it when raptor asks (or update CLAUDE_SESSION_KEY).`;
       case "rate_limit": {
         // The raw response stays on the error (limitResetAt reads it); people only need the outcome.
         const stated = /resets_?at\\*"?\s*:\s*(\d{10})\b/i.exec(`${err.message} ${err.detail ?? ""}`);

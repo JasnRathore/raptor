@@ -348,7 +348,7 @@ export class Ui {
     const { c } = this;
     const endpoint = info.customEndpoint ? " (custom endpoint)" : "";
     this.status();
-    this.status(`  ${c.bold(c.cyan("freecode"))} ${c.dim("·")} ${c.bold(info.model)} ${c.dim(`· claude.ai${endpoint}`)}`);
+    this.status(`  ${c.bold(c.cyan("raptor"))} ${c.dim("·")} ${c.bold(info.model)} ${c.dim(`· claude.ai${endpoint}`)}`);
     const accountParts: string[] = [];
     if (info.email !== undefined && info.email.length > 0) accountParts.push(info.email);
     if (info.plan !== undefined && info.plan.length > 0) accountParts.push(`${formatPlanLabel(info.plan)} plan`);

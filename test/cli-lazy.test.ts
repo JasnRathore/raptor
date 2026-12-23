@@ -62,7 +62,7 @@ describe("lazy tool declarations (--lazy-tools)", () => {
 
   before(async () => {
     assert.ok(existsSync(cliPath), "run npm run build first (npm test does)");
-    tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "freecode-cli-lazy-"));
+    tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "raptor-cli-lazy-"));
   });
   after(async () => {
     await fsp.rm(tmpRoot, { recursive: true, force: true });

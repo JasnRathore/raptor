@@ -1,11 +1,11 @@
 /**
- * OS notification plus sound for moments when freecode is waiting for the user.
+ * OS notification plus sound for moments when raptor is waiting for the user.
  * Messages are fixed strings: nothing from the model reaches the command line.
  */
 import { spawn } from "node:child_process";
 import type { PromptReader } from "./input.js";
 
-const TITLE = "freecode";
+const TITLE = "raptor";
 /** A finished turn is announced only if it ran at least this long. */
 const LONG_TURN_MS = 10_000;
 

@@ -53,7 +53,7 @@ describe("parseMode", () => {
   it("describes every mode", () => {
     for (const mode of MODE_NAMES) {
       assert.match(describeMode(mode), new RegExp("^Permission mode: " + mode + "\\. "));
-      assert.match(modeNotice(mode), new RegExp("^\\[freecode\\] Permission mode changed to " + mode + "\\. "));
+      assert.match(modeNotice(mode), new RegExp("^\\[raptor\\] Permission mode changed to " + mode + "\\. "));
     }
   });
 });
@@ -150,7 +150,7 @@ describe("effort", () => {
   it("builds notes and notices for every level", () => {
     for (const level of EFFORT_LEVELS) {
       assert.match(effortNote(level), new RegExp("^Effort: " + level + "\\. "));
-      assert.match(effortNotice(level), new RegExp("^\\[freecode\\] Effort changed to " + level + "\\. "));
+      assert.match(effortNotice(level), new RegExp("^\\[raptor\\] Effort changed to " + level + "\\. "));
     }
   });
 });

@@ -12,7 +12,7 @@ const KEY = "sk-ant-sid01-test";
 
 async function run(script: FakeTurn[], stdin: string): Promise<{ fake: FakeClaude; output: string }> {
   const fake = await startFakeClaude(script);
-  const root = await fsp.mkdtemp(path.join(os.tmpdir(), "freecode-rewind-"));
+  const root = await fsp.mkdtemp(path.join(os.tmpdir(), "raptor-rewind-"));
   const env: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(process.env)) if (!/^(ANTHROPIC_|CLAUDE|CODEMODE_)/i.test(k)) env[k] = v;
   Object.assign(env, { NO_COLOR: "1", CLAUDE_SESSION_KEY: KEY, CLAUDE_BASE_URL: fake.url, CODEMODE_HOME: path.join(root, "home") });

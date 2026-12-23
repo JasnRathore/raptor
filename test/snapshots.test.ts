@@ -13,7 +13,7 @@ describe("SnapshotStore (/undo, /redo)", () => {
   let base: string;
   let n = 0;
   before(async () => {
-    base = await fsp.mkdtemp(path.join(os.tmpdir(), "freecode-snap-"));
+    base = await fsp.mkdtemp(path.join(os.tmpdir(), "raptor-snap-"));
   });
   after(async () => {
     await fsp.rm(base, { recursive: true, force: true });
@@ -75,6 +75,31 @@ describe("SnapshotStore (/undo, /redo)", () => {
     assert.equal(await read(path.join(ws, "c.txt")), "new");
     assert.equal(await read(path.join(ws, "newdir", "x.txt")), "deep");
     assert.equal(await exists(path.join(ws, "sub", "b.txt")), false);
+  });
+
+  it("skips tagged cache folders, even ones an older snapshot recorded", async () => {
+    const { ws, home } = await fresh();
+    await fsp.mkdir(path.join(ws, "target", "debug"), { recursive: true });
+    const built = path.join(ws, "target", "debug", "app.bin");
+    await fsp.writeFile(built, "old build", "utf8");
+    const store = await SnapshotStore.open({ workspaceRoot: ws, home });
+    await store.capture("untagged");
+    await fsp.writeFile(path.join(ws, "target", "CACHEDIR.TAG"), "Signature: test", "utf8");
+    await fsp.writeFile(built, "new build", "utf8");
+    await store.capture("tagged");
+    assert.equal((await store.undo()).ok, true);
+    assert.equal(await read(built), "new build");
+  });
+
+  it("stores a blob again when the saved file cache points at a missing one", async () => {
+    const { ws, home } = await fresh();
+    await fsp.writeFile(path.join(ws, "a.txt"), "one", "utf8");
+    const first = await SnapshotStore.open({ workspaceRoot: ws, home });
+    await first.capture("start");
+    await fsp.rm(path.join(first.dir, "blobs"), { recursive: true });
+    const second = await SnapshotStore.open({ workspaceRoot: ws, home });
+    await second.capture("again");
+    assert.equal((await fsp.readdir(path.join(second.dir, "blobs"))).length, 1);
   });
 
   it("steps back one snapshot at a time and forward again", async () => {

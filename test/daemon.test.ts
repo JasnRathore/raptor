@@ -92,7 +92,7 @@ async function harness(turns: FakeTurn[], options: { sessionKey?: string | null;
   return { fake, home, cwd, env, spawnClient, cleanup };
 }
 
-/** Spawns `freecode --client` and collects its stdio. */
+/** Spawns `raptor --client` and collects its stdio. */
 class ClientProcess {
   readonly child: ChildProcessWithoutNullStreams;
   readonly events: Event[] = [];

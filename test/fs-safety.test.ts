@@ -64,7 +64,7 @@ describe("fs tools: CRLF edits, atomic writes, symlink containment", () => {
   };
 
   before(async () => {
-    base = await fsp.mkdtemp(path.join(os.tmpdir(), "freecode-fssafe-"));
+    base = await fsp.mkdtemp(path.join(os.tmpdir(), "raptor-fssafe-"));
     root = path.join(base, "workspace");
     outsideDir = path.join(base, "outside");
     await fsp.mkdir(root, { recursive: true });

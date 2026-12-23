@@ -40,7 +40,7 @@ export async function loadSkills(
   const warnings: string[] = [];
   const realRoot = await fsp.realpath(workspaceRoot).catch(() => workspaceRoot);
   const sources = [
-    // Later folders replace earlier ones by name: the shared .agents folder, then Claude Code's, then freecode's own.
+    // Later folders replace earlier ones by name: the shared .agents folder, then Claude Code's, then raptor's own.
     { dir: path.join(userHome, ".agents", "skills"), root: null },
     { dir: path.join(userHome, ".claude", "skills"), root: null },
     { dir: path.join(home, "skills"), root: null },

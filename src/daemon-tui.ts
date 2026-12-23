@@ -274,7 +274,7 @@ export async function runDaemonTui(options: DaemonTuiOptions): Promise<DaemonTui
       verbose: options.verbose,
       quiet: options.quiet,
       color: options.color,
-      title: "freecode",
+      title: "raptor",
       version: options.version,
     });
   } catch (err) {

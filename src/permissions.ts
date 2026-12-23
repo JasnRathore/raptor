@@ -47,7 +47,7 @@ export function describeMode(mode: PermissionMode): string {
 
 /** Sent ahead of the next user message when the mode changes mid-conversation. */
 export function modeNotice(mode: PermissionMode): string {
-  return "[freecode] Permission mode changed to " + mode + ". " + RULES[mode];
+  return "[raptor] Permission mode changed to " + mode + ". " + RULES[mode];
 }
 
 const WRITE_TOOLS = new Set(["fs.writeFile", "fs.editFile"]);

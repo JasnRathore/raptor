@@ -1,8 +1,8 @@
 /**
- * Background session daemon: supervises one `freecode --bridge` worker per
+ * Background session daemon: supervises one `raptor --bridge` worker per
  * session, keeps an ordered event log for replay, and lets desktop/TUI clients
  * attach and detach without stopping the work. Loopback HTTP + NDJSON only,
- * authenticated with a random token saved in the user's freecode home.
+ * authenticated with a random token saved in the user's raptor home.
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
@@ -956,7 +956,13 @@ async function acquireLock(lockFile: string, env: NodeJS.ProcessEnv): Promise<bo
       await handle.close();
       return true;
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      const code = (err as NodeJS.ErrnoException).code;
+      // Windows reports EPERM, not EEXIST, while a removed lock is still being deleted.
+      if (code === "EPERM" && process.platform === "win32" && attempt < 5) {
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        continue;
+      }
+      if (code !== "EEXIST") throw err;
     }
     const raw = await fsp.readFile(lockFile, "utf8").catch(() => "");
     let pid = 0;

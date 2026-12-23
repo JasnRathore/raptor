@@ -73,7 +73,7 @@ describe("CLI sessions (fake claude.ai web API)", () => {
 
   before(async () => {
     assert.ok(existsSync(cliPath), "run npm run build first (npm test does)");
-    tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "freecode-cli-sessions-"));
+    tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "raptor-cli-sessions-"));
   });
   after(async () => {
     await fsp.rm(tmpRoot, { recursive: true, force: true });
@@ -96,7 +96,7 @@ describe("CLI sessions (fake claude.ai web API)", () => {
       const files = await sessionFiles(home);
       assert.equal(files.length, 1);
       const id = (files[0] as string).replace(/\.jsonl$/, "");
-      assert.match(r.stderr, new RegExp("Session " + id + " saved\\. Resume it with: freecode --resume " + id));
+      assert.match(r.stderr, new RegExp("Session " + id + " saved\\. Resume it with: raptor --resume " + id));
 
       const lines = (await fsp.readFile(path.join(home, "sessions", files[0] as string), "utf8"))
         .trim()

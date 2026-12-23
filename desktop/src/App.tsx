@@ -1,4 +1,4 @@
-import { ArrowDown, Cpu, FileDiff, FolderOpen, Gauge, KeyRound, LoaderCircle, LogIn, PanelLeft, Plus, Shield, Square, SquareSlash, User } from "lucide-react";
+import { ArrowDown, Cpu, FileDiff, FolderOpen, Gauge, KeyRound, LoaderCircle, LogIn, PanelLeft, Plus, Shield, SquareSlash, User } from "lucide-react";
 import { AnimatePresence, motion, MotionConfig } from "motion/react";
 import { useEffect, useLayoutEffect, useReducer, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
@@ -103,8 +103,8 @@ export function App() {
   };
   const sendTo = (key: number, message: object) => {
     const session = storeRef.current.sessions[key];
+    const { type } = message as { type?: string };
     if (session && !session.live && !session.state.ended) {
-      const type = (message as { type?: string }).type;
       if (type === "interrupt" || type === "focus") return;
       wake(key, message);
       return;
@@ -123,18 +123,6 @@ export function App() {
     if (key !== null) sendTo(key, { type: "submit", text, silent: true });
   };
 
-  // Explicitly stop one background session (interrupts work and ends its worker).
-  const stopSession = (key: number) => {
-    const session = storeRef.current.sessions[key];
-    if (!session || !session.live || session.state.ended) return;
-    postTo(key, { type: "stop" });
-  };
-  const stopSessionById = (id: string) => {
-    const liveSession = Object.values(storeRef.current.sessions).find(
-      (x) => x.live && !x.state.ended && (x.savedId === id || x.state.catalog?.sessionId === id),
-    );
-    if (liveSession) stopSession(liveSession.key);
-  };
   // Untouched idle sessions not in the saved list would otherwise run hidden in the background.
   const pruneEmpty = () => {
     for (const s of Object.values(storeRef.current.sessions)) {
@@ -439,20 +427,19 @@ export function App() {
       <div className="relative flex h-full">
         <WindowControls />
         <motion.aside initial={false} animate={{ width: sidebar ? 256 : 56 }} transition={{ type: "spring", stiffness: 400, damping: 40 }} className="shrink-0 overflow-hidden">
-          <Sidebar renameSession={renameSession} deleteSession={deleteSession} deleteProject={deleteProject} stopSession={stopSessionById} usage={usage} state={sidebarState} selectedId={selectedId} cwd={sidebarCwd} mini={!sidebar} live={live} open={open} projects={projects.filter((p) => !hidden.has(folderKey(p)))} newSession={newSession} openFolder={openFolder} search={() => setPalette(true)} command={command} />
+          <Sidebar renameSession={renameSession} deleteSession={deleteSession} deleteProject={deleteProject} usage={usage} state={sidebarState} selectedId={selectedId} cwd={sidebarCwd} mini={!sidebar} live={live} open={open} projects={projects.filter((p) => !hidden.has(folderKey(p)))} newSession={newSession} openFolder={openFolder} search={() => setPalette(true)} command={command} />
         </motion.aside>
         <main className={"bg-background my-2 flex min-w-0 flex-1 flex-col overflow-hidden rounded-xl border shadow-sm" + (review && active ? "" : " mr-2")}>
           <header data-tauri-drag-region className={"flex h-11 shrink-0 items-center gap-2 border-b px-2" + (review && active ? "" : " pr-[118px]")}>
             <Button variant="ghost" size="icon" className="size-7" title="Toggle sidebar (Ctrl B)" onClick={() => setSidebar(!sidebar)}><PanelLeft /></Button>
             <h1 data-tauri-drag-region className="flex-1 truncate font-medium">{title}</h1>
-            {activeLive && activeKey !== null && <Button variant="ghost" size="sm" title="Stop the background session" onClick={() => stopSession(activeKey)}><Square className="fill-current" />Stop</Button>}
             {active && <Button variant={review ? "secondary" : "ghost"} size="sm" title="Ctrl D" onClick={() => setReview(!review)}><FileDiff />Review</Button>}
           </header>
           <div ref={scroll} className="min-h-0 flex-1 overflow-y-auto px-5"
             onScroll={(e) => { const v = e.currentTarget; stick.current = v.scrollHeight - v.scrollTop - v.clientHeight < 60; setAway(!stick.current); }}>
             {!active ? (
               <motion.div initial={{ opacity: 0, scale: 0.97 }} animate={{ opacity: 1, scale: 1 }} className="text-muted-foreground flex h-full flex-col items-center justify-center gap-3 text-center">
-                <h2 className="text-foreground text-2xl font-semibold tracking-tight">Welcome to freecode</h2>
+                <h2 className="text-foreground text-2xl font-semibold tracking-tight">Welcome to raptor</h2>
                 <p>Open a folder to start, or pick a session from the sidebar.</p>
                 <Button variant="outline" className="text-foreground mt-2" onClick={() => void openFolder()}><FolderOpen />Open folder</Button>
               </motion.div>
@@ -504,7 +491,6 @@ export function App() {
           <CommandGroup heading="Actions">
             <CommandItem onSelect={run(() => newSession(cwd))}><Plus />New session</CommandItem>
             <CommandItem onSelect={run(openFolder)}><FolderOpen />Open folder</CommandItem>
-            {activeLive && activeKey !== null && <CommandItem onSelect={run(() => stopSession(activeKey))}><Square />Stop session</CommandItem>}
             <CommandItem onSelect={run(() => setReview(true))}><FileDiff />Review changes</CommandItem>
             <CommandItem onSelect={run(() => setSidebar((v) => !v))}><PanelLeft />Toggle sidebar</CommandItem>
           </CommandGroup>

@@ -8,7 +8,7 @@ import { createCompleter } from "../src/completion.js";
 import { LineReader } from "../src/input.js";
 
 async function workspace(): Promise<string> {
-  const root = await fsp.mkdtemp(path.join(os.tmpdir(), "freecode-complete-"));
+  const root = await fsp.mkdtemp(path.join(os.tmpdir(), "raptor-complete-"));
   await fsp.mkdir(path.join(root, "src"));
   await fsp.mkdir(path.join(root, "node_modules"));
   for (const file of ["src/agent.ts", "src/approval.ts", "my notes.md", ".env"]) await fsp.writeFile(path.join(root, file), "x");

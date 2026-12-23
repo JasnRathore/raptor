@@ -388,7 +388,11 @@ export function reduceStore(store: LiveStore, action: StoreAction): LiveStore {
       attaching: false,
       savedId: typeof catalog.sessionId === "string" ? catalog.sessionId : current.savedId,
     });
-    return { ...next, lastCatalog: catalog };
+    // The saved-session list is shared; the sidebar may be showing another session's copy.
+    const sessions = Object.fromEntries(Object.entries(next.sessions).map(([k, s]) => [k, s.state.catalog
+      ? { ...s, state: { ...s.state, catalog: { ...s.state.catalog, sessions: catalog.sessions } } }
+      : s]));
+    return { ...next, sessions, lastCatalog: catalog };
   }
   if (event.type === "response") {
     const id = event.id;

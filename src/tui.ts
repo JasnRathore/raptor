@@ -1935,7 +1935,7 @@ export async function openTuiSession(options: OpenTuiOptions = {}): Promise<TuiA
   try {
     const app = createTuiApp(renderer, options);
     try {
-      renderer.setTerminalTitle(options.title ?? "freecode");
+      renderer.setTerminalTitle(options.title ?? "raptor");
     } catch {
       // Setting the window title is cosmetic.
     }

@@ -418,7 +418,7 @@ async function showWorkspaceDiff(ui: Ui, workspaceRoot: string): Promise<void> {
   }
   if (inside.code !== 0 || inside.stdout.trim() !== "true") {
     ui.printInfo(
-      "This workspace is not a git repository, so there is no history to diff against.\nRun `git init` and commit before letting freecode edit files to get /diff and easy undo.",
+      "This workspace is not a git repository, so there is no history to diff against.\nRun `git init` and commit before letting raptor edit files to get /diff and easy undo.",
     );
     return;
   }
@@ -464,7 +464,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
     promptText = (await readAllStdin()).trim();
     if (promptText.length === 0) {
       ui.printError(
-        "No prompt given. Pass a prompt, pipe one on stdin, or run freecode in a terminal for an interactive session.",
+        "No prompt given. Pass a prompt, pipe one on stdin, or run raptor in a terminal for an interactive session.",
       );
       return 1;
     }
@@ -525,7 +525,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
           verbose: opts.verbose,
           quiet: opts.quiet,
           color: opts.color === false ? false : undefined,
-          title: "freecode",
+          title: "raptor",
           version: pkg.version,
         });
         ui = tuiApp.ui;
@@ -806,7 +806,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         if (nsName !== "agent") subagentTools[nsName] = fns;
       }
       const notes: string[] = [
-        "You are a sub-agent spawned by another freecode agent for one self-contained task. You have the same tools except tools.agent. When the task is done, finish with a concise plain-text report and no exec block: it is returned to the parent agent, not shown directly to the user.",
+        "You are a sub-agent spawned by another raptor agent for one self-contained task. You have the same tools except tools.agent. When the task is done, finish with a concise plain-text report and no exec block: it is returned to the parent agent, not shown directly to the user.",
       ];
       if (mode !== "edit") notes.push(describeMode(mode));
       if (effort !== "medium") notes.push(effortNote(effort));
@@ -1218,7 +1218,9 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
 
     const uiHandlers: TurnUi = {
       onRequestStart: () => ui.startSpinner("Connecting to claude.ai", { hint: "Esc to interrupt", hintDelaySeconds: 3 }),
-      onRequestEnd: () => ui.stopSpinner(),
+      onRequestEnd: () => {
+        ui.stopSpinner();
+      },
       onAssistantStart: () => {
         ui.stopSpinner();
       },
@@ -1297,6 +1299,11 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
           ? { attachments: preparedAttachments.included.map((item) => item.path) }
           : {}),
       });
+      // A new session must show in the client's list now, not when the reply ends.
+      if (bridge !== null) {
+        await writer?.flush();
+        bridge.publishCatalog();
+      }
       const firstMessage = conversationId === null;
       const usedCarryOver = firstMessage && carryOver !== null;
       const notices: string[] = [];
@@ -2395,7 +2402,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       pasteImage: (params) => {
         const extension = /^image\/(png|jpeg|gif|webp)$/.exec(String(params.type))?.[1];
         if (extension === undefined) throw new Error("Only PNG, JPEG, GIF and WebP images can be pasted.");
-        const file = path.join(mkdtempSync(path.join(os.tmpdir(), "freecode-paste-")), "pasted." + extension);
+        const file = path.join(mkdtempSync(path.join(os.tmpdir(), "raptor-paste-")), "pasted." + extension);
         writeFileSync(file, Buffer.from(String(params.data ?? ""), "base64"));
         queuedAttachments.push(file);
       },
@@ -2854,7 +2861,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       await deleteRunConversation(conversationId, "current");
       if (writer !== null) {
         await writer.flush();
-        if (writer.wrote) ui.printInfo("Session " + writer.id + " saved. Resume it with: freecode --resume " + writer.id);
+        if (writer.wrote) ui.printInfo("Session " + writer.id + " saved. Resume it with: raptor --resume " + writer.id);
         if (writer.failed) ui.printWarning("Could not write the session transcript (is " + paths.home + " writable?).");
       }
     }
@@ -2883,7 +2890,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
 
 async function main(argv: string[]): Promise<void> {
   const program = new Command()
-    .name("freecode")
+    .name("raptor")
     .description(
       "Code Mode coding agent for Claude via your own claude.ai account (free tier works): one `exec` tool, typed TypeScript tools, your local workspace.",
     )
@@ -2982,7 +2989,7 @@ async function main(argv: string[]): Promise<void> {
           return;
         }
         if (outcome.kind === "fallback") {
-          process.stderr.write("freecode: --tui unavailable: " + outcome.reason + ". " + outcome.hint + "\n");
+          process.stderr.write("raptor: --tui unavailable: " + outcome.reason + ". " + outcome.hint + "\n");
           options.tui = false;
         }
       }

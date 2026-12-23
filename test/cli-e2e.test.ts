@@ -112,7 +112,7 @@ describe("CLI end-to-end (fake claude.ai web API)", () => {
 
   before(async () => {
     assert.ok(existsSync(cliPath), `dist/cli.js must exist; run "npm run build" first (${cliPath})`);
-    tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "freecode-e2e-"));
+    tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "raptor-e2e-"));
   });
 
   after(async () => {
@@ -735,7 +735,7 @@ text("files:", files.join(","), "|", shellResult);`;
       assert.match(result.stderr, /Stopped after 1 model requests \(--max-turns\)/);
       assert.match(result.stderr, /Stopped with 1 unsent exec result/);
       // Banner, exec header/result preview, tool traces and summary are hidden.
-      assert.doesNotMatch(result.stderr, /freecode ·/);
+      assert.doesNotMatch(result.stderr, /raptor ·/);
       assert.doesNotMatch(result.stderr, /⏺/);
       assert.doesNotMatch(result.stderr, /└/);
       assert.doesNotMatch(result.stderr, /1 req/);

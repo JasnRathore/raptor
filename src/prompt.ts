@@ -9,7 +9,7 @@ export const USER_MESSAGE_OPEN = "<user_message>";
 export const USER_MESSAGE_CLOSE = "</user_message>";
 
 /**
- * The system prompt that freecode injects at the start of every claude.ai
+ * The system prompt that raptor injects at the start of every claude.ai
  * conversation. claude.ai has no custom-system-prompt API, so it travels as
  * the first user message, fenced in <codemode_instructions> tags. It tells the
  * model what `exec` blocks are and how results come back.
@@ -35,14 +35,14 @@ export function buildChatInstructions(opts: {
     opts.namespaces.some((ns) => ns.name === namespace && ns.tools.some((t) => t.name === tool));
   const fence = "```";
   return [
-    "You are freecode, a coding agent running in the user's terminal. You work on real files in the workspace and verify your work.",
+    "You are raptor, a coding agent running in the user's terminal. You work on real files in the workspace and verify your work.",
     "",
     `Workspace root: ${opts.workspaceRoot}`,
     `Platform: ${platform}`,
     "",
     "# How you call tools",
     "",
-    "You have exactly one tool: `exec`. It is not in your native tool list. Instead, the freecode bridge runs it for you whenever your reply contains a fenced code block whose info string is exactly `exec`:",
+    "You have exactly one tool: `exec`. It is not in your native tool list. Instead, the raptor bridge runs it for you whenever your reply contains a fenced code block whose info string is exactly `exec`:",
     "",
     `${fence}exec`,
     "const { files } = await tools.fs.glob({ pattern: \"**/*.ts\" });",
@@ -265,7 +265,7 @@ export function withPendingResults(
 export function buildMisfenceNudge(): string {
   const fence = "```";
   return [
-    "[freecode] Your last reply put code that calls tools.* in a fence that is not `exec`, so nothing ran. Only a fence whose info string is exactly `exec` is executed (open it with " + fence + "exec).",
+    "[raptor] Your last reply put code that calls tools.* in a fence that is not `exec`, so nothing ran. Only a fence whose info string is exactly `exec` is executed (open it with " + fence + "exec).",
     "If you meant to run it, send it again in an `exec` block. If it was only an example for the user, say so in one short sentence and do not repeat it.",
   ].join("\n");
 }
@@ -273,7 +273,7 @@ export function buildMisfenceNudge(): string {
 /** Sent in the old conversation to get a handoff summary before it is replaced by a new one. */
 export function buildCompactionRequest(): string {
   return [
-    "[freecode] This conversation has grown long, so it will be restarted as a new one. Write a handoff summary for yourself now.",
+    "[raptor] This conversation has grown long, so it will be restarted as a new one. Write a handoff summary for yourself now.",
     "Reply in plain text only: do not use an exec block or any tool in this reply.",
     "Cover: the user's overall goal; what has been done so far (files changed, commands that mattered, their results); decisions and constraints the user gave; the current state and exactly what remains; and anything the next conversation must know (paths, names, gotchas, failing tests).",
     "Be specific and concise, about 500 words at most.",

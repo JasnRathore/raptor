@@ -79,12 +79,12 @@ export async function runClientProxy(args: string[]): Promise<ClientProxyOutcome
       try {
         attach = await daemonAttach(info, baseRequest);
       } catch (retryErr) {
-        process.stderr.write("freecode: " + (retryErr instanceof Error ? retryErr.message : String(retryErr)) + "\n");
+        process.stderr.write("raptor: " + (retryErr instanceof Error ? retryErr.message : String(retryErr)) + "\n");
         process.exitCode = 1;
         return "done";
       }
     } else {
-      process.stderr.write("freecode: " + (err instanceof Error ? err.message : String(err)) + "\n");
+      process.stderr.write("raptor: " + (err instanceof Error ? err.message : String(err)) + "\n");
       process.exitCode = 1;
       return "done";
     }
@@ -99,7 +99,7 @@ export async function runClientProxy(args: string[]): Promise<ClientProxyOutcome
   };
   const writeError = (message: string): void => {
     try {
-      process.stderr.write("freecode: " + message + "\n");
+      process.stderr.write("raptor: " + message + "\n");
     } catch {
       /* the parent went away */
     }
