@@ -4,6 +4,7 @@
  * session's replayed and live events to stdout. When stdin closes the proxy
  * detaches without stopping the worker so the session keeps running.
  */
+import { envVar } from "./env.js";
 import { createInterface } from "node:readline";
 import {
   daemonAttach,
@@ -53,7 +54,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 export async function runClientProxy(args: string[]): Promise<ClientProxyOutcome> {
   const env = process.env;
-  if (env.CODEMODE_NO_DAEMON === "1") return "fallback";
+  if (envVar(env, "NO_DAEMON") === "1") return "fallback";
   const info: DaemonInfo | null = await ensureDaemon(env, process.argv[1] ?? "");
   if (info === null) return "fallback";
   const parsed = parseClientArgs(args);

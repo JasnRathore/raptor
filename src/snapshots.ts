@@ -40,7 +40,7 @@ interface StoreState {
 
 export interface SnapshotStoreOptions {
   workspaceRoot: string;
-  /** Config home (~/.codemode); snapshots go in <home>/snapshots/<workspace-key>/. */
+  /** Config home (~/.raptor); snapshots go in <home>/snapshots/<workspace-key>/. */
   home: string;
   /** How many snapshots to keep (oldest dropped). Default 50. */
   maxSnapshots?: number;

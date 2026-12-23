@@ -317,7 +317,7 @@ export async function runExec(code: string, opts: SandboxOptions): Promise<ExecR
   };
 
   const context = vm.createContext(sandbox, {
-    name: "codemode-exec",
+    name: "raptor-exec",
     codeGeneration: { strings: false, wasm: false },
   });
 

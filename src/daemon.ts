@@ -4,6 +4,7 @@
  * attach and detach without stopping the work. Loopback HTTP + NDJSON only,
  * authenticated with a random token saved in the user's raptor home.
  */
+import { envVar } from "./env.js";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { promises as fsp } from "node:fs";
@@ -199,7 +200,7 @@ export async function runDaemon(options: DaemonOptions = {}): Promise<void> {
   const startedAt = nowIso();
   const cliEntry = path.resolve(options.cliEntry ?? process.argv[1] ?? "");
   const idleExitMs =
-    options.idleExitMs ?? (Number(env.CODEMODE_DAEMON_IDLE_MS) > 0 ? Number(env.CODEMODE_DAEMON_IDLE_MS) : DEFAULT_IDLE_EXIT_MS);
+    options.idleExitMs ?? (Number(envVar(env, "DAEMON_IDLE_MS")) > 0 ? Number(envVar(env, "DAEMON_IDLE_MS")) : DEFAULT_IDLE_EXIT_MS);
   const sessions = new Map<string, Session>();
   const clients = new Map<string, { sessionId: string; client: ClientState }>();
   let info: DaemonInfo | null = null;
@@ -268,7 +269,7 @@ export async function runDaemon(options: DaemonOptions = {}): Promise<void> {
   };
 
   const notifyPending = (s: Session): void => {
-    if (env.CODEMODE_NOTIFY === "off") return;
+    if (envVar(env, "NOTIFY") === "off") return;
     let key: string | null = null;
     let message: string | null = null;
     if (s.pendingQuestion !== null) {
@@ -1039,10 +1040,10 @@ export async function liveDaemon(env: NodeJS.ProcessEnv = process.env): Promise<
 
 /**
  * Return the running daemon, starting a detached one if needed. Returns null
- * when `CODEMODE_NO_DAEMON=1` or the daemon could not be reached.
+ * when `RAPTOR_NO_DAEMON=1` or the daemon could not be reached.
  */
 export async function ensureDaemon(env: NodeJS.ProcessEnv = process.env, cliEntry?: string): Promise<DaemonInfo | null> {
-  if (env.CODEMODE_NO_DAEMON === "1") return null;
+  if (envVar(env, "NO_DAEMON") === "1") return null;
   const existing = await liveDaemon(env);
   if (existing !== null) return existing;
   const entry = cliEntry ?? process.argv[1] ?? "";

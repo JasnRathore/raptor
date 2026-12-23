@@ -127,9 +127,9 @@ describe("prompt and tool catalog", () => {
     assert.equal(
       first,
       [
-        "<codemode_instructions>",
+        "<raptor_instructions>",
         "INSTRUCTIONS",
-        "</codemode_instructions>",
+        "</raptor_instructions>",
         "",
         "<user_message>",
         "do the thing",

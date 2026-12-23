@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { envVar } from "./env.js";
 import { createCompleter } from "./completion.js";
 import { BUILTIN_COMMAND_NAMES } from "./commands.js";
 import { runShellCommand } from "./tools/shell.js";
@@ -471,7 +472,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
   }
 
   // TUI sessions live in the background daemon by default so closing the
-  // terminal only detaches; --no-daemon / CODEMODE_NO_DAEMON=1 keeps it here.
+  // terminal only detaches; --no-daemon / RAPTOR_NO_DAEMON=1 keeps it here.
   if (
     interactive &&
     opts.tui === true &&
@@ -479,7 +480,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
     stdinIsTty &&
     stdoutIsTty &&
     opts.daemon !== false &&
-    process.env.CODEMODE_NO_DAEMON !== "1"
+    envVar(process.env, "NO_DAEMON") !== "1"
   ) {
     const { runDaemonTui } = await import("./daemon-tui.js");
     const outcome = await runDaemonTui({
@@ -536,10 +537,10 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       }
     }
     if (reader === null) reader = new LineReader({ output: process.stderr, history });
-    // Only at a real terminal; CODEMODE_NOTIFY=off silences it.
+    // Only at a real terminal; RAPTOR_NOTIFY=off silences it.
     // A graphical client is only notified while its window is in the background.
     const graphical = bridge;
-    if ((stdinIsTty || graphical !== null) && process.env.CODEMODE_NOTIFY !== "off") {
+    if ((stdinIsTty || graphical !== null) && envVar(process.env, "NOTIFY") !== "off") {
       notifyOnPrompts(reader, (message) => {
         if (graphical === null || !graphical.focused) sendNotification(message);
       });
@@ -708,11 +709,11 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
     let project: ProjectInstructions | null = initialProject.project;
     /** Hash of the project instructions the current conversation was last told about. */
     let toldProject = project?.hash ?? "";
-    /** allow / ask / deny rules from ~/.codemode/permissions.json and the workspace (see /rules). */
+    /** allow / ask / deny rules from ~/.raptor/permissions.json and the workspace (see /rules). */
     const initialRules = await loadRules(workspaceRoot, paths.home);
     let rules: RuleSet = initialRules.rules;
     let ruleFiles: string[] = initialRules.files;
-    /** Markdown slash commands from ~/.codemode/commands and .codemode/commands (see /commands). */
+    /** Markdown slash commands from ~/.raptor/commands and .raptor/commands (see /commands). */
     const initialCommands = await loadCustomCommands(workspaceRoot, paths.home);
     /** Skills are also slash commands, unless a command already has the name. */
     const withSkills = (commands: readonly CustomCommand[]): Map<string, CustomCommand> => {
@@ -2136,7 +2137,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       }
       if (fileCommands().length === 0) {
         ui.printInfo(
-          "No custom commands. Add markdown files to .codemode/commands/ (project) or " + paths.home + "/commands/ (global), then /reload or restart.",
+          "No custom commands. Add markdown files to .raptor/commands/ (project) or " + paths.home + "/commands/ (global), then /reload or restart.",
           { force: true },
         );
         return;
@@ -2739,7 +2740,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
                 break;
               case "skills":
                 if (skills.length === 0) {
-                  ui.printInfo("No skills. Add <name>/SKILL.md under .codemode/skills, .claude/skills, .agents/skills or " + paths.home + "/skills, then /reload.", { force: true });
+                  ui.printInfo("No skills. Add <name>/SKILL.md under .raptor/skills, .claude/skills, .agents/skills or " + paths.home + "/skills, then /reload.", { force: true });
                 } else {
                   ui.printSkillList(
                     skills.map((s) => ({
@@ -2899,7 +2900,7 @@ async function main(argv: string[]): Promise<void> {
     .option(
       "-m, --model <model>",
       "claude.ai model id (default: the first Sonnet your plan offers)",
-      process.env.CODEMODE_MODEL,
+      envVar(process.env, "MODEL"),
     )
     .option(
       "--max-turns <n>",
@@ -2967,7 +2968,7 @@ async function main(argv: string[]): Promise<void> {
       false,
     )
     .option("--tui", "use the full-screen OpenTUI interface for interactive sessions (needs Bun >= 1.3.14 or Node >= 26.4.0)", false)
-    .option("--no-daemon", "keep the interactive TUI session in this process instead of a background daemon (also CODEMODE_NO_DAEMON=1)")
+    .option("--no-daemon", "keep the interactive TUI session in this process instead of a background daemon (also RAPTOR_NO_DAEMON=1)")
     .addOption(new Option("--daemon-session <id>", "attach the TUI to a running background session by id").hideHelp())
     .addOption(new Option("--bridge", "serve a graphical client over JSON lines (used by the desktop app)").hideHelp())
     .showHelpAfterError()

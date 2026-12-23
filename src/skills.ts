@@ -47,6 +47,7 @@ export async function loadSkills(
     { dir: path.join(workspaceRoot, ".agents", "skills"), root: realRoot },
     { dir: path.join(workspaceRoot, ".claude", "skills"), root: realRoot },
     { dir: path.join(workspaceRoot, ".codemode", "skills"), root: realRoot },
+    { dir: path.join(workspaceRoot, ".raptor", "skills"), root: realRoot },
   ];
   for (const { dir, root } of sources) {
     const entries = await fsp.readdir(dir).catch(() => [] as string[]);

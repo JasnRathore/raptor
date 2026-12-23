@@ -50,15 +50,15 @@ test("hides the remote-debugging automation signal from human verification", () 
   assert.equal(args.at(-1), "https://claude.ai/login");
 });
 
-test("findBrowser honours CODEMODE_BROWSER and searches the usual install paths", () => {
-  assert.equal(findBrowser({ CODEMODE_BROWSER: "/x/browser" }, "linux", () => true), "/x/browser");
-  assert.equal(findBrowser({ CODEMODE_BROWSER: "/missing" }, "linux", () => false), null);
+test("findBrowser honours RAPTOR_BROWSER and searches the usual install paths", () => {
+  assert.equal(findBrowser({ RAPTOR_BROWSER: "/x/browser" }, "linux", () => true), "/x/browser");
+  assert.equal(findBrowser({ RAPTOR_BROWSER: "/missing" }, "linux", () => false), null);
   assert.match(findBrowser({ ProgramFiles: "C:\\PF" }, "win32", () => true) ?? "", /msedge\.exe$/);
   assert.equal(findBrowser({ PATH: "/usr/bin" }, "linux", () => false), null);
 });
 
 test("findBrowsers covers Chromium browsers across Windows, macOS and Linux", () => {
-  assert.deepEqual(findBrowsers({ CODEMODE_BROWSER: " /x/browser " }, "linux", () => true), ["/x/browser"]);
+  assert.deepEqual(findBrowsers({ RAPTOR_BROWSER: " /x/browser " }, "linux", () => true), ["/x/browser"]);
 
   const onWindows = findBrowsers(
     { "ProgramFiles(x86)": "C:\\PF86", ProgramFiles: "C:\\PF", LOCALAPPDATA: "C:\\Local" },

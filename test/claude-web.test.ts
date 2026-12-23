@@ -467,7 +467,7 @@ describe("ClaudeWebClient against a fake claude.ai", () => {
   });
 
   it("explains where to get a sessionKey", () => {
-    const msg = noCredentialsMessage("C:\\Users\\me\\.codemode\\config.json");
+    const msg = noCredentialsMessage("C:\\Users\\me\\.raptor\\config.json");
     assert.match(msg, /sessionKey/);
     assert.match(msg, /CLAUDE_SESSION_KEY/);
     assert.match(msg, /CLAUDE_COOKIE/);

@@ -1,3 +1,4 @@
+import { envVar } from "./env.js";
 import https from "node:https";
 import http from "node:http";
 import { Readable } from "node:stream";
@@ -59,9 +60,9 @@ export const nodeFetch: typeof fetch = (input, init) => {
   });
 };
 
-/** Pick the fetch the claude.ai client should use. CODEMODE_FETCH=native|node overrides. */
+/** Pick the fetch the claude.ai client should use. RAPTOR_FETCH=native|node overrides. */
 export function defaultWebFetch(env: NodeJS.ProcessEnv = process.env): typeof fetch {
-  const forced = (env.CODEMODE_FETCH ?? "").trim().toLowerCase();
+  const forced = (envVar(env, "FETCH") ?? "").trim().toLowerCase();
   if (forced === "native") return fetch;
   if (forced === "node") return nodeFetch;
   return typeof process.versions.bun === "string" ? nodeFetch : fetch;

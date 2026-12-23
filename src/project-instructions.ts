@@ -64,7 +64,7 @@ async function readInstructionFile(file: string, root: string | null): Promise<R
 }
 
 /**
- * Load the notes the user keeps for Claude: ~/.codemode/AGENTS.md (global) and
+ * Load the notes the user keeps for Claude: ~/.raptor/AGENTS.md (global) and
  * AGENTS.md or CLAUDE.md from the workspace root.
  */
 export async function loadProjectInstructions(workspaceRoot: string, home: string, catalog = ""): Promise<LoadedProject> {

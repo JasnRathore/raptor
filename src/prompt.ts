@@ -3,15 +3,15 @@ import { renderToolDeclarations, renderToolIndex, type ToolNamespace } from "./t
 /** Fallback when the account payload does not list a model; the CLI prefers the account's own list. */
 export const DEFAULT_MODEL = "claude-sonnet-5-5";
 
-export const INSTRUCTIONS_OPEN = "<codemode_instructions>";
-export const INSTRUCTIONS_CLOSE = "</codemode_instructions>";
+export const INSTRUCTIONS_OPEN = "<raptor_instructions>";
+export const INSTRUCTIONS_CLOSE = "</raptor_instructions>";
 export const USER_MESSAGE_OPEN = "<user_message>";
 export const USER_MESSAGE_CLOSE = "</user_message>";
 
 /**
  * The system prompt that raptor injects at the start of every claude.ai
  * conversation. claude.ai has no custom-system-prompt API, so it travels as
- * the first user message, fenced in <codemode_instructions> tags. It tells the
+ * the first user message, fenced in <raptor_instructions> tags. It tells the
  * model what `exec` blocks are and how results come back.
  */
 export function buildChatInstructions(opts: {

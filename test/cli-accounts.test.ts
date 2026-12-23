@@ -33,7 +33,7 @@ function cleanEnv(extra: Record<string, string>): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (value === undefined) continue;
-    if (/^(ANTHROPIC_|CLAUDE|CODEMODE_)/i.test(key)) continue;
+    if (/^(ANTHROPIC_|CLAUDE|CODEMODE_|RAPTOR_)/i.test(key)) continue;
     env[key] = value;
   }
   return { ...env, NO_COLOR: "1", ...extra };
@@ -43,7 +43,7 @@ function runCli(fake: FakeClaude, cwd: string, home: string, stdin: string): Pro
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [cliPath, "--interactive"], {
       cwd,
-      env: cleanEnv({ CLAUDE_SESSION_KEY: DEFAULT_KEY, CLAUDE_BASE_URL: fake.url, CODEMODE_HOME: home, HOME: home, USERPROFILE: home }),
+      env: cleanEnv({ CLAUDE_SESSION_KEY: DEFAULT_KEY, CLAUDE_BASE_URL: fake.url, RAPTOR_HOME: home, HOME: home, USERPROFILE: home }),
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });
@@ -98,7 +98,7 @@ const cookieOf = (req: { headers: { cookie?: string | string[] } }): string => S
 
 describe("account config", () => {
   it("keeps saved accounts when the default sessionKey is saved or rotated", async () => {
-    const paths = getConfigPaths({ CODEMODE_HOME: path.join(tmpRoot, "cfg-keep") });
+    const paths = getConfigPaths({ RAPTOR_HOME: path.join(tmpRoot, "cfg-keep") });
     await saveAccount(paths, "second", "sessionKey=" + SECOND_KEY);
     await saveConfigCookie(paths, "sessionKey=" + DEFAULT_KEY);
     const cfg = await loadConfig(paths);
@@ -109,7 +109,7 @@ describe("account config", () => {
   });
 
   it("saveAccount never touches the default sessionKey and removeAccount only drops its own entry", async () => {
-    const paths = getConfigPaths({ CODEMODE_HOME: path.join(tmpRoot, "cfg-slots") });
+    const paths = getConfigPaths({ RAPTOR_HOME: path.join(tmpRoot, "cfg-slots") });
     await saveConfigCookie(paths, "sessionKey=" + DEFAULT_KEY);
     await saveAccount(paths, "second", SECOND_KEY);
     await saveAccount(paths, "third", THIRD_KEY);
@@ -126,7 +126,7 @@ describe("account config", () => {
   });
 
   it("rejects bad account names and empty keys", async () => {
-    const paths = getConfigPaths({ CODEMODE_HOME: path.join(tmpRoot, "cfg-bad") });
+    const paths = getConfigPaths({ RAPTOR_HOME: path.join(tmpRoot, "cfg-bad") });
     await assert.rejects(saveAccount(paths, "has space", SECOND_KEY));
     await assert.rejects(saveAccount(paths, "../evil", SECOND_KEY));
     await assert.rejects(saveAccount(paths, "ok", ""));
@@ -134,7 +134,7 @@ describe("account config", () => {
   });
 
   it("an accounts-only config loads but does not count as a default credential", async () => {
-    const paths = getConfigPaths({ CODEMODE_HOME: path.join(tmpRoot, "cfg-only") });
+    const paths = getConfigPaths({ RAPTOR_HOME: path.join(tmpRoot, "cfg-only") });
     await saveAccount(paths, "second", SECOND_KEY);
     const cfg = await loadConfig(paths);
     assert.deepEqual(cfg?.accounts, { second: SECOND_KEY });
@@ -149,7 +149,7 @@ describe("account config", () => {
       JSON.stringify({ sessionKey: DEFAULT_KEY, accounts: { good: SECOND_KEY, "bad name": "x", num: 5, empty: "  " } }),
       "utf8",
     );
-    const cfg = await loadConfig(getConfigPaths({ CODEMODE_HOME: home, HOME: home, USERPROFILE: home }));
+    const cfg = await loadConfig(getConfigPaths({ RAPTOR_HOME: home, HOME: home, USERPROFILE: home }));
     assert.deepEqual(cfg?.accounts, { good: SECOND_KEY });
   });
 });
@@ -217,7 +217,7 @@ describe("/account in a session", () => {
     assert.notEqual(convOf(completions[0]!.url), convOf(completions[1]!.url), "a new conversation on the new account");
 
     const second = String(completions[1]!.body.prompt);
-    assert.match(second, /^<codemode_instructions>\n/, "instructions are injected again");
+    assert.match(second, /^<raptor_instructions>\n/, "instructions are injected again");
     assert.ok(second.includes("<previous_conversation_transcript>"));
     assert.ok(second.includes("my first question"));
     assert.ok(second.includes("First answer."));
@@ -233,7 +233,7 @@ describe("/account in a session", () => {
     assert.equal(result.code, 0, "stderr:\n" + result.stderr);
     assert.match(result.stderr, /Saved third \(/);
     assert.match(result.stderr, /^\s+third\b/m);
-    assert.deepEqual((await loadConfig(getConfigPaths({ CODEMODE_HOME: home, HOME: home, USERPROFILE: home })))?.accounts, { third: THIRD_KEY });
+    assert.deepEqual((await loadConfig(getConfigPaths({ RAPTOR_HOME: home, HOME: home, USERPROFILE: home })))?.accounts, { third: THIRD_KEY });
     assert.equal(fake.completions().length, 0, "no message was sent");
   });
 
@@ -241,7 +241,7 @@ describe("/account in a session", () => {
     const { fake, home, workspace } = await setup("reject", [], {});
     const result = await runCli(fake, workspace, home, ["/account add bad", "sk-ant-sid01-nope", "/exit", ""].join("\n"));
     assert.equal(result.code, 0, "stderr:\n" + result.stderr);
-    assert.equal(await loadConfig(getConfigPaths({ CODEMODE_HOME: home, HOME: home, USERPROFILE: home })), null);
+    assert.equal(await loadConfig(getConfigPaths({ RAPTOR_HOME: home, HOME: home, USERPROFILE: home })), null);
     assert.doesNotMatch(result.stderr, /Saved bad/);
   });
 
@@ -341,7 +341,7 @@ describe("/account in a session", () => {
     assert.match(a.stderr, /Switched to second/);
     assert.match(b.stderr, /Switched to second/);
 
-    const cfg = await loadConfig(getConfigPaths({ CODEMODE_HOME: home, HOME: home, USERPROFILE: home }));
+    const cfg = await loadConfig(getConfigPaths({ RAPTOR_HOME: home, HOME: home, USERPROFILE: home }));
     assert.deepEqual(cfg?.accounts, { second: SECOND_KEY });
     assert.equal(cfg?.activeAccount, "second");
     for (const fake of [one, two]) {

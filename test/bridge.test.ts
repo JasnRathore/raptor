@@ -28,12 +28,12 @@ async function startBridge(script: FakeTurn[], opts: BridgeOptions = {}) {
     await fsp.writeFile(path.join(home, "config.json"), JSON.stringify({ accounts: opts.accounts }), "utf8");
   }
   await opts.setup?.(home, cwd);
-  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(ANTHROPIC_|CLAUDE|CODEMODE_)/i.test(k)));
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(ANTHROPIC_|CLAUDE|CODEMODE_|RAPTOR_)/i.test(k)));
   const sessionKey = opts.sessionKey === undefined ? "sk-ant-sid01-test" : opts.sessionKey;
   const child = spawn(process.execPath, [cliPath, "--bridge", ...(opts.args ?? [])], {
     cwd,
     env: {
-      ...env, CODEMODE_HOME: home, CODEMODE_NOTIFY: "off", CLAUDE_BASE_URL: fake.url,
+      ...env, RAPTOR_HOME: home, RAPTOR_NOTIFY: "off", CLAUDE_BASE_URL: fake.url,
       ...(sessionKey ? { CLAUDE_SESSION_KEY: sessionKey } : {}),
     },
     windowsHide: true,

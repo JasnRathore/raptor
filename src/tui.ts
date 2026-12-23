@@ -1470,7 +1470,7 @@ export function createTuiApp(renderer: CliRenderer, options: TuiAppOptions = {})
   const err = options.err ?? process.stderr;
 
   const root = new BoxRenderable(renderer, {
-    id: "codemode-root",
+    id: "raptor-root",
     width: "100%",
     height: "100%",
     flexDirection: "column",

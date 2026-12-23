@@ -16,7 +16,7 @@ test("skills load from home and workspace, and the workspace wins", async () => 
   };
   try {
     await add(path.join(home, "skills"), "review", "global review");
-    await add(path.join(ws, ".codemode", "skills"), "review", "project review");
+    await add(path.join(ws, ".raptor", "skills"), "review", "project review");
     await add(path.join(ws, ".claude", "skills"), "release", "cut a release");
     await add(path.join(ws, ".agents", "skills"), "release", "replaced by .claude");
     await add(path.join(ws, ".agents", "skills"), "from-agents", "workspace .agents");

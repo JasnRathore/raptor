@@ -3,18 +3,19 @@
  * Bun >= 1.3.14 or Node >= 26.4.0 with `--experimental-ffi`; on an unsupported
  * Node the CLI re-executes itself under Bun when one is available.
  */
+import { envVar } from "./env.js";
 import { spawnSync } from "node:child_process";
 
 export const MIN_BUN_VERSION = "1.3.14";
 export const MIN_NODE_VERSION = "26.4.0";
 export const TUI_FFI_FLAG = "--experimental-ffi";
 /** Set on the child process of a TUI re-exec so it can never relaunch in a loop. */
-export const TUI_REEXEC_ENV = "CODEMODE_TUI_REEXEC";
+export const TUI_REEXEC_ENV = "RAPTOR_TUI_REEXEC";
 
 export const TUI_FALLBACK_HINT =
   "Install Bun >= " +
   MIN_BUN_VERSION +
-  " (https://bun.sh) and make sure `bun` is on PATH (or set CODEMODE_BUN), or run Node >= " +
+  " (https://bun.sh) and make sure `bun` is on PATH (or set RAPTOR_BUN), or run Node >= " +
   MIN_NODE_VERSION +
   " with " +
   TUI_FFI_FLAG +
@@ -132,11 +133,11 @@ export interface BunCandidate {
 }
 
 /**
- * Locate a Bun new enough for OpenTUI: `$CODEMODE_BUN` first, then `bun` on
+ * Locate a Bun new enough for OpenTUI: `$RAPTOR_BUN` first, then `bun` on
  * PATH. Returns null when neither answers with a usable version.
  */
 export function findBun(env: NodeJS.ProcessEnv = process.env, spawn: SpawnLike = realSpawn): BunCandidate | null {
-  const override = env.CODEMODE_BUN?.trim() ?? "";
+  const override = envVar(env, "BUN")?.trim() ?? "";
   const candidates = override.length > 0 && override !== "bun" ? [override, "bun"] : ["bun"];
   for (const command of candidates) {
     try {
@@ -164,7 +165,7 @@ export interface LaunchInput {
   env: NodeJS.ProcessEnv;
   /** Resolved Bun command that is new enough, or null. */
   bun: string | null;
-  /** True when CODEMODE_TUI_REEXEC is already set (do not relaunch again). */
+  /** True when RAPTOR_TUI_REEXEC is already set (do not relaunch again). */
   reexecAlready: boolean;
 }
 

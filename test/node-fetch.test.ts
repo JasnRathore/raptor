@@ -137,10 +137,10 @@ describe("nodeFetch", () => {
 });
 
 describe("defaultWebFetch", () => {
-  it("honours CODEMODE_FETCH overrides", () => {
-    assert.equal(defaultWebFetch({ CODEMODE_FETCH: "node" }), nodeFetch);
-    assert.equal(defaultWebFetch({ CODEMODE_FETCH: "native" }), fetch);
-    assert.equal(defaultWebFetch({ CODEMODE_FETCH: " NODE " }), nodeFetch);
+  it("honours RAPTOR_FETCH overrides", () => {
+    assert.equal(defaultWebFetch({ RAPTOR_FETCH: "node" }), nodeFetch);
+    assert.equal(defaultWebFetch({ RAPTOR_FETCH: "native" }), fetch);
+    assert.equal(defaultWebFetch({ RAPTOR_FETCH: " NODE " }), nodeFetch);
   });
 
   it("defaults by runtime when no override is set", () => {

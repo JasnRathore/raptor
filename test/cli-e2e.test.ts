@@ -37,7 +37,7 @@ function cleanEnv(extra: Record<string, string>): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (value === undefined) continue;
-    if (/^(ANTHROPIC_|CLAUDE|CODEMODE_)/i.test(key)) continue;
+    if (/^(ANTHROPIC_|CLAUDE|CODEMODE_|RAPTOR_)/i.test(key)) continue;
     env[key] = value;
   }
   return { ...env, NO_COLOR: "1", ...extra };
@@ -98,7 +98,7 @@ function withSession(fake: FakeClaude, home: string, extra: Record<string, strin
   return {
     CLAUDE_SESSION_KEY: "sk-ant-sid01-test",
     CLAUDE_BASE_URL: fake.url,
-    CODEMODE_HOME: home, HOME: home, USERPROFILE: home,
+    RAPTOR_HOME: home, HOME: home, USERPROFILE: home,
     ...extra,
   };
 }
@@ -192,7 +192,7 @@ text("files:", files.join(","), "|", shellResult);`;
       assert.equal("max_tokens" in first.body, false);
       assert.deepEqual(first.body.tools, []);
       assert.match(first.body.personalized_styles[0].prompt, /external tool interface/);
-      assert.match(first.body.prompt, /^<codemode_instructions>\n/);
+      assert.match(first.body.prompt, /^<raptor_instructions>\n/);
       assert.ok(first.body.prompt.includes("declare namespace tools {"));
       assert.ok(first.body.prompt.includes("```exec\n"), "instructions explain the exec fence");
       assert.ok(first.body.prompt.includes(workspace));
@@ -207,7 +207,7 @@ text("files:", files.join(","), "|", shellResult);`;
       assert.match(second.body.prompt, /\n<\/exec_result>$/);
       assert.ok(second.body.prompt.includes("files: hello.txt"), "only what text() passed comes back");
       assert.ok(!second.body.prompt.includes("hello world"), "raw readFile output stays out of the transcript");
-      assert.ok(!second.body.prompt.includes("<codemode_instructions>"), "instructions are not repeated");
+      assert.ok(!second.body.prompt.includes("<raptor_instructions>"), "instructions are not repeated");
     } finally {
       await fake.close();
     }
@@ -328,7 +328,7 @@ text("files:", files.join(","), "|", shellResult);`;
     try {
       const result = await runCli(["say hi"], {
         cwd: workspace,
-        env: { CLAUDE_SESSION_KEY: "sk-ant-sid01-wrong", CLAUDE_BASE_URL: fake.url, CODEMODE_HOME: home, HOME: home, USERPROFILE: home },
+        env: { CLAUDE_SESSION_KEY: "sk-ant-sid01-wrong", CLAUDE_BASE_URL: fake.url, RAPTOR_HOME: home, HOME: home, USERPROFILE: home },
       });
       assert.equal(result.code, 1);
       assert.match(result.stderr, /rejected by claude\.ai \(HTTP 401/);
@@ -344,7 +344,7 @@ text("files:", files.join(","), "|", shellResult);`;
     const workspace = path.join(tmpRoot, "no-creds");
     const home = path.join(tmpRoot, "no-creds-home");
     await fsp.mkdir(workspace, { recursive: true });
-    const result = await runCli(["say hi"], { cwd: workspace, env: { CODEMODE_HOME: home, HOME: home, USERPROFILE: home } });
+    const result = await runCli(["say hi"], { cwd: workspace, env: { RAPTOR_HOME: home, HOME: home, USERPROFILE: home } });
     assert.equal(result.code, 1);
     assert.match(result.stderr, /No claude\.ai session was found/);
     assert.match(result.stderr, /sessionKey/);
@@ -363,7 +363,7 @@ text("files:", files.join(","), "|", shellResult);`;
       { text: "Fresh conversation." },
     ] satisfies FakeTurn[]);
 
-    const baseEnv = { CLAUDE_BASE_URL: fake.url, CODEMODE_HOME: home, HOME: home, USERPROFILE: home };
+    const baseEnv = { CLAUDE_BASE_URL: fake.url, RAPTOR_HOME: home, HOME: home, USERPROFILE: home };
     try {
       // Run 1: paste sessionKey, answer "y" to save, then chat once.
       const run1 = await runCli(["--interactive"], {
@@ -381,7 +381,7 @@ text("files:", files.join(","), "|", shellResult);`;
       const configPath = path.join(home, "config.json");
       assert.deepEqual(JSON.parse(await fsp.readFile(configPath, "utf8")), { sessionKey: "sk-ant-sid01-test" });
       assert.equal(fake.completions().length, 1);
-      assert.match(fake.completions()[0]!.body.prompt, /^<codemode_instructions>\n/);
+      assert.match(fake.completions()[0]!.body.prompt, /^<raptor_instructions>\n/);
       assert.ok(fake.completions()[0]!.body.prompt.endsWith("<user_message>\nhello there\n</user_message>"));
 
       // Run 2: no env credential — the saved config is used without prompting. "/new" starts a new conversation.
@@ -400,7 +400,7 @@ text("files:", files.join(","), "|", shellResult);`;
       assert.equal(completions.length, 3);
       // Run 2 is a new CLI process, so its first message starts a new conversation with the instructions;
       // the follow-up messages inside that process are plain text.
-      assert.match(completions[1]!.body.prompt, /^<codemode_instructions>\n/);
+      assert.match(completions[1]!.body.prompt, /^<raptor_instructions>\n/);
       assert.ok(completions[1]!.body.prompt.endsWith("<user_message>\nhi again\n</user_message>"));
       // After /new: a new conversation is created and instructions are injected again.
       const creates = createRequests(fake);
@@ -410,7 +410,7 @@ text("files:", files.join(","), "|", shellResult);`;
       assert.notEqual(secondRunConv, afterNewConv);
       assert.equal(completions[1]!.url, `/api/organizations/org-free-1/chat_conversations/${secondRunConv}/completion`);
       assert.equal(completions[2]!.url, `/api/organizations/org-free-1/chat_conversations/${afterNewConv}/completion`);
-      assert.match(completions[2]!.body.prompt, /^<codemode_instructions>\n/);
+      assert.match(completions[2]!.body.prompt, /^<raptor_instructions>\n/);
       // /new carries a short summary of the previous conversation into the new one.
       const freshPrompt = String(completions[2]!.body.prompt);
       assert.ok(freshPrompt.includes("<previous_conversation_summary>"), "carry-over summary is injected");
@@ -446,7 +446,7 @@ text("files:", files.join(","), "|", shellResult);`;
     try {
       const result = await runCli(["hello"], {
         cwd: workspace,
-        env: { CLAUDE_BASE_URL: fake.url, CODEMODE_HOME: home, HOME: home, USERPROFILE: home },
+        env: { CLAUDE_BASE_URL: fake.url, RAPTOR_HOME: home, HOME: home, USERPROFILE: home },
       });
       assert.equal(result.code, 0, `stderr:\n${result.stderr}\nstdout:\n${result.stdout}`);
       assert.match(result.stdout, /rotated ok/);
@@ -479,7 +479,7 @@ text("files:", files.join(","), "|", shellResult);`;
   it("prints help without needing credentials", async () => {
     const workspace = path.join(tmpRoot, "help");
     await fsp.mkdir(workspace, { recursive: true });
-    const result = await runCli(["--help"], { cwd: workspace, env: { CODEMODE_HOME: path.join(tmpRoot, "help-home") } });
+    const result = await runCli(["--help"], { cwd: workspace, env: { RAPTOR_HOME: path.join(tmpRoot, "help-home") } });
     assert.equal(result.code, 0);
     assert.match(result.stdout, /claude\.ai/);
     assert.match(result.stdout, /--max-turns/);
@@ -754,7 +754,7 @@ text("files:", files.join(","), "|", shellResult);`;
     try {
       const result = await runCli(["--interactive"], {
         cwd: workspace,
-        env: { CLAUDE_BASE_URL: fake.url, CODEMODE_HOME: home, HOME: home, USERPROFILE: home },
+        env: { CLAUDE_BASE_URL: fake.url, RAPTOR_HOME: home, HOME: home, USERPROFILE: home },
         stdin: "sk-ant-sid01-wrong\nsk-ant-sid01-good\nn\nhello\n/exit\n",
       });
       assert.equal(result.code, 0, `stderr:\n${result.stderr}\nstdout:\n${result.stdout}`);
@@ -777,7 +777,7 @@ text("files:", files.join(","), "|", shellResult);`;
     try {
       const result = await runCli(["--interactive"], {
         cwd: workspace,
-        env: { CLAUDE_BASE_URL: fake.url, CODEMODE_HOME: home, HOME: home, USERPROFILE: home },
+        env: { CLAUDE_BASE_URL: fake.url, RAPTOR_HOME: home, HOME: home, USERPROFILE: home },
         stdin: "cf_clearance=only\n\nsk-ant-sid01-nope\n",
       });
       assert.equal(result.code, 1, `stderr:\n${result.stderr}\nstdout:\n${result.stdout}`);

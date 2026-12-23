@@ -48,12 +48,12 @@ async function harness(turns: FakeTurn[], options: { sessionKey?: string | null;
   const fake = await startFakeClaude(turns, options.sessionKey === null ? { sessionKeys: [] } : {});
   const home = await fsp.mkdtemp(path.join(os.tmpdir(), "daemon-home-"));
   const cwd = await fsp.mkdtemp(path.join(os.tmpdir(), "daemon-work-"));
-  const baseEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(ANTHROPIC_|CLAUDE|CODEMODE_)/i.test(k)));
+  const baseEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(ANTHROPIC_|CLAUDE|CODEMODE_|RAPTOR_)/i.test(k)));
   const env: NodeJS.ProcessEnv = {
     ...baseEnv,
-    CODEMODE_HOME: home,
-    CODEMODE_NOTIFY: "off",
-    CODEMODE_DAEMON_IDLE_MS: "250",
+    RAPTOR_HOME: home,
+    RAPTOR_NOTIFY: "off",
+    RAPTOR_DAEMON_IDLE_MS: "250",
     CLAUDE_BASE_URL: fake.url,
     ...(options.sessionKey === null ? {} : { CLAUDE_SESSION_KEY: options.sessionKey ?? "sk-ant-sid01-test" }),
   };
@@ -446,7 +446,7 @@ describe("background session daemon", () => {
   it("falls back to a foreground bridge when the daemon is disabled", async () => {
     const h = await harness([{ text: "inline" }]);
     try {
-      const client = h.spawnClient([], { env: { CODEMODE_NO_DAEMON: "1" } });
+      const client = h.spawnClient([], { env: { RAPTOR_NO_DAEMON: "1" } });
       await client.next("hello");
       await client.next("idle");
       client.send({ type: "submit", text: "hi" });

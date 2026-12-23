@@ -98,7 +98,7 @@ describe("web turn loop", () => {
       requests[0]?.prompt,
       buildFirstMessage("BRIDGE INSTRUCTIONS", "add 2 and 3"),
     );
-    assert.match(requests[0]?.prompt ?? "", /<codemode_instructions>\nBRIDGE INSTRUCTIONS\n<\/codemode_instructions>/);
+    assert.match(requests[0]?.prompt ?? "", /<raptor_instructions>\nBRIDGE INSTRUCTIONS\n<\/raptor_instructions>/);
     assert.match(requests[0]?.prompt ?? "", /<user_message>\nadd 2 and 3\n<\/user_message>/);
     assert.equal(requests[1]?.prompt, `<exec_result status="ok">\nsum is 5\n</exec_result>`);
     assert.ok(!(requests[1]?.prompt ?? "").includes("BRIDGE INSTRUCTIONS"), "instructions are not repeated");
@@ -521,7 +521,7 @@ describe("pending exec results", () => {
       requests[0]?.prompt,
       buildFirstMessage("BRIDGE INSTRUCTIONS", withPendingResults("continue please", pending, { wrapUserMessage: false })),
     );
-    assert.match(requests[0]?.prompt ?? "", /<codemode_instructions>\nBRIDGE INSTRUCTIONS\n<\/codemode_instructions>/);
+    assert.match(requests[0]?.prompt ?? "", /<raptor_instructions>\nBRIDGE INSTRUCTIONS\n<\/raptor_instructions>/);
     assert.ok(requests[0]?.prompt.includes("<exec_result status=\"ok\">\nthe value is 42\n</exec_result>"));
     assert.ok(!requests[0]?.prompt.includes("<user_message>\ncontinue please"), "no nested user_message tags");
   });

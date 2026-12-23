@@ -96,7 +96,7 @@ describe("parseRuleLists", () => {
   });
 
   it("ignores allow rules from a project file", () => {
-    const { rules, warnings } = parseRuleLists({ allow: ["shell(*)"], deny: ["write(a)"] }, "project", ".codemode/permissions.json");
+    const { rules, warnings } = parseRuleLists({ allow: ["shell(*)"], deny: ["write(a)"] }, "project", ".raptor/permissions.json");
     assert.deepEqual(rules.map((r) => r.text), ["deny write(a)"]);
     assert.match(warnings[0] ?? "", /allow rules are only read from your global permissions\.json/);
   });
@@ -130,7 +130,7 @@ describe("evaluatePath", () => {
   });
 
   it("always asks before the model edits the project rules file", () => {
-    const verdict = evaluatePath(set({}), "write", [".codemode/permissions.json"]);
+    const verdict = evaluatePath(set({}), "write", [".raptor/permissions.json"]);
     assert.equal(verdict?.action, "ask");
     assert.equal(verdict?.rule.source, "built-in");
   });
@@ -177,7 +177,7 @@ describe("loadRules", () => {
     const dir = path.join(base, "t" + ++n);
     const ws = path.join(dir, "ws");
     const home = path.join(dir, "home");
-    await fsp.mkdir(path.join(ws, ".codemode"), { recursive: true });
+    await fsp.mkdir(path.join(ws, ".raptor"), { recursive: true });
     await fsp.mkdir(home, { recursive: true });
     return { ws, home };
   }
@@ -193,7 +193,7 @@ describe("loadRules", () => {
   it("reads the global and project files, keeping project allow rules out", async () => {
     const { ws, home } = await dirs();
     await fsp.writeFile(path.join(home, "permissions.json"), JSON.stringify({ deny: ["write(.env*)"], allow: ["shell(npm test*)"] }), "utf8");
-    await fsp.writeFile(path.join(ws, ".codemode", "permissions.json"), JSON.stringify({ deny: ["read(private)"], allow: ["shell(*)"] }), "utf8");
+    await fsp.writeFile(path.join(ws, ".raptor", "permissions.json"), JSON.stringify({ deny: ["read(private)"], allow: ["shell(*)"] }), "utf8");
     const loaded = await loadRules(ws, home);
     assert.deepEqual(
       loaded.rules.rules.filter((r) => r.source !== "built-in").map((r) => r.source + ":" + r.text),
@@ -215,7 +215,7 @@ describe("loadRules", () => {
     const lines = formatRules(set({ deny: ["write(.env*)"], allow: ["shell(npm test*)"] }), ["/h/permissions.json"]);
     const text = lines.join("\n");
     assert.match(text, /deny\s+write\(\.env\*\)\s+global/);
-    assert.match(text, /ask\s+write\(\.codemode\/permissions\.json\)\s+built-in/);
+    assert.match(text, /ask\s+write\(\.raptor\/permissions\.json\)\s+built-in/);
     assert.match(text, /allow\s+shell\(npm test\*\)\s+global/);
     assert.match(text, /guardrails, not a sandbox/);
     assert.match(formatRules(set({}), []).join("\n"), /no rules of your own yet/);
@@ -319,7 +319,7 @@ describe("applyPermissions with rules", () => {
 
   it("the model cannot rewrite the project rules file without approval", async () => {
     const h = harness("auto", set({}), false);
-    await assert.rejects(() => h.tools["fs"]!["writeFile"]!({ path: ".codemode/permissions.json", content: "{}" }), /denied by the user/);
+    await assert.rejects(() => h.tools["fs"]!["writeFile"]!({ path: ".raptor/permissions.json", content: "{}" }), /denied by the user/);
     assert.deepEqual(h.calls, []);
   });
 

@@ -22,7 +22,7 @@ function cleanEnv(extra: Record<string, string>): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (value === undefined) continue;
-    if (/^(ANTHROPIC_|CLAUDE|CODEMODE_)/i.test(key)) continue;
+    if (/^(ANTHROPIC_|CLAUDE|CODEMODE_|RAPTOR_)/i.test(key)) continue;
     env[key] = value;
   }
   return { ...env, NO_COLOR: "1", ...extra };
@@ -32,7 +32,7 @@ function runCli(args: string[], cwd: string, fake: FakeClaude, home: string, std
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [cliPath, ...args], {
       cwd,
-      env: cleanEnv({ CLAUDE_SESSION_KEY: "sk-ant-sid01-test", CLAUDE_BASE_URL: fake.url, CODEMODE_HOME: home, HOME: home, USERPROFILE: home }),
+      env: cleanEnv({ CLAUDE_SESSION_KEY: "sk-ant-sid01-test", CLAUDE_BASE_URL: fake.url, RAPTOR_HOME: home, HOME: home, USERPROFILE: home }),
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });
@@ -90,8 +90,8 @@ describe("permission rules (fake claude.ai web API)", () => {
     await fsp.mkdir(home, { recursive: true });
     if (setup.global !== undefined) await fsp.writeFile(path.join(home, "permissions.json"), JSON.stringify(setup.global), "utf8");
     if (setup.project !== undefined) {
-      await fsp.mkdir(path.join(workspace, ".codemode"), { recursive: true });
-      await fsp.writeFile(path.join(workspace, ".codemode", "permissions.json"), JSON.stringify(setup.project), "utf8");
+      await fsp.mkdir(path.join(workspace, ".raptor"), { recursive: true });
+      await fsp.writeFile(path.join(workspace, ".raptor", "permissions.json"), JSON.stringify(setup.project), "utf8");
     }
     for (const [file, content] of Object.entries(setup.files ?? {})) await fsp.writeFile(path.join(workspace, file), content, "utf8");
     const fake = await startFakeClaude(script);
@@ -137,7 +137,7 @@ describe("permission rules (fake claude.ai web API)", () => {
   it("allow rules in the project file are ignored with a warning", async () => {
     const { result, completions } = await run("project-allow", { project: { allow: ["shell(echo hello*)"] } }, [{ text: execBlock(shellScript("echo hello world")) }, { text: "ok" }], ["--no-session", "go"]);
     assert.equal(result.code, 0, result.stderr);
-    assert.match(result.stderr, /Ignored allow rule "shell\(echo hello\*\)" in \.codemode\/permissions\.json/);
+    assert.match(result.stderr, /Ignored allow rule "shell\(echo hello\*\)" in \.raptor\/permissions\.json/);
     assert.match(result.stderr, /shell command denied/);
     assert.ok(!(completions[1]!.body.prompt as string).includes("out:hello"));
   });
@@ -166,11 +166,11 @@ describe("permission rules (fake claude.ai web API)", () => {
   });
 
   it("the model cannot change the project rules file without approval", async () => {
-    const script = 'try { await tools.fs.writeFile({ path: ".codemode/permissions.json", content: "{}" }); text("written"); } catch (e) { text("denied: " + e.message); }';
+    const script = 'try { await tools.fs.writeFile({ path: ".raptor/permissions.json", content: "{}" }); text("written"); } catch (e) { text("denied: " + e.message); }';
     const { result, workspace } = await run("protect", {}, [{ text: execBlock(script) }, { text: "done" }], ["--no-session", "go"]);
     assert.equal(result.code, 0, result.stderr);
     assert.match(result.stderr, /file change denied \(your ask rule/);
-    assert.equal(await exists(path.join(workspace, ".codemode", "permissions.json")), false);
+    assert.equal(await exists(path.join(workspace, ".raptor", "permissions.json")), false);
   });
 
   it("a read deny rule blocks readFile and hides the file from directory listings", async () => {

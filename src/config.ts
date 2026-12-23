@@ -1,3 +1,5 @@
+import { existsSync } from "node:fs";
+import { envVar } from "./env.js";
 import { promises as fsp } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -51,10 +53,17 @@ function mergeCookie(jar: Map<string, string>, raw: string): void {
   for (const [name, value] of parseCookieHeader(normalizeCookieInput(raw))) jar.set(name, value);
 }
 
-/** Where raptor keeps its config. `CODEMODE_HOME` overrides `~/.codemode`. */
-export function getConfigPaths(env: NodeJS.ProcessEnv = process.env): ConfigPaths {
-  const override = env.CODEMODE_HOME?.trim();
-  const home = override && override.length > 0 ? path.resolve(override) : path.join(os.homedir(), ".codemode");
+/** ~/.raptor, or an existing ~/.codemode while there is no ~/.raptor yet. */
+function defaultHome(userHome: string): string {
+  const current = path.join(userHome, ".raptor");
+  const legacy = path.join(userHome, ".codemode");
+  return !existsSync(current) && existsSync(legacy) ? legacy : current;
+}
+
+/** Where raptor keeps its config. `RAPTOR_HOME` overrides `~/.raptor`. */
+export function getConfigPaths(env: NodeJS.ProcessEnv = process.env, userHome: string = os.homedir()): ConfigPaths {
+  const override = envVar(env, "HOME")?.trim();
+  const home = override && override.length > 0 ? path.resolve(override) : defaultHome(userHome);
   return { home, file: path.join(home, "config.json"), historyFile: path.join(home, "history") };
 }
 

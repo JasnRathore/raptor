@@ -4,6 +4,7 @@
  * that the in-process TUI uses, and composer/modal input goes back to the
  * session over the daemon protocol.
  */
+import { envVar } from "./env.js";
 import { BUILTIN_COMMAND_NAMES } from "./commands.js";
 import { createCompleter } from "./completion.js";
 import { getConfigPaths, saveHistory } from "./config.js";
@@ -259,7 +260,7 @@ function applyEvent(app: TuiApp, event: BridgeEvent, state: { busyStarted: numbe
 export async function runDaemonTui(options: DaemonTuiOptions): Promise<DaemonTuiOutcome> {
   const env = options.env ?? process.env;
   const cwd = options.cwd ?? process.cwd();
-  if (env.CODEMODE_NO_DAEMON === "1") return { kind: "fallback" };
+  if (envVar(env, "NO_DAEMON") === "1") return { kind: "fallback" };
 
   const info: DaemonInfo | null = await ensureDaemon(env, options.cliEntry ?? process.argv[1] ?? "");
   if (info === null) {

@@ -19,7 +19,7 @@ const command = (template: string, extra: Partial<CustomCommand> = {}): CustomCo
   argumentHint: "",
   template,
   source: "project",
-  file: "/ws/.codemode/commands/review.md",
+  file: "/ws/.raptor/commands/review.md",
   truncated: false,
   ...extra,
 });
@@ -115,9 +115,9 @@ describe("loadCustomCommands", () => {
     const ws = path.join(dir, "ws");
     const home = path.join(dir, "home");
     await fsp.mkdir(path.join(home, "commands"), { recursive: true });
-    await fsp.mkdir(path.join(ws, ".codemode", "commands"), { recursive: true });
+    await fsp.mkdir(path.join(ws, ".raptor", "commands"), { recursive: true });
     for (const [name, content] of Object.entries(globalFiles)) await fsp.writeFile(path.join(home, "commands", name), content, "utf8");
-    for (const [name, content] of Object.entries(projectFiles)) await fsp.writeFile(path.join(ws, ".codemode", "commands", name), content, "utf8");
+    for (const [name, content] of Object.entries(projectFiles)) await fsp.writeFile(path.join(ws, ".raptor", "commands", name), content, "utf8");
     return { ws, home };
   }
 
@@ -141,7 +141,7 @@ describe("loadCustomCommands", () => {
 
   it("ignores non-markdown files, directories and bad names", async () => {
     const { ws, home } = await setup({}, { "notes.txt": "no", "9bad.md": "no", "has space.md": "no", "ok_1-x.md": "yes" });
-    await fsp.mkdir(path.join(ws, ".codemode", "commands", "nested.md"));
+    await fsp.mkdir(path.join(ws, ".raptor", "commands", "nested.md"));
     const loaded = await loadCustomCommands(ws, home);
     assert.deepEqual(loaded.commands.map((c) => c.name), ["ok_1-x"]);
     assert.equal(loaded.warnings.length, 2, "bad names warned, txt/dir ignored silently");
@@ -187,7 +187,7 @@ describe("loadCustomCommands", () => {
     await fsp.writeFile(outside, "From outside", "utf8");
     let linkOk = true;
     try {
-      await fsp.symlink(outside, path.join(ws, ".codemode", "commands", "linked.md"), "file");
+      await fsp.symlink(outside, path.join(ws, ".raptor", "commands", "linked.md"), "file");
     } catch {
       linkOk = false;
     }

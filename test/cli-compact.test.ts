@@ -22,7 +22,7 @@ function cleanEnv(extra: Record<string, string>): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (value === undefined) continue;
-    if (/^(ANTHROPIC_|CLAUDE|CODEMODE_)/i.test(key)) continue;
+    if (/^(ANTHROPIC_|CLAUDE|CODEMODE_|RAPTOR_)/i.test(key)) continue;
     env[key] = value;
   }
   return { ...env, NO_COLOR: "1", ...extra };
@@ -32,7 +32,7 @@ function runCli(args: string[], cwd: string, fake: FakeClaude, home: string, std
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [cliPath, ...args], {
       cwd,
-      env: cleanEnv({ CLAUDE_SESSION_KEY: "sk-ant-sid01-test", CLAUDE_BASE_URL: fake.url, CODEMODE_HOME: home, HOME: home, USERPROFILE: home }),
+      env: cleanEnv({ CLAUDE_SESSION_KEY: "sk-ant-sid01-test", CLAUDE_BASE_URL: fake.url, RAPTOR_HOME: home, HOME: home, USERPROFILE: home }),
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });
@@ -101,7 +101,7 @@ describe("compaction (fake claude.ai web API)", () => {
     assert.notEqual(completions[1]!.body.parent_message_uuid, ROOT_UUID, "the summary request continues the old thread");
     assert.equal(createRequests(fake).length, 2, "the next message starts a new conversation");
     const third = completions[2]!.body.prompt as string;
-    assert.match(third, /<codemode_instructions>/);
+    assert.match(third, /<raptor_instructions>/);
     assert.match(third, /<previous_conversation_summary>[\s\S]*SUMMARY: parser rewrite in progress\.[\s\S]*<\/previous_conversation_summary>/);
     assert.match(third, /second task/);
     assert.equal(completions[2]!.body.parent_message_uuid, ROOT_UUID);

@@ -394,7 +394,7 @@ export class Ui {
     this.status(`    ${c.bold("/effort")} ${c.dim("[low|medium|high]")} how much effort Claude should put in`);
     this.status(`    ${c.bold("/reload")}     re-read AGENTS.md / CLAUDE.md and custom commands; tell Claude if instructions changed`);
     this.status(`    ${c.bold("/skills")}     list skills (SKILL.md folders); /<name> runs one`);
-    this.status(`    ${c.bold("/commands")}   list custom slash commands from .codemode/commands and ~/.codemode/commands`);
+    this.status(`    ${c.bold("/commands")}   list custom slash commands from .raptor/commands and ~/.raptor/commands`);
     this.status(`    ${c.bold("/attach")} ${c.dim("<path>")} attach a file to your next message (text inline; images/PDFs uploaded)`);
     this.status(`    ${c.bold("/attachments")} ${c.dim("[clear]")} list or clear files queued for your next message`);
     this.status(`    ${c.bold("/compact")}    summarise this conversation and continue in a fresh one (frees context)`);
@@ -418,7 +418,7 @@ export class Ui {
       `    ${c.bold("Enter")}          send · end a line with ${c.bold("\\")} to continue on the next line; pasted lines are sent together · @path attaches a file`,
     );
     this.status(`    ${c.bold("Esc / Ctrl+C")}  interrupt the turn or the running exec script (Ctrl+C clears a typed line first, then exits)`);
-    this.status(`    ${c.bold("Up / Down")}    input history (saved to ~/.codemode/history)`);
+    this.status(`    ${c.bold("Up / Down")}    input history (saved to ~/.raptor/history)`);
     this.status(
       `    ${c.bold("y / n / a / s / q")}  shell approval: yes · no · always allow that command prefix · whole session · quit; "n <why>" tells Claude why not`,
     );

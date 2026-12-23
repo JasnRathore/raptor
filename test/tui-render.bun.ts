@@ -690,12 +690,12 @@ test("remote TUI attaches to a daemon session, forwards input and modal answers,
   ]);
   const home = await fsp.mkdtemp(path.join(os.tmpdir(), "daemon-tui-home-"));
   const cwd = await fsp.mkdtemp(path.join(os.tmpdir(), "daemon-tui-work-"));
-  const baseEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(ANTHROPIC_|CLAUDE|CODEMODE_)/i.test(k)));
+  const baseEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(ANTHROPIC_|CLAUDE|CODEMODE_|RAPTOR_)/i.test(k)));
   const env: NodeJS.ProcessEnv = {
     ...baseEnv,
-    CODEMODE_HOME: home,
-    CODEMODE_NOTIFY: "off",
-    CODEMODE_DAEMON_IDLE_MS: "400",
+    RAPTOR_HOME: home,
+    RAPTOR_NOTIFY: "off",
+    RAPTOR_DAEMON_IDLE_MS: "400",
     CLAUDE_BASE_URL: fake.url,
     CLAUDE_SESSION_KEY: "sk-ant-sid01-test",
   };

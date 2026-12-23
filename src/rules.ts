@@ -24,14 +24,17 @@ export interface Verdict {
 }
 
 export const RULES_FILE_NAME = "permissions.json";
-export const PROJECT_RULES_PATH = ".codemode/permissions.json";
+export const PROJECT_RULES_PATH = ".raptor/permissions.json";
+const LEGACY_PROJECT_RULES_PATH = ".codemode/permissions.json";
 const MAX_RULES_PER_FILE = 200;
 const MAX_PATTERN_CHARS = 300;
 const MAX_FILE_BYTES = 100_000;
 
 /** A repository's rules file must not be editable by the model without the user noticing. */
 export const BUILT_IN_RULES: readonly Rule[] = [
-  { action: "ask", tool: "write", pattern: PROJECT_RULES_PATH, source: "built-in", text: "ask write(" + PROJECT_RULES_PATH + ")" },
+  ...[PROJECT_RULES_PATH, LEGACY_PROJECT_RULES_PATH].map(
+    (pattern): Rule => ({ action: "ask", tool: "write", pattern, source: "built-in", text: "ask write(" + pattern + ")" }),
+  ),
 ];
 
 const ACTIONS: readonly RuleAction[] = ["deny", "ask", "allow"];
@@ -135,13 +138,14 @@ export interface LoadedRules {
   files: string[];
 }
 
-/** Built-in rules, then ~/.codemode/permissions.json, then <workspace>/.codemode/permissions.json. */
+/** Built-in rules, then ~/.raptor/permissions.json, then <workspace>/.raptor/permissions.json. */
 export async function loadRules(workspaceRoot: string, home: string): Promise<LoadedRules> {
   const rules: Rule[] = [...BUILT_IN_RULES];
   const warnings: string[] = [];
   const files: string[] = [];
   const sources: Array<{ file: string; source: "global" | "project"; label: string }> = [
     { file: path.join(home, RULES_FILE_NAME), source: "global", label: "your global " + RULES_FILE_NAME },
+    { file: path.join(workspaceRoot, LEGACY_PROJECT_RULES_PATH), source: "project", label: LEGACY_PROJECT_RULES_PATH },
     { file: path.join(workspaceRoot, PROJECT_RULES_PATH), source: "project", label: PROJECT_RULES_PATH },
   ];
   for (const s of sources) {
@@ -283,7 +287,7 @@ export function formatRules(set: RuleSet, files: string[]): string[] {
     }
   }
   if (set.rules.every((r) => r.source === "built-in")) {
-    lines.push("  (no rules of your own yet: add deny, ask and allow lists to ~/.codemode/" + RULES_FILE_NAME + " or " + PROJECT_RULES_PATH + ")");
+    lines.push("  (no rules of your own yet: add deny, ask and allow lists to ~/.raptor/" + RULES_FILE_NAME + " or " + PROJECT_RULES_PATH + ")");
   }
   lines.push("Read from: " + (files.length > 0 ? files.join(", ") : "no rules files"));
   lines.push(

@@ -22,7 +22,7 @@ function cleanEnv(extra: Record<string, string>): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (value === undefined) continue;
-    if (/^(ANTHROPIC_|CLAUDE|CODEMODE_)/i.test(key)) continue;
+    if (/^(ANTHROPIC_|CLAUDE|CODEMODE_|RAPTOR_)/i.test(key)) continue;
     env[key] = value;
   }
   return { ...env, NO_COLOR: "1", ...extra };
@@ -32,7 +32,7 @@ function runCli(args: string[], cwd: string, fake: FakeClaude, home: string, std
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [cliPath, ...args], {
       cwd,
-      env: cleanEnv({ CLAUDE_SESSION_KEY: "sk-ant-sid01-test", CLAUDE_BASE_URL: fake.url, CODEMODE_HOME: home, HOME: home, USERPROFILE: home }),
+      env: cleanEnv({ CLAUDE_SESSION_KEY: "sk-ant-sid01-test", CLAUDE_BASE_URL: fake.url, RAPTOR_HOME: home, HOME: home, USERPROFILE: home }),
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });
@@ -75,7 +75,7 @@ describe("custom slash commands and @file mentions (fake claude.ai web API)", ()
   ) {
     const workspace = path.join(tmpRoot, name, "ws");
     const home = path.join(tmpRoot, name, "home");
-    await fsp.mkdir(path.join(workspace, ".codemode", "commands"), { recursive: true });
+    await fsp.mkdir(path.join(workspace, ".raptor", "commands"), { recursive: true });
     await fsp.mkdir(path.join(home, "commands"), { recursive: true });
     for (const [file, content] of Object.entries(setupFiles.files ?? {})) {
       await fsp.mkdir(path.dirname(path.join(workspace, file)), { recursive: true });
@@ -85,7 +85,7 @@ describe("custom slash commands and @file mentions (fake claude.ai web API)", ()
       await fsp.writeFile(path.join(home, "commands", file), content, "utf8");
     }
     for (const [file, content] of Object.entries(setupFiles.projectCommands ?? {})) {
-      await fsp.writeFile(path.join(workspace, ".codemode", "commands", file), content, "utf8");
+      await fsp.writeFile(path.join(workspace, ".raptor", "commands", file), content, "utf8");
     }
     return { workspace, home };
   }
@@ -161,7 +161,7 @@ describe("custom slash commands and @file mentions (fake claude.ai web API)", ()
     const { workspace, home } = await setup("reload", {
       projectCommands: { "help.md": "This must never shadow /help." },
     });
-    const writeCommand = 'await tools.fs.writeFile({ path: ".codemode/commands/later.md", content: "Later command: $ARGUMENTS" }); text("wrote");';
+    const writeCommand = 'await tools.fs.writeFile({ path: ".raptor/commands/later.md", content: "Later command: $ARGUMENTS" }); text("wrote");';
     const fake = await startFakeClaude([{ text: execBlock(writeCommand) }, { text: "Done." }, { text: "Later ran." }]);
     try {
       const result = await runCli(

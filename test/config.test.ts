@@ -16,15 +16,15 @@ import {
 } from "../src/config.js";
 
 describe("config paths", () => {
-  it("defaults to ~/.codemode/config.json", () => {
-    const paths = getConfigPaths({});
-    assert.equal(paths.home, path.join(os.homedir(), ".codemode"));
-    assert.equal(paths.file, path.join(os.homedir(), ".codemode", "config.json"));
-    assert.equal(paths.historyFile, path.join(os.homedir(), ".codemode", "history"));
+  it("defaults to ~/.raptor/config.json", () => {
+    const paths = getConfigPaths({}, path.join(os.tmpdir(), "raptor-no-such-user"));
+    assert.equal(paths.home, path.join(os.tmpdir(), "raptor-no-such-user", ".raptor"));
+    assert.equal(paths.file, path.join(os.tmpdir(), "raptor-no-such-user", ".raptor", "config.json"));
+    assert.equal(paths.historyFile, path.join(os.tmpdir(), "raptor-no-such-user", ".raptor", "history"));
   });
 
-  it("honours CODEMODE_HOME", () => {
-    const paths = getConfigPaths({ CODEMODE_HOME: path.join(os.tmpdir(), "cm-home") });
+  it("honours RAPTOR_HOME", () => {
+    const paths = getConfigPaths({ RAPTOR_HOME: path.join(os.tmpdir(), "cm-home") });
     assert.equal(paths.file, path.join(path.resolve(os.tmpdir(), "cm-home"), "config.json"));
   });
 });
@@ -93,18 +93,18 @@ describe("config file", () => {
   });
 
   it("loadConfig returns null for a missing or malformed file", async () => {
-    const paths = getConfigPaths({ CODEMODE_HOME: path.join(tmp, "missing") });
+    const paths = getConfigPaths({ RAPTOR_HOME: path.join(tmp, "missing") });
     assert.equal(await loadConfig(paths), null);
 
     const badHome = path.join(tmp, "bad");
     await fsp.mkdir(badHome, { recursive: true });
     await fsp.writeFile(path.join(badHome, "config.json"), "not json", "utf8");
-    assert.equal(await loadConfig(getConfigPaths({ CODEMODE_HOME: badHome })), null);
+    assert.equal(await loadConfig(getConfigPaths({ RAPTOR_HOME: badHome })), null);
   });
 
   it("saves only the sessionKey value and loads it back", async () => {
     const home = path.join(tmp, "roundtrip");
-    const paths = getConfigPaths({ CODEMODE_HOME: home });
+    const paths = getConfigPaths({ RAPTOR_HOME: home });
     await saveConfigCookie(paths, "sessionKey=sk-ant-sid01-rotated; __cf_bm=zzz");
 
     const raw = JSON.parse(await fsp.readFile(paths.file, "utf8")) as Record<string, unknown>;
@@ -117,12 +117,12 @@ describe("config file", () => {
   });
 
   it("refuses to save a cookie without a sessionKey", async () => {
-    const paths = getConfigPaths({ CODEMODE_HOME: path.join(tmp, "nokey") });
+    const paths = getConfigPaths({ RAPTOR_HOME: path.join(tmp, "nokey") });
     await assert.rejects(saveConfigCookie(paths, "cf_clearance=abc"), /no sessionKey/i);
   });
 
   it("clearConfig removes the saved session (and tolerates a missing file)", async () => {
-    const paths = getConfigPaths({ CODEMODE_HOME: path.join(tmp, "logout") });
+    const paths = getConfigPaths({ RAPTOR_HOME: path.join(tmp, "logout") });
     await saveConfigCookie(paths, "sessionKey=sk-ant-sid01-keep");
     assert.deepEqual(await loadConfig(paths), { sessionKey: "sk-ant-sid01-keep" });
 
@@ -133,7 +133,7 @@ describe("config file", () => {
   });
 
   it("serializes concurrent updates from parallel sessions without losing accounts or the default key", async () => {
-    const paths = getConfigPaths({ CODEMODE_HOME: path.join(tmp, "parallel") });
+    const paths = getConfigPaths({ RAPTOR_HOME: path.join(tmp, "parallel") });
     await saveConfigCookie(paths, "sessionKey=sk-ant-sid01-default");
     const names = Array.from({ length: 12 }, (_, i) => "acct" + i);
     await saveAccount(paths, "acct3", "sk-ant-sid01-key-3");
@@ -165,20 +165,20 @@ describe("REPL history file", () => {
   });
 
   it("returns an empty list when the history file is missing or corrupt", async () => {
-    const paths = getConfigPaths({ CODEMODE_HOME: path.join(tmp, "missing") });
+    const paths = getConfigPaths({ RAPTOR_HOME: path.join(tmp, "missing") });
     assert.deepEqual(await loadHistory(paths), []);
 
     const badHome = path.join(tmp, "garbled");
     await fsp.mkdir(badHome, { recursive: true });
     await fsp.writeFile(path.join(badHome, "history"), "\"unterminated json\n\n\"plain line\"\n", "utf8");
-    assert.deepEqual(await loadHistory(getConfigPaths({ CODEMODE_HOME: badHome })), [
+    assert.deepEqual(await loadHistory(getConfigPaths({ RAPTOR_HOME: badHome })), [
       "\"unterminated json",
       "plain line",
     ]);
   });
 
   it("round-trips single-line and multi-line entries, keeping only the newest", async () => {
-    const paths = getConfigPaths({ CODEMODE_HOME: path.join(tmp, "roundtrip") });
+    const paths = getConfigPaths({ RAPTOR_HOME: path.join(tmp, "roundtrip") });
     const entries = ["first question", "multi\nline\nentry", 'quotes "and" \\ backslashes', "newest"];
     await saveHistory(paths, entries);
 
@@ -192,9 +192,23 @@ describe("REPL history file", () => {
   });
 
   it("does nothing when there is nothing to save", async () => {
-    const paths = getConfigPaths({ CODEMODE_HOME: path.join(tmp, "empty") });
+    const paths = getConfigPaths({ RAPTOR_HOME: path.join(tmp, "empty") });
     await saveHistory(paths, []);
     assert.equal(existsSync(paths.historyFile), false);
     assert.deepEqual(await loadHistory(paths), []);
   });
+});
+
+it("the home folder falls back to ~/.codemode until ~/.raptor exists", async () => {
+  const userHome = await fsp.mkdtemp(path.join(os.tmpdir(), "raptor-home-"));
+  try {
+    assert.equal(getConfigPaths({}, userHome).home, path.join(userHome, ".raptor"));
+    await fsp.mkdir(path.join(userHome, ".codemode"));
+    assert.equal(getConfigPaths({}, userHome).home, path.join(userHome, ".codemode"));
+    await fsp.mkdir(path.join(userHome, ".raptor"));
+    assert.equal(getConfigPaths({}, userHome).home, path.join(userHome, ".raptor"));
+    assert.equal(getConfigPaths({ CODEMODE_HOME: userHome }, userHome).home, userHome);
+  } finally {
+    await fsp.rm(userHome, { recursive: true, force: true });
+  }
 });

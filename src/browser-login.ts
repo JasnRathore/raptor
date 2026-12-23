@@ -7,6 +7,7 @@
  * Chromium browser can be used, callers can fall back to opening the system
  * default browser and asking for the sessionKey (works with any browser).
  */
+import { envVar } from "./env.js";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -28,14 +29,14 @@ export class BrowserUnavailableError extends Error {
  * Installed Chromium-based browsers in preference order. They all support the
  * same private DevTools pipe and launch flags, so the sign-in works across
  * Windows, macOS and Linux without depending on Chrome or Edge specifically.
- * CODEMODE_BROWSER overrides discovery with one executable.
+ * RAPTOR_BROWSER overrides discovery with one executable.
  */
 export function findBrowsers(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
   exists: (file: string) => boolean = existsSync,
 ): string[] {
-  const override = env.CODEMODE_BROWSER?.trim();
+  const override = envVar(env, "BROWSER")?.trim();
   if (override) return exists(override) ? [override] : [];
   const candidates: string[] = [];
   const add = (...files: string[]): void => {
@@ -133,7 +134,7 @@ export function findBrowsers(
   return candidates.filter((file) => exists(file));
 }
 
-/** The first installed Chromium-based browser, or CODEMODE_BROWSER when set. */
+/** The first installed Chromium-based browser, or RAPTOR_BROWSER when set. */
 export function findBrowser(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
@@ -188,7 +189,7 @@ export function browserLaunchArgs(profile: string, url: string, extraArgs: reado
 }
 
 export async function launchBrowser(executable: string, url: string, extraArgs: string[] = []): Promise<BrowserSession> {
-  const profile = await mkdtemp(path.join(tmpdir(), "codemode-login-"));
+  const profile = await mkdtemp(path.join(tmpdir(), "raptor-login-"));
   // A throwaway profile should never ask the OS keyring for a password.
   const platformArgs =
     process.platform === "darwin" ? ["--use-mock-keychain"]
@@ -311,7 +312,7 @@ export async function loginViaBrowser(opts: {
   if (!launch) {
     const executables = findBrowsers();
     if (executables.length === 0) {
-      throw new BrowserUnavailableError("No Chromium browser found. Set CODEMODE_BROWSER, or paste the sessionKey instead.");
+      throw new BrowserUnavailableError("No Chromium browser found. Set RAPTOR_BROWSER, or paste the sessionKey instead.");
     }
     launch = async (target) => {
       let lastError: unknown = null;

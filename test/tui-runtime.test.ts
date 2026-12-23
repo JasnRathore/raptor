@@ -125,13 +125,13 @@ describe("findBun", () => {
     assert.deepEqual(calls.map((c) => [c.command, c.args]), [["bun", ["--version"]]]);
   });
 
-  it("tries CODEMODE_BUN first and falls back to bun on PATH", () => {
+  it("tries RAPTOR_BUN first and falls back to bun on PATH", () => {
     const { spawn, calls } = fakeSpawn(({ command }) => {
       if (command === "C:\\custom\\bun.exe") return { status: 1, stdout: "", stderr: "boom", signal: null };
       if (command === "bun") return { status: 0, stdout: "", stderr: "1.5.0\n", signal: null };
       return { status: null, stdout: "", stderr: "", error: new Error("unexpected"), signal: null };
     });
-    assert.deepEqual(findBun({ CODEMODE_BUN: "C:\\custom\\bun.exe" }, spawn), { command: "bun", version: "1.5.0" });
+    assert.deepEqual(findBun({ RAPTOR_BUN: "C:\\custom\\bun.exe" }, spawn), { command: "bun", version: "1.5.0" });
     assert.deepEqual(calls.map((c) => c.command), ["C:\\custom\\bun.exe", "bun"]);
   });
 
@@ -148,9 +148,9 @@ describe("findBun", () => {
     assert.equal(throwing, null);
   });
 
-  it("does not query CODEMODE_BUN twice when it is literally bun", () => {
+  it("does not query RAPTOR_BUN twice when it is literally bun", () => {
     const { spawn, calls } = fakeSpawn(() => ({ status: 0, stdout: "1.4.4", stderr: "", signal: null }));
-    assert.deepEqual(findBun({ CODEMODE_BUN: " bun " }, spawn), { command: "bun", version: "1.4.4" });
+    assert.deepEqual(findBun({ RAPTOR_BUN: " bun " }, spawn), { command: "bun", version: "1.4.4" });
     assert.equal(calls.length, 1);
   });
 });

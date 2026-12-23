@@ -4,8 +4,8 @@ import path from "node:path";
 /**
  * Markdown slash commands.
  *
- * Users keep prompt templates in `.codemode/commands/<name>.md` (project) or
- * `~/.codemode/commands/<name>.md` (global). Typing `/name args` in the REPL
+ * Users keep prompt templates in `.raptor/commands/<name>.md` (project) or
+ * `~/.raptor/commands/<name>.md` (global). Typing `/name args` in the REPL
  * expands the template and sends it as a normal user message. A template can
  * use `$ARGUMENTS` (all arguments) and `$1`..`$9` (positional arguments); if it
  * has neither, non-empty arguments are appended at the end. An optional
@@ -147,6 +147,7 @@ export async function loadCustomCommands(workspaceRoot: string, home: string): P
   const sources: Array<{ dir: string; source: "global" | "project"; label: string }> = [
     { dir: path.join(home, "commands"), source: "global", label: "your global commands" },
     { dir: path.join(workspaceRoot, ".codemode", "commands"), source: "project", label: ".codemode/commands" },
+    { dir: path.join(workspaceRoot, ".raptor", "commands"), source: "project", label: ".raptor/commands" },
   ];
 
   for (const { dir, source, label } of sources) {
@@ -164,7 +165,7 @@ export async function loadCustomCommands(workspaceRoot: string, home: string): P
       const lower = entry.name.toLowerCase();
       if (!lower.endsWith(".md")) continue;
       if (source === "project" && entry.isSymbolicLink()) {
-        warnings.push("Ignored linked command file .codemode/commands/" + entry.name + ": command files must be real files in the workspace.");
+        warnings.push("Ignored linked command file " + label + "/" + entry.name + ": command files must be real files in the workspace.");
         continue;
       }
       if (!entry.isFile() && !entry.isSymbolicLink()) continue;

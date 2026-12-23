@@ -21,7 +21,7 @@ function cleanEnv(extra: Record<string, string>): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (value === undefined) continue;
-    if (/^(ANTHROPIC_|CLAUDE|CODEMODE_)/i.test(key)) continue;
+    if (/^(ANTHROPIC_|CLAUDE|CODEMODE_|RAPTOR_)/i.test(key)) continue;
     env[key] = value;
   }
   return { ...env, NO_COLOR: "1", ...extra };
@@ -31,7 +31,7 @@ function runCli(args: string[], cwd: string, fake: FakeClaude, home: string, std
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [cliPath, ...args], {
       cwd,
-      env: cleanEnv({ CLAUDE_SESSION_KEY: "sk-ant-sid01-test", CLAUDE_BASE_URL: fake.url, CODEMODE_HOME: home, HOME: home, USERPROFILE: home }),
+      env: cleanEnv({ CLAUDE_SESSION_KEY: "sk-ant-sid01-test", CLAUDE_BASE_URL: fake.url, RAPTOR_HOME: home, HOME: home, USERPROFILE: home }),
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });
@@ -168,7 +168,7 @@ describe("CLI sessions (fake claude.ai web API)", () => {
       assert.match(two.stderr, /Could not reattach to the claude\.ai conversation/);
       assert.equal(createRequests(second).length, 1, "a new conversation was created");
       const prompt = second.completions()[0]!.body.prompt as string;
-      assert.match(prompt, /<codemode_instructions>/, "a new conversation gets the instructions again");
+      assert.match(prompt, /<raptor_instructions>/, "a new conversation gets the instructions again");
       assert.match(prompt, /<previous_conversation_summary>/);
       assert.match(prompt, /plan the parser rewrite/);
       assert.match(prompt, /Remember the plan\./);
