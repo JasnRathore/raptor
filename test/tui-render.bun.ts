@@ -3,9 +3,16 @@
  * which spawns `bun test test/tui-render.bun.ts` from the Node test suite).
  */
 import assert from "node:assert/strict";
+import { promises as fsp } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { Writable } from "node:stream";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { createTestRenderer, type TestRendererSetup } from "@opentui/core/testing";
+import { startFakeClaude } from "./fake-claude.js";
+import { runDaemonTui } from "../src/daemon-tui.js";
+import { daemonListSessions, daemonStopSession, liveDaemon, readDaemonInfo } from "../src/daemon.js";
 import { createTuiApp, type TuiApp } from "../src/tui.ts";
 
 interface Harness {
@@ -661,5 +668,111 @@ test("arrows choose a file with spaces without submitting the prompt", async () 
     assert.equal(await answer, 'read @"another file.ts" ');
   } finally {
     await h.close();
+  }
+});
+
+const daemonDelay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function waitForCondition(check: () => boolean | Promise<boolean>, timeoutMs: number, what: string): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (await check()) return;
+    if (Date.now() > deadline) throw new Error("Timed out waiting for " + what);
+    await daemonDelay(30);
+  }
+}
+
+test("remote TUI attaches to a daemon session, forwards input and modal answers, replays, and detaches without stopping it", async () => {
+  const fake = await startFakeClaude([
+    { text: "Remote answer." },
+    { text: "```exec\nconst r = await tools.shell.run({ command: \"echo remote\" });\ntext(r.stdout.trim());\n```\n" },
+    { text: "Approved remotely." },
+  ]);
+  const home = await fsp.mkdtemp(path.join(os.tmpdir(), "daemon-tui-home-"));
+  const cwd = await fsp.mkdtemp(path.join(os.tmpdir(), "daemon-tui-work-"));
+  const baseEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(ANTHROPIC_|CLAUDE|CODEMODE_)/i.test(k)));
+  const env: NodeJS.ProcessEnv = {
+    ...baseEnv,
+    CODEMODE_HOME: home,
+    CODEMODE_NOTIFY: "off",
+    CODEMODE_DAEMON_IDLE_MS: "400",
+    CLAUDE_BASE_URL: fake.url,
+    CLAUDE_SESSION_KEY: "sk-ant-sid01-test",
+  };
+  const cliEntry = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
+  const h1 = await makeHarness();
+  let h2: Harness | null = null;
+  try {
+    const run1 = runDaemonTui({ version: "test", env, cwd, cliEntry, args: [], openApp: async () => h1.app });
+    await waitForCondition(async () => {
+      const info = await liveDaemon(env);
+      return info !== null && (await daemonListSessions(info)).length === 1;
+    }, 15000, "first TUI attach");
+
+    await h1.setup.mockInput.typeText("hello remote");
+    h1.setup.mockInput.pressEnter();
+    await waitForCondition(async () => /Remote answer\./.test(await h1.frame()), 15000, "streamed reply in remote TUI");
+    assert.equal(fake.completions().length, 1);
+    await waitForCondition(() => !h1.app.reader.remoteBusy, 15000, "remote TUI idle");
+
+    await h1.setup.mockInput.typeText("run the shell");
+    h1.setup.mockInput.pressEnter();
+    await waitForCondition(async () => /shell approval/.test(await h1.frame()), 15000, "approval modal in remote TUI");
+    assert.equal(h1.app.reader.pendingQuestionKind, "approval");
+    await h1.setup.mockInput.typeText("y");
+    h1.setup.mockInput.pressEnter();
+    await waitForCondition(async () => /Approved remotely\./.test(await h1.frame()), 15000, "reply after approval");
+    assert.equal(h1.app.reader.pendingQuestionKind, null);
+
+    // Closing the TUI detaches; the worker and its log stay alive.
+    h1.app.close();
+    assert.deepEqual(await run1, { kind: "done", code: 0 });
+    await h1.close();
+    const info = await liveDaemon(env);
+    assert.ok(info, "daemon should remain after the TUI closes");
+    const sessions = await daemonListSessions(info);
+    assert.equal(sessions.length, 1);
+    const session = sessions[0]!;
+    assert.equal(session.busy, false);
+    assert.ok(session.title.length > 0);
+
+    // Reopening attaches to the same session and replays the transcript.
+    h2 = await makeHarness();
+    const run2 = runDaemonTui({
+      version: "test",
+      env,
+      cwd,
+      cliEntry,
+      args: [],
+      daemonSession: session.id,
+      openApp: async () => h2!.app,
+    });
+    await waitForCondition(async () => {
+      const frame = await h2!.frame();
+      return /hello remote/.test(frame) && /Remote answer\./.test(frame) && /Approved remotely\./.test(frame);
+    }, 15000, "replayed transcript in reopened TUI");
+    assert.equal((await daemonListSessions(info)).length, 1);
+    h2.app.close();
+    assert.deepEqual(await run2, { kind: "done", code: 0 });
+    await h2.close();
+    h2 = null;
+
+    await daemonStopSession(info, session.id);
+    await waitForCondition(async () => (await liveDaemon(env)) === null, 7000, "daemon idle exit after stop");
+    assert.equal(fake.completions().length, 3);
+  } finally {
+    if (h2 !== null) await h2.close().catch(() => {});
+    await h1.close().catch(() => {});
+    const info = await readDaemonInfo(env).catch(() => null);
+    if (info !== null) {
+      try {
+        process.kill(info.pid);
+      } catch {
+        /* already gone */
+      }
+    }
+    await fake.close().catch(() => {});
+    await fsp.rm(home, { recursive: true, force: true }).catch(() => {});
+    await fsp.rm(cwd, { recursive: true, force: true }).catch(() => {});
   }
 });

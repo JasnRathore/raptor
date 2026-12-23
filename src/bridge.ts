@@ -537,6 +537,10 @@ export function openBridge(options: BridgeOptions = {}): Bridge {
       case "cycleMode":
         reader.onCycleMode?.();
         break;
+      case "stop":
+        // Explicit stop from a client: end the worker (closing stdin alone detaches).
+        reader.close();
+        break;
       case "focus":
         focused = msg.focused !== false;
         break;

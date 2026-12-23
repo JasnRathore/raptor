@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-//! Runs one `freecode --bridge` child per open desktop session and relays its
-//! JSON lines to and from the window. Several sessions can run in parallel.
+//! Runs one lightweight `freecode --client` proxy per open desktop session and
+//! relays its JSON lines to and from the window. The proxies attach to background
+//! daemon sessions, so closing the window detaches while work keeps running.
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{ChildStdin, Command, Stdio};
@@ -110,16 +111,46 @@ fn cancel_sign_in(app: AppHandle) {
     }
 }
 
-/// Starts a session in `cwd`. Each `session` id is its own child process, so
-/// starting or switching sessions does not stop the others.
+fn cli_path() -> String {
+    std::env::var("FREECODE_CLI")
+        .unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../../dist/cli.js").into())
+}
+
+/// Lists running background daemon sessions as JSON (never starts a daemon).
+#[tauri::command]
+fn daemon_sessions() -> Result<String, String> {
+    let mut command = Command::new("node");
+    command.arg(cli_path()).arg("--daemon-list");
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+    let output = command.output().map_err(|e| format!("Could not run node: {e}"))?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if detail.is_empty() { "Could not list background sessions.".into() } else { detail });
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// Starts a session in `cwd`. Each `session` id is its own child proxy, so
+/// starting or switching sessions does not stop the others. The proxy attaches
+/// to a background daemon session (by `daemonSession` id) or resumes/creates one.
 /// Events carry `session` so the window can route lines to the right view.
 #[tauri::command]
-fn start(app: AppHandle, bridge: State<Bridge>, cwd: String, session: u32, resume: Option<String>) -> Result<String, String> {
+fn start(
+    app: AppHandle,
+    bridge: State<Bridge>,
+    cwd: String,
+    session: u32,
+    resume: Option<String>,
+    daemon_session: Option<String>,
+) -> Result<String, String> {
     let dir = if cwd.is_empty() { std::env::current_dir().map_err(|e| e.to_string())? } else { cwd.into() };
-    let cli = std::env::var("FREECODE_CLI")
-        .unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../../dist/cli.js").into());
     let mut command = Command::new("node");
-    command.arg(cli).arg("--bridge");
+    command.arg(cli_path()).arg("--client");
+    if let Some(id) = daemon_session.as_deref().filter(|id| !id.is_empty()) {
+        command.arg("--daemon-session").arg(id);
+    }
     if let Some(id) = resume.as_deref().filter(|id| !id.is_empty()) {
         command.arg("--resume").arg(id);
     }
@@ -159,10 +190,15 @@ fn send(bridge: State<Bridge>, session: u32, line: String) -> Result<(), String>
     writeln!(stdin, "{line}").map_err(|e| e.to_string())
 }
 
-/// Stop one session's child process (dropping its stdin closes the bridge).
+/// Explicitly stop one background session: ask the worker to stop, then drop
+/// the proxy's stdin so the proxy exits. (Closing the window without calling
+/// this only drops stdin, which detaches and leaves the worker running.)
 #[tauri::command]
 fn stop(bridge: State<Bridge>, session: u32) -> Result<(), String> {
-    bridge.0.lock().map_err(|e| e.to_string())?.remove(&session);
+    if let Some(mut stdin) = bridge.0.lock().map_err(|e| e.to_string())?.remove(&session) {
+        let _ = writeln!(stdin, "{{\"type\":\"stop\"}}");
+        let _ = stdin.flush();
+    }
     Ok(())
 }
 
@@ -171,7 +207,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .manage(Bridge::default())
         .manage(SignIn::default())
-        .invoke_handler(tauri::generate_handler![start, send, stop, sign_in, cancel_sign_in])
+        .invoke_handler(tauri::generate_handler![start, send, stop, daemon_sessions, sign_in, cancel_sign_in])
         .run(tauri::generate_context!())
         .expect("failed to run freecode desktop");
 }

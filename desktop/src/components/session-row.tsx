@@ -1,14 +1,14 @@
 import { useState } from "react";
 import { motion } from "motion/react";
-import { LoaderCircle, Pencil, Trash2 } from "lucide-react";
+import { LoaderCircle, Pencil, Square, Trash2 } from "lucide-react";
 import { SessionIcon } from "@/components/session-icon";
 import { cn } from "@/lib/utils";
 import type { Session } from "@/bridge";
 
-type Props = { session: Session; active: boolean; busy: boolean; live?: boolean; running?: boolean; open: () => void; rename: (title: string) => void; remove: () => void };
+type Props = { session: Session; active: boolean; busy: boolean; live?: boolean; running?: boolean; open: () => void; stop?: () => void; rename: (title: string) => void; remove: () => void };
 
 /** One session in the sidebar. Rename: the pencil or F2. Delete: the bin or the Delete key, then confirm. */
-export function SessionRow({ session, active, busy, live, running, open, rename, remove }: Props) {
+export function SessionRow({ session, active, busy, live, running, open, stop, rename, remove }: Props) {
   const [mode, setMode] = useState<"" | "rename" | "delete">("");
   const title = session.title || "Untitled session";
   const action = "hover:bg-background grid size-6 place-items-center rounded";
@@ -63,12 +63,17 @@ export function SessionRow({ session, active, busy, live, running, open, rename,
         </span>
         <span className="relative block truncate">{title}</span>
       </button>
-      {!busy && (
-        <div className="text-muted-foreground absolute top-1/2 right-1 flex -translate-y-1/2 opacity-0 group-focus-within:opacity-100 group-hover:opacity-100">
-          <button className={action} title="Rename (F2)" aria-label={"Rename " + title} onClick={() => setMode("rename")}><Pencil className="size-3.5" /></button>
-          <button className={action} title="Delete (Del)" aria-label={"Delete " + title} onClick={() => setMode("delete")}><Trash2 className="size-3.5" /></button>
-        </div>
-      )}
+      <div className="text-muted-foreground absolute top-1/2 right-1 flex -translate-y-1/2 opacity-0 group-focus-within:opacity-100 group-hover:opacity-100">
+        {live && stop && (
+          <button className={action} title="Stop background session" aria-label={"Stop " + title} onClick={stop}><Square className="size-3 fill-current" /></button>
+        )}
+        {!busy && (
+          <>
+            <button className={action} title="Rename (F2)" aria-label={"Rename " + title} onClick={() => setMode("rename")}><Pencil className="size-3.5" /></button>
+            <button className={action} title="Delete (Del)" aria-label={"Delete " + title} onClick={() => setMode("delete")}><Trash2 className="size-3.5" /></button>
+          </>
+        )}
+      </div>
     </div>
   );
 }

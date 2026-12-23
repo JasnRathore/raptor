@@ -15,6 +15,7 @@ export type LiveInfo = { sessionId: string | null; busy: boolean; live: boolean 
 
 type Props = {
   renameSession: (id: string, title: string) => void; deleteSession: (id: string) => void;
+  stopSession: (id: string) => void;
   deleteProject: (path: string) => void;
   usage: Usage | null | undefined;
   state: State; selectedId?: string | null; cwd: string; mini: boolean; live: LiveInfo[];
@@ -46,7 +47,7 @@ const branch = [
 
 const initial = (text: string) => (text.match(/[\p{L}\p{N}]/u)?.[0] ?? "?").toUpperCase();
 
-export function Sidebar({ renameSession, deleteSession, deleteProject, usage, state, selectedId, cwd, mini, live, projects: opened, newSession, openFolder, search, command, open }: Props) {
+export function Sidebar({ renameSession, deleteSession, deleteProject, stopSession, usage, state, selectedId, cwd, mini, live, projects: opened, newSession, openFolder, search, command, open }: Props) {
   const { catalog, busy } = state;
   const selected = selectedId !== undefined ? selectedId : catalog?.sessionId;
   const accounts = catalog?.accounts ?? [];
@@ -130,7 +131,7 @@ export function Sidebar({ renameSession, deleteSession, deleteProject, usage, st
                 {project.sessions.map((s) => (
                   <div key={s.id} className={branch}>
                     <SessionRow session={s} active={s.id === selected} busy={busy} live={Boolean(liveOf(s.id))} running={Boolean(liveOf(s.id)?.busy)} open={() => open(s)}
-                      rename={(title) => renameSession(s.id, title)} remove={() => deleteSession(s.id)} />
+                      stop={() => stopSession(s.id)} rename={(title) => renameSession(s.id, title)} remove={() => deleteSession(s.id)} />
                   </div>
                 ))}
               </div>

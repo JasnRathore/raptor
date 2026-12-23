@@ -17,6 +17,10 @@ const MESSAGES: Record<string, string> = {
   main: "Finished. Waiting for your next message.",
 };
 
+export function promptNotificationMessage(kind: string): string | null {
+  return MESSAGES[kind] ?? null;
+}
+
 export function notificationCommands(message: string, platform: NodeJS.Platform = process.platform): Array<[string, string[]]> {
   if (platform === "win32") {
     const script = [

@@ -108,7 +108,7 @@ export type LiveStore = {
 export const initialStore: LiveStore = { active: null, sessions: {}, lastCatalog: null };
 
 export type StoreAction =
-  | { type: "start"; key: number; cwd: string; resumeId?: string; background?: boolean }
+  | { type: "start"; key: number; cwd: string; resumeId?: string; background?: boolean; daemonSession?: string }
   | { type: "started"; key: number; cwd: string }
   | { type: "attach"; key: number }
   | { type: "openPreview"; key: number; cwd: string; id: string }

@@ -1,4 +1,4 @@
-import { ArrowDown, Cpu, FileDiff, FolderOpen, Gauge, KeyRound, LoaderCircle, LogIn, PanelLeft, Plus, Shield, SquareSlash, User } from "lucide-react";
+import { ArrowDown, Cpu, FileDiff, FolderOpen, Gauge, KeyRound, LoaderCircle, LogIn, PanelLeft, Plus, Shield, Square, SquareSlash, User } from "lucide-react";
 import { AnimatePresence, motion, MotionConfig } from "motion/react";
 import { useEffect, useLayoutEffect, useReducer, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
@@ -11,7 +11,7 @@ import { Sidebar, type LiveInfo } from "@/components/sidebar";
 import { TimelineItem } from "@/components/timeline";
 import { WindowControls } from "@/components/title-bar";
 import { ResizeHandle } from "@/components/resize-handle";
-import { folderKey, folderName, tauri, type BridgeEvent, type Session, type Transcript } from "@/bridge";
+import { folderKey, folderName, tauri, type BridgeEvent, type DaemonSessionList, type Session, type Transcript } from "@/bridge";
 import { initial, initialStore, reduceStore } from "@/state";
 
 // A session with nothing but the startup pills has not been used yet.
@@ -123,18 +123,35 @@ export function App() {
     if (key !== null) sendTo(key, { type: "submit", text, silent: true });
   };
 
+  // Explicitly stop one background session (interrupts work and ends its worker).
+  const stopSession = (key: number) => {
+    const session = storeRef.current.sessions[key];
+    if (!session || !session.live || session.state.ended) return;
+    postTo(key, { type: "stop" });
+  };
+  const stopSessionById = (id: string) => {
+    const liveSession = Object.values(storeRef.current.sessions).find(
+      (x) => x.live && !x.state.ended && (x.savedId === id || x.state.catalog?.sessionId === id),
+    );
+    if (liveSession) stopSession(liveSession.key);
+  };
   // Untouched idle sessions not in the saved list would otherwise run hidden in the background.
   const pruneEmpty = () => {
     for (const s of Object.values(storeRef.current.sessions)) {
-      if (!s.live || s.state.ended || s.state.busy || !unused(s.state.items) || s.state.catalog === null || s.savedId || s.attaching) continue;
+      if (!s.live || s.state.ended || s.state.busy || !unused(s.state.items) || s.state.catalog === null || s.attaching || waking.current.has(s.key)) continue;
       void tauri().core.invoke("stop", { session: s.key }).catch(() => {});
       dispatch({ type: "remove", key: s.key });
     }
   };
 
-  async function spawn(key: number, dir: string, resumeId?: string | null, fallbackToCwd = true, background = false): Promise<void> {
+  async function spawn(key: number, dir: string, resumeId?: string | null, fallbackToCwd = true, background = false, daemonSession?: string): Promise<void> {
     try {
-      const folder = await tauri().core.invoke<string>("start", { cwd: dir, session: key, resume: resumeId ?? null });
+      const folder = await tauri().core.invoke<string>("start", {
+        cwd: dir,
+        session: key,
+        resume: resumeId ?? null,
+        daemonSession: daemonSession ?? null,
+      });
       dispatch({ type: "started", key, cwd: folder });
       postTo(key, { type: "focus", focused: document.hasFocus() });
       if (!background) remember(folder);
@@ -155,7 +172,7 @@ export function App() {
   }
 
   async function start(dir: string, resumeId?: string, background = false): Promise<void> {
-    pruneEmpty();
+    if (!background) pruneEmpty();
     const key = ++nextKey.current;
     dispatch({ type: "start", key, cwd: dir, resumeId, background });
     await spawn(key, dir, resumeId, true, background);
@@ -320,7 +337,27 @@ export function App() {
       await tauri().event.listen("bridge-error", ({ payload: [id, line] }) => {
         dispatch({ type: "bridge", key: id, event: { type: "note", level: "error", text: line } });
       });
-      await start(remember() ?? "", undefined, true);
+      // Reattach to background daemon sessions that kept running while the window was closed.
+      let attached = 0;
+      let urgentKey: number | null = null;
+      try {
+        const raw = await tauri().core.invoke<string>("daemon_sessions");
+        const list = JSON.parse(raw) as DaemonSessionList;
+        const running = (Array.isArray(list.sessions) ? list.sessions : [])
+          .filter((s) => s !== null && typeof s === "object" && typeof s.id === "string" && s.status !== "ended" && typeof s.cwd === "string")
+          .sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : 0));
+        for (const info of running) {
+          const key = ++nextKey.current;
+          dispatch({ type: "start", key, cwd: info.cwd, resumeId: info.savedId ?? undefined, background: true, daemonSession: info.id });
+          await spawn(key, info.cwd, info.savedId ?? null, false, true, info.id);
+          attached++;
+          if (urgentKey === null && (info.busy || info.pending === "question" || info.pending === "pick")) urgentKey = key;
+        }
+      } catch {
+        // No daemon (or listing failed): the normal foreground startup below applies.
+      }
+      if (attached === 0) await start(remember() ?? "", undefined, true);
+      if (urgentKey !== null) dispatch({ type: "activate", key: urgentKey });
     })();
   }, []);
 
@@ -402,12 +439,13 @@ export function App() {
       <div className="relative flex h-full">
         <WindowControls />
         <motion.aside initial={false} animate={{ width: sidebar ? 256 : 56 }} transition={{ type: "spring", stiffness: 400, damping: 40 }} className="shrink-0 overflow-hidden">
-          <Sidebar renameSession={renameSession} deleteSession={deleteSession} deleteProject={deleteProject} usage={usage} state={sidebarState} selectedId={selectedId} cwd={sidebarCwd} mini={!sidebar} live={live} open={open} projects={projects.filter((p) => !hidden.has(folderKey(p)))} newSession={newSession} openFolder={openFolder} search={() => setPalette(true)} command={command} />
+          <Sidebar renameSession={renameSession} deleteSession={deleteSession} deleteProject={deleteProject} stopSession={stopSessionById} usage={usage} state={sidebarState} selectedId={selectedId} cwd={sidebarCwd} mini={!sidebar} live={live} open={open} projects={projects.filter((p) => !hidden.has(folderKey(p)))} newSession={newSession} openFolder={openFolder} search={() => setPalette(true)} command={command} />
         </motion.aside>
         <main className={"bg-background my-2 flex min-w-0 flex-1 flex-col overflow-hidden rounded-xl border shadow-sm" + (review && active ? "" : " mr-2")}>
           <header data-tauri-drag-region className={"flex h-11 shrink-0 items-center gap-2 border-b px-2" + (review && active ? "" : " pr-[118px]")}>
             <Button variant="ghost" size="icon" className="size-7" title="Toggle sidebar (Ctrl B)" onClick={() => setSidebar(!sidebar)}><PanelLeft /></Button>
             <h1 data-tauri-drag-region className="flex-1 truncate font-medium">{title}</h1>
+            {activeLive && activeKey !== null && <Button variant="ghost" size="sm" title="Stop the background session" onClick={() => stopSession(activeKey)}><Square className="fill-current" />Stop</Button>}
             {active && <Button variant={review ? "secondary" : "ghost"} size="sm" title="Ctrl D" onClick={() => setReview(!review)}><FileDiff />Review</Button>}
           </header>
           <div ref={scroll} className="min-h-0 flex-1 overflow-y-auto px-5"
@@ -466,6 +504,7 @@ export function App() {
           <CommandGroup heading="Actions">
             <CommandItem onSelect={run(() => newSession(cwd))}><Plus />New session</CommandItem>
             <CommandItem onSelect={run(openFolder)}><FolderOpen />Open folder</CommandItem>
+            {activeLive && activeKey !== null && <CommandItem onSelect={run(() => stopSession(activeKey))}><Square />Stop session</CommandItem>}
             <CommandItem onSelect={run(() => setReview(true))}><FileDiff />Review changes</CommandItem>
             <CommandItem onSelect={run(() => setSidebar((v) => !v))}><PanelLeft />Toggle sidebar</CommandItem>
           </CommandGroup>

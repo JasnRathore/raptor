@@ -143,6 +143,10 @@ interface CliOptions {
   tui?: boolean;
   /** Speak JSON lines on stdin/stdout to a graphical client (--bridge). */
   bridge?: boolean;
+  /** False with --no-daemon: keep the interactive TUI session in this process. */
+  daemon?: boolean;
+  /** Attach the TUI to a running background session by daemon session id. */
+  daemonSession?: string;
 }
 
 function parsePercent(name: string): (value: string) => number {
@@ -464,6 +468,36 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       );
       return 1;
     }
+  }
+
+  // TUI sessions live in the background daemon by default so closing the
+  // terminal only detaches; --no-daemon / CODEMODE_NO_DAEMON=1 keeps it here.
+  if (
+    interactive &&
+    opts.tui === true &&
+    opts.bridge !== true &&
+    stdinIsTty &&
+    stdoutIsTty &&
+    opts.daemon !== false &&
+    process.env.CODEMODE_NO_DAEMON !== "1"
+  ) {
+    const { runDaemonTui } = await import("./daemon-tui.js");
+    const outcome = await runDaemonTui({
+      version: pkg.version,
+      ...(opts.verbose ? { verbose: true } : {}),
+      ...(opts.quiet ? { quiet: true } : {}),
+      ...(opts.color === false ? { color: false } : {}),
+      ...(opts.resume !== undefined ? { resume: opts.resume } : {}),
+      ...(opts.continue === true ? { continue: true } : {}),
+      ...(opts.daemonSession !== undefined ? { daemonSession: opts.daemonSession } : {}),
+      args: process.argv.slice(2),
+    });
+    if (outcome.kind === "done") return outcome.code;
+    if (outcome.kind === "error") {
+      ui.printError(outcome.message);
+      return 1;
+    }
+    if (outcome.warning !== undefined) ui.printWarning(outcome.warning);
   }
 
   const paths = getConfigPaths();
@@ -2926,6 +2960,8 @@ async function main(argv: string[]): Promise<void> {
       false,
     )
     .option("--tui", "use the full-screen OpenTUI interface for interactive sessions (needs Bun >= 1.3.14 or Node >= 26.4.0)", false)
+    .option("--no-daemon", "keep the interactive TUI session in this process instead of a background daemon (also CODEMODE_NO_DAEMON=1)")
+    .addOption(new Option("--daemon-session <id>", "attach the TUI to a running background session by id").hideHelp())
     .addOption(new Option("--bridge", "serve a graphical client over JSON lines (used by the desktop app)").hideHelp())
     .showHelpAfterError()
     .action(async (promptParts: string[], options: CliOptions) => {
@@ -2970,7 +3006,41 @@ async function main(argv: string[]): Promise<void> {
   await program.parseAsync(argv);
 }
 
-main(process.argv).catch((err: unknown) => {
+async function runEntry(argv: string[]): Promise<void> {
+  const raw = argv.slice(2);
+  const first = raw[0];
+  if (first === "--daemon") {
+    const { runDaemon } = await import("./daemon.js");
+    await runDaemon({ cliEntry: argv[1] ?? "" });
+    return;
+  }
+  if (first === "--daemon-list") {
+    const { daemonListSessions, liveDaemon } = await import("./daemon.js");
+    const info = await liveDaemon();
+    const sessions = info === null ? [] : await daemonListSessions(info).catch(() => []);
+    process.stdout.write(JSON.stringify({ daemon: info !== null, sessions }) + "\n");
+    return;
+  }
+  if (first === "--client") {
+    const { parseClientArgs, runClientProxy } = await import("./client-proxy.js");
+    const outcome = await runClientProxy(raw.slice(1));
+    if (outcome === "done") return;
+    const parsed = parseClientArgs(raw.slice(1));
+    const bridgeArgv = [
+      argv[0] ?? process.execPath,
+      argv[1] ?? "",
+      "--bridge",
+      ...parsed.args,
+      ...(parsed.resume !== undefined ? ["--resume", parsed.resume] : []),
+      ...(parsed.continue ? ["--continue"] : []),
+    ];
+    await main(bridgeArgv);
+    return;
+  }
+  await main(argv);
+}
+
+runEntry(process.argv).catch((err: unknown) => {
   process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
   process.exitCode = 1;
 });

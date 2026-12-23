@@ -833,6 +833,12 @@ export class TuiReader implements PromptReader {
   private secret = "";
   private closed = false;
   private taskStartedAt: number | null = null;
+  /** True when the reader drives a background daemon session instead of a local agent. */
+  remote = false;
+  /** True while the background session is working; enables the idle-only shortcuts. */
+  remoteBusy = false;
+  /** User submissions and palette commands forwarded to the attached daemon session. */
+  onRemoteInput: ((message: Record<string, unknown>) => void) | null = null;
 
   private readonly keyHandler: (key: KeyEvent) => void;
   private readonly pasteHandler: (event: PasteEvent) => void;
@@ -905,6 +911,10 @@ export class TuiReader implements PromptReader {
 
   /** Cancel the question currently waiting (if any) without closing the reader. */
   cancelPending(): void {
+    if (this.picking !== null) {
+      this.picking("cancel");
+      return;
+    }
     if (this.modal !== null) {
       const modal = this.modal;
       this.modal = null;
@@ -996,6 +1006,40 @@ export class TuiReader implements PromptReader {
     return this.history.all();
   }
 
+  /** Replace the history (e.g. from the attached daemon session's `hello` event). */
+  seedHistory(entries: readonly string[]): void {
+    this.history.seed(entries);
+  }
+
+  /** Track whether the background session is working (for keyboard shortcuts). */
+  setRemoteBusy(busy: boolean): void {
+    this.remoteBusy = busy;
+  }
+
+  private remoteQueued = 0;
+
+  /** Messages the background session reported as queued behind its running task. */
+  setRemoteQueued(count: number): void {
+    this.remoteQueued = Math.max(0, count);
+    this.ctx.render();
+  }
+
+  /**
+   * Cancel a modal or picker the daemon opened once the daemon says it closed
+   * (or on Ctrl+C when it is cancellable). Returns true when something was open.
+   */
+  cancelRemotePrompt(): boolean {
+    if (this.picking !== null) {
+      this.cancelPending();
+      return true;
+    }
+    if (this.modal !== null && this.modal.opts.escape === "cancel") {
+      this.cancelPending();
+      return true;
+    }
+    return false;
+  }
+
   // ---- composer / history ---------------------------------------------------
 
   private submitComposer(): void {
@@ -1014,6 +1058,12 @@ export class TuiReader implements PromptReader {
     }
     this.ctx.clearComposer();
     this.history.push(text);
+
+    if (this.remote) {
+      // The daemon session echoes user messages and reports busy/idle itself.
+      this.onRemoteInput?.({ type: "submit", text });
+      return;
+    }
 
     const pending = this.pendingMain;
     if (pending !== null) {
@@ -1113,6 +1163,10 @@ export class TuiReader implements PromptReader {
       this.ctx.toggleSidebar();
       return;
     }
+    if (this.remote) {
+      if (!this.remoteBusy) this.onRemoteInput?.({ type: "submit", text: command, silent: true });
+      return;
+    }
     const pending = this.pendingMain;
     if (pending === null) return;
     this.pendingMain = null;
@@ -1165,6 +1219,11 @@ export class TuiReader implements PromptReader {
     this.modal = null;
     this.ctx.hideModal();
     modal.resolve(answer);
+  }
+
+  /** True when the prompt is free for palette commands (local pending main, or remote idle). */
+  private get promptFree(): boolean {
+    return this.pendingMain !== null || (this.remote && !this.remoteBusy);
   }
 
   // ---- key / paste handling -------------------------------------------------
@@ -1264,7 +1323,7 @@ export class TuiReader implements PromptReader {
       if (bound !== undefined) this.runCommand(bound.command);
       return;
     }
-    if (ctrl && !meta && name === "x" && this.pendingMain !== null) {
+    if (ctrl && !meta && name === "x" && this.promptFree) {
       key.preventDefault();
       key.stopPropagation();
       this.leader = true;
@@ -1274,7 +1333,7 @@ export class TuiReader implements PromptReader {
     if (ctrl && !meta && name === "p") {
       key.preventDefault();
       key.stopPropagation();
-      if (this.pendingMain) void this.openPalette();
+      if (this.promptFree) void this.openPalette();
       return;
     }
     if ((name === "up" || name === "down") && !ctrl && !meta && !shift) {
@@ -1286,7 +1345,7 @@ export class TuiReader implements PromptReader {
         return;
       }
     }
-    if (ctrl && !meta && name === "d" && this.pendingMain !== null && this.ctx.composer.plainText.length === 0) {
+    if (ctrl && !meta && name === "d" && this.promptFree && this.ctx.composer.plainText.length === 0) {
       key.preventDefault();
       key.stopPropagation();
       this.close();
@@ -1376,7 +1435,7 @@ export class TuiReader implements PromptReader {
   }
 
   get queuedCount(): number {
-    return this.queue.length;
+    return this.remote ? this.remoteQueued : this.queue.length;
   }
 }
 
