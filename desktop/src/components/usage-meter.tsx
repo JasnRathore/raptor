@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { Tooltip } from "radix-ui";
 import { cn } from "@/lib/utils";
 import type { Usage } from "@/bridge";
 
@@ -42,12 +43,39 @@ export function UsageMeter({ account, usage, mini }: { account: string; usage: U
   const describe = (w: (typeof windows)[number]) => w.label + ": " + w.percent + "% used" + (w.resetsAtMs ? ", " + resetText(w.resetsAtMs, now) : "");
 
   if (mini) {
-    const top = windows.reduce<(typeof windows)[number] | undefined>((a, b) => (a && a.percent >= b.percent ? a : b), undefined);
+    // Limits are keyed "5h" / "7d" or "five_hour" / "seven_day", depending on where the report came from.
+    // "limit" is the single figure of a report without windows, which is the 5-hour one.
+    const rings = [
+      { short: "5h", name: "5-hour limit", main: windows.find((w) => ["5h", "five_hour", "limit"].includes(w.key)), extra: [] },
+      { short: "7d", name: "7-day limit", main: windows.find((w) => ["7d", "seven_day"].includes(w.key)), extra: windows.filter((w) => /^(7d|seven_day)_/.test(w.key)) },
+    ];
     return (
-      <div className="flex w-8 flex-col items-center gap-0.5 text-[10px]" title={windows.map(describe).join("\n") || "No usage reported yet"}>
-        <span className="text-muted-foreground">{top ? top.percent + "%" : "–"}</span>
-        <div className="bg-muted h-1 w-full overflow-hidden rounded-full"><div className={cn("h-full", color(top?.percent ?? 0))} style={{ width: (top?.percent ?? 0) + "%" }} /></div>
-      </div>
+      <Tooltip.Provider delayDuration={0}>
+        <div className="flex flex-col items-center gap-1 py-1">
+          {rings.map(({ short, name, main, extra }) => {
+            const lines = [main ? describe(main) : name + ": not reported yet", ...extra.map(describe)];
+            return (
+              <Tooltip.Root key={short}>
+                <Tooltip.Trigger aria-label={lines.join(". ")} className="relative grid size-8 place-items-center rounded-full">
+                  <svg viewBox="0 0 32 32" className="absolute inset-0 -rotate-90" aria-hidden="true">
+                    <circle cx="16" cy="16" r="13.5" fill="none" strokeWidth="3" className="stroke-muted" />
+                    {main && main.percent > 0 && (
+                      <circle cx="16" cy="16" r="13.5" fill="none" strokeWidth="3" strokeLinecap="round" pathLength={100} strokeDasharray={main.percent + " 100"}
+                        className={main.percent >= 90 ? "stroke-destructive" : "stroke-brand"} />
+                    )}
+                  </svg>
+                  <span className="text-muted-foreground text-[9px] font-medium">{short}</span>
+                </Tooltip.Trigger>
+                <Tooltip.Portal>
+                  <Tooltip.Content side="right" sideOffset={8} className="bg-popover text-popover-foreground z-50 rounded-md border px-2 py-1 text-xs shadow-md">
+                    {lines.map((line) => <div key={line}>{line}</div>)}
+                  </Tooltip.Content>
+                </Tooltip.Portal>
+              </Tooltip.Root>
+            );
+          })}
+        </div>
+      </Tooltip.Provider>
     );
   }
 

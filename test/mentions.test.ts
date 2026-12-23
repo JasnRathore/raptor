@@ -26,6 +26,14 @@ describe("expandFileMentions", () => {
     return ws;
   }
 
+  it("attaches only the lines a range asks for", async () => {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "freecode-range-"));
+    await fsp.writeFile(path.join(dir, "n.txt"), "1\n2\n3\n4\n");
+    const result = await expandFileMentions("@n.txt#2-3", { workspaceRoot: dir });
+    assert.equal(result.text, '<attached_file path="n.txt" lines="2-3">\n2\n3\n</attached_file>');
+    await fsp.rm(dir, { recursive: true, force: true });
+  });
+
   it("returns the input unchanged when there are no mentions", async () => {
     const ws = await setup({ "a.txt": "A" });
     const result = await expandFileMentions("just some text about @nothing and user@example.com", { workspaceRoot: ws });

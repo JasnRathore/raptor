@@ -514,7 +514,7 @@ export function openBridge(options: BridgeOptions = {}): Bridge {
         focused = msg.focused !== false;
         break;
       case "complete":
-        emit({ type: "completion", id, result: reader.completer?.(String(msg.line ?? "")) ?? null });
+        emit({ type: "completion", id, result: reader.completer?.(String(msg.line ?? ""), typeof msg.cursor === "number" ? msg.cursor : undefined) ?? null });
         break;
       case "request":
         void request(id, String(msg.method), (msg.params ?? {}) as Record<string, unknown>);

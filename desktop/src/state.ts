@@ -68,12 +68,16 @@ export function reduce(state: State, e: BridgeEvent): State {
 }
 
 /** One open session in the store: either a live bridge child or a preview read from disk. */
+export type Suggestions = { id: number; result: { choices?: { label: string; line: string; cursor: number }[] } | null };
+
 export type LiveSession = {
   key: number;
   cwd: string;
   state: State;
   history: string[];
   completion: { line: string } | null;
+  /** The reply to the composer's latest live @file lookup. */
+  suggestions?: Suggestions;
   usage: { account: string; usage: Usage } | null;
   changes: Changes | null;
   /** True while a bridge child is attached; previews have no process of their own. */
@@ -353,6 +357,8 @@ export function reduceStore(store: LiveStore, action: StoreAction): LiveStore {
     return patch(store, key, { history: Array.isArray(event.history) ? [...(event.history as string[])] : [] });
   }
   if (event.type === "completion") {
+    // Ids from 100 up are live lookups: they fill the popup and leave the box alone.
+    if (typeof event.id === "number" && event.id >= 100) return patch(store, key, { suggestions: event as unknown as Suggestions });
     const line = event.result?.line;
     return patch(store, key, { completion: typeof line === "string" ? { line } : null });
   }

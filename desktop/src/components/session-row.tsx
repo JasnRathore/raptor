@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { motion } from "motion/react";
 import { LoaderCircle, Pencil, Trash2 } from "lucide-react";
+import { SessionIcon } from "@/components/session-icon";
 import { cn } from "@/lib/utils";
 import type { Session } from "@/bridge";
 
@@ -50,11 +51,16 @@ export function SessionRow({ session, active, busy, live, running, open, rename,
       <button title={title} onClick={open}
         className={cn("text-muted-foreground group-hover:text-foreground relative block w-full rounded-md py-1.5 pr-14 pl-10 text-left", active && "text-foreground")}>
         {active && <motion.span layoutId="active-session" className="bg-accent absolute inset-0 rounded-md" transition={{ type: "spring", stiffness: 500, damping: 40 }} />}
-        {running ? (
-          <LoaderCircle className="text-brand absolute top-1/2 left-3 size-3.5 -translate-y-1/2 animate-spin" aria-label="Running" />
-        ) : live ? (
-          <span className="bg-add absolute top-1/2 left-4 size-2 -translate-y-1/2 rounded-full" aria-label="Open" />
-        ) : null}
+        <span className="absolute top-1/2 left-2.5 grid size-5 -translate-y-1/2 place-items-center">
+          {running ? (
+            <LoaderCircle className="text-brand size-3.5 animate-spin" aria-label="Running" />
+          ) : (
+            <>
+              <SessionIcon id={session.id} className="size-4" />
+              {live && <span className="bg-add absolute -top-0.5 -right-0.5 size-2 rounded-full" aria-label="Open" />}
+            </>
+          )}
+        </span>
         <span className="relative block truncate">{title}</span>
       </button>
       {!busy && (

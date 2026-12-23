@@ -42,7 +42,8 @@ export interface MentionOptions {
   maxTotalChars?: number;
 }
 
-const MENTION_RE = /(^|\s)@(?:"([^"\n]+)"|([^\s]+))/g;
+const MENTION_RE = /(^|\s)@(?:"([^"\n]+)"(#\d+(?:-\d*)?)?|([^\s]+))/g;
+const RANGE_RE = /#(\d+)(-(\d*))?$/;
 const DEFAULT_MAX_FILE_BYTES = 1_000_000;
 const DEFAULT_MAX_LINES = 2000;
 const DEFAULT_MAX_CHARS = 100_000;
@@ -114,10 +115,19 @@ export async function expandFileMentions(input: string, options: MentionOptions)
   let match: RegExpExecArray | null;
   while ((match = re.exec(input)) !== null) {
     const lead = match[1] ?? "";
-    const rawToken = match[2] ?? match[3] ?? "";
-    const token = rawToken.trim();
+    const rawToken = match[2] ?? match[4] ?? "";
+    let token = rawToken.trim();
     if (token.length === 0) continue;
-    const resolved = await resolveMention(root, token);
+    let range = match[3] === undefined ? null : RANGE_RE.exec(match[3]);
+    let resolved = await resolveMention(root, token);
+    // "file#10-20" picks lines, unless a file is really named that.
+    if (resolved.kind === "missing" && range === null && match[4] !== undefined) {
+      range = RANGE_RE.exec(token);
+      if (range !== null) {
+        token = token.slice(0, range.index);
+        resolved = await resolveMention(root, token);
+      }
+    }
     if (resolved.kind === "missing") continue;
     if (resolved.kind === "skip") {
       warnings.push(resolved.warning);
@@ -152,8 +162,23 @@ export async function expandFileMentions(input: string, options: MentionOptions)
     let content = raw.toString("utf8").replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
     const totalLines = lineCount(content);
     let truncated = false;
-    const lines = content.split("\n");
-    if (totalLines > maxLines) {
+    let lines = content.split("\n");
+    let span = "";
+    let wanted = totalLines;
+    if (range !== null) {
+      const first = Math.max(1, Number(range[1]));
+      const end = range[2] === undefined ? first : range[3] ? Number(range[3]) : totalLines;
+      const final = Math.min(totalLines, end);
+      if (first > final) {
+        warnings.push("Not attaching @" + token + range[0] + ": the file has " + totalLines + " lines.");
+        continue;
+      }
+      lines = lines.slice(first - 1, final);
+      content = lines.join("\n");
+      wanted = lines.length;
+      span = ' lines="' + first + "-" + final + '"';
+    }
+    if (wanted > maxLines) {
       // Keep the first maxLines lines.
       content = lines.slice(0, maxLines).join("\n");
       truncated = true;
@@ -162,16 +187,16 @@ export async function expandFileMentions(input: string, options: MentionOptions)
       content = content.slice(0, maxChars);
       truncated = true;
     }
-    const includedLines = truncated ? lineCount(content) : totalLines;
+    const includedLines = truncated ? lineCount(content) : wanted;
     let body = content;
     if (truncated) {
-      const note = "[truncated: showing " + includedLines + " of " + totalLines + " lines]\n";
+      const note = "[truncated: showing " + includedLines + " of " + wanted + " lines]\n";
       if (body.length > 0 && !body.endsWith("\n")) body += "\n";
       body += note;
     } else if (body.length > 0 && !body.endsWith("\n")) {
       body += "\n";
     }
-    const block = '<attached_file path="' + escapeAttr(resolved.rel) + '">\n' + escapeAttachedContent(body) + "</attached_file>";
+    const block = '<attached_file path="' + escapeAttr(resolved.rel) + '"' + span + '>\n' + escapeAttachedContent(body) + "</attached_file>";
 
     if (totalChars + block.length > maxTotal) {
       if (!budgetWarned) {

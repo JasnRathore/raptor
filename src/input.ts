@@ -318,12 +318,14 @@ export class LineReader implements PromptReader {
       if (pending !== null) rl.prompt(true);
       return true;
     }
-    if (pending === null || rl.cursor !== rl.line.length) return false;
-    const result = this.completer?.(rl.line) ?? null;
+    if (pending === null) return false;
+    const result = this.completer?.(rl.line, rl.cursor) ?? null;
     if (result === null) return false;
     if (result.line !== rl.line) {
+      rl.write(null, { ctrl: true, name: "e" });
       rl.write(null, { ctrl: true, name: "u" });
       rl.write(result.line);
+      for (let back = result.line.length - (result.cursor ?? result.line.length); back > 0; back--) rl.write(null, { name: "left" });
     }
     if (result.candidates.length > 0) {
       this.output.write("\n" + result.candidates.join("  ") + "\n");

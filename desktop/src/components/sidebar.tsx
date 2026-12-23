@@ -1,9 +1,10 @@
-import { ChevronsUpDown, FolderPlus, KeyRound, LogIn, Plus, Search, Trash2 } from "lucide-react";
+import { ChevronsUpDown, FolderPlus, KeyRound, LogIn, Plus, Search, Trash2, UserRound } from "lucide-react";
 import { useState } from "react";
 import { AddAccount, type AddMethod } from "@/components/add-account";
 import { Combobox } from "@/components/combobox";
 import { Button } from "@/components/ui/button";
 import { ProjectIcon } from "@/components/project-icon";
+import { SessionIcon } from "@/components/session-icon";
 import { SessionRow } from "@/components/session-row";
 import { UsageMeter } from "@/components/usage-meter";
 import { cn } from "@/lib/utils";
@@ -33,6 +34,15 @@ function byProject(sessions: Session[], cwd: string, opened: string[]) {
   for (const path of opened) if (!groups.has(folderKey(path))) groups.set(folderKey(path), { path, sessions: [] });
   return [...groups];
 }
+
+/** Tree lines beside a session: a rounded elbow into the row, and the trunk going on unless it is the last. */
+const branch = [
+  "relative flow-root pl-3 [--tree:color-mix(in_oklab,var(--muted-foreground)_40%,var(--background))]",
+  "before:absolute before:top-0 before:left-0 before:h-1/2 before:w-3 before:rounded-bl-lg before:border-b before:border-l before:border-(--tree)",
+  "after:absolute after:inset-y-0 after:left-0 after:border-l after:border-(--tree) last:after:hidden",
+  // The first one reaches up to the project row.
+  "first:before:-top-1 first:before:h-[calc(50%+0.25rem)]",
+].join(" ");
 
 const initial = (text: string) => (text.match(/[\p{L}\p{N}]/u)?.[0] ?? "?").toUpperCase();
 
@@ -77,8 +87,8 @@ export function Sidebar({ renameSession, deleteSession, deleteProject, usage, st
               </button>
               {project.sessions.map((s) => (
                 <button key={s.id} title={s.title || "Untitled session"} aria-label={s.title || "Untitled session"} onClick={() => open(s)}
-                  className={cn("hover:bg-accent relative grid size-7 shrink-0 place-items-center rounded-lg border text-xs font-medium", s.id === selected ? "bg-accent border-ring" : "text-muted-foreground")}>
-                  {initial(s.title)}
+                  className={cn("hover:bg-accent relative grid size-7 shrink-0 place-items-center rounded-lg border", s.id === selected ? "bg-accent border-ring" : "border-transparent")}>
+                  <SessionIcon id={s.id} className="size-4" />
                   {liveOf(s.id) && <span className={cn("absolute -top-0.5 -right-0.5 size-2 rounded-full", liveOf(s.id)?.busy ? "bg-brand animate-pulse" : "bg-add")} />}
                 </button>
               ))}
@@ -86,7 +96,7 @@ export function Sidebar({ renameSession, deleteSession, deleteProject, usage, st
           ))}
         </nav>
         {catalog && <UsageMeter account={catalog.account} usage={usage} mini />}
-        {account("size-8 rounded-full border p-0", <span className="text-xs font-medium">{initial(catalog?.account ?? "")}</span>)}
+        {account("text-muted-foreground hover:text-foreground size-8 p-0", <UserRound className="size-4" />)}
       </div>
     );
   }
@@ -115,10 +125,15 @@ export function Sidebar({ renameSession, deleteSession, deleteProject, usage, st
                 <ProjectIcon path={project.path} className="size-6 shrink-0" />
                 <span className="truncate">{folderName(project.path)}</span>
               </summary>
-              {project.sessions.map((s) => (
-                <SessionRow key={s.id} session={s} active={s.id === selected} busy={busy} live={Boolean(liveOf(s.id))} running={Boolean(liveOf(s.id)?.busy)} open={() => open(s)}
-                  rename={(title) => renameSession(s.id, title)} remove={() => deleteSession(s.id)} />
-              ))}
+              {/* A trunk under the project icon, with a rounded branch into each session. */}
+              <div className="ml-5">
+                {project.sessions.map((s) => (
+                  <div key={s.id} className={branch}>
+                    <SessionRow session={s} active={s.id === selected} busy={busy} live={Boolean(liveOf(s.id))} running={Boolean(liveOf(s.id)?.busy)} open={() => open(s)}
+                      rename={(title) => renameSession(s.id, title)} remove={() => deleteSession(s.id)} />
+                  </div>
+                ))}
+              </div>
             </details>
             <div className="absolute top-0.5 right-1 flex items-center gap-0.5">
               <Button variant="ghost" size="icon" className="text-muted-foreground hover:text-destructive size-7" title={"Delete project " + folderName(project.path)} aria-label={"Delete project " + folderName(project.path)}

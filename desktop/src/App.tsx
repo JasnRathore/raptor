@@ -101,7 +101,7 @@ export function App() {
     const session = storeRef.current.sessions[key];
     if (session && !session.live && !session.state.ended) {
       const type = (message as { type?: string }).type;
-      if (type === "complete" || type === "interrupt" || type === "focus") return;
+      if (type === "interrupt" || type === "focus") return;
       wake(key, message);
       return;
     }
@@ -405,7 +405,7 @@ export function App() {
             <AnimatePresence>
               {state.question && <PromptCard key={(activeKey ?? 0) + ":" + state.question.id} q={state.question} send={send} />}
             </AnimatePresence>
-            <Composer key={activeKey ?? 0} state={state} history={history} completion={completion} send={send} command={command} />
+            <Composer key={activeKey ?? 0} state={state} history={history} completion={completion} suggestions={active?.suggestions} send={send} command={command} />
           </div>
         </main>
         <AnimatePresence initial={false}>

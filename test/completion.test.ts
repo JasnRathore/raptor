@@ -29,6 +29,18 @@ test("completes commands and @files without leaving the workspace", async () => 
   await fsp.rm(root, { recursive: true, force: true });
 });
 
+test("@file suggestions are fuzzy and work at the caret", async () => {
+  const root = await workspace();
+  const complete = createCompleter({ workspaceRoot: root, commands: () => [] });
+  assert.equal(complete("@apvl")?.line, "@src/approval.ts ");
+  assert.equal(complete("@agent#2-4")?.line, "@src/agent.ts#2-4 ");
+  const middle = complete("see @agt please", 8);
+  assert.equal(middle?.line, "see @src/agent.ts please");
+  assert.equal(middle?.cursor, "see @src/agent.ts ".length);
+  assert.equal(complete("@agt", 2), null);
+  await fsp.rm(root, { recursive: true, force: true });
+});
+
 test("Tab and Shift+Tab work in the terminal prompt and pasted tabs survive", async () => {
   const input = Object.assign(new PassThrough(), { isTTY: true, setRawMode: () => {} });
   const output = Object.assign(new PassThrough(), { isTTY: true, columns: 80 });

@@ -10,7 +10,7 @@
  * implements PromptReader: main/continuation prompts use the composer (typed
  * input while a turn runs is queued FIFO), everything else opens the modal.
  */
-import type { Completer } from "./completion.js";
+import type { Choice, Completer, Completion } from "./completion.js";
 import picocolors from "picocolors";
 import { renderMarkdown } from "./markdown.js";
 import {
@@ -827,6 +827,9 @@ export class TuiReader implements PromptReader {
   private leader = false;
   /** The text Tab just filled in; its list stays up until the text changes. */
   private completed: string | null = null;
+  /** The @file suggestions behind the list, when that is what it shows. */
+  private mentions: Choice[] = [];
+  private looked = "";
   private secret = "";
   private closed = false;
   private taskStartedAt: number | null = null;
@@ -853,6 +856,8 @@ export class TuiReader implements PromptReader {
     ctx.renderer.keyInput.on("paste", this.pasteHandler);
     ctx.composer.onSubmit = () => this.submitComposer();
     ctx.composer.onContentChange = this.contentChangeHandler;
+    // Moving the caret into or out of a mention changes what is suggested.
+    ctx.composer.onCursorChange = () => this.suggest();
     ctx.modalInput.on("enter", this.modalEnterHandler);
   }
 
@@ -982,6 +987,7 @@ export class TuiReader implements PromptReader {
     this.ctx.renderer.keyInput.off("paste", this.pasteHandler);
     this.ctx.composer.onSubmit = undefined;
     this.ctx.composer.onContentChange = undefined;
+    this.ctx.composer.onCursorChange = undefined;
     this.ctx.modalInput.off("enter", this.modalEnterHandler);
     this.ctx.shutdown();
   }
@@ -1028,9 +1034,17 @@ export class TuiReader implements PromptReader {
   private suggest(): void {
     if (this.closed || this.modal !== null || this.picking) return;
     const text = this.ctx.composer.plainText;
+    const cursor = this.caret();
+    const key = cursor + " " + text;
+    if (key === this.looked) return;
+    this.looked = key;
     if (text === this.completed) return;
     this.completed = null;
-    const result = this.completer?.(text) ?? null;
+    const result = this.completer?.(text, cursor) ?? null;
+    if (result?.choices) {
+      this.setMentions(result.choices);
+      return;
+    }
     if (!result || result.candidates.length || result.line.trim() === text) {
       this.setChoices(result?.candidates ?? []);
       return;
@@ -1040,7 +1054,34 @@ export class TuiReader implements PromptReader {
     this.setChoices([value]);
   }
 
+  /** The caret as an index into the composer's text. */
+  private caret(): number {
+    const composer = this.ctx.composer;
+    return composer.getTextRange(0, composer.cursorOffset).length;
+  }
+
+  private lookUp(): Completion | null {
+    return this.completer?.(this.ctx.composer.plainText, this.caret()) ?? null;
+  }
+
+  private setMentions(mentions: Choice[]): void {
+    this.setChoices(mentions.map((choice) => choice.label));
+    this.mentions = mentions;
+  }
+
+  private setLine(line: string, cursor = line.length): void {
+    const composer = this.ctx.composer;
+    if (cursor < line.length) {
+      // Offsets count screen cells, so measure the part before the caret by placing it alone.
+      this.ctx.setComposerText(line.slice(0, cursor));
+      const offset = composer.cursorOffset;
+      this.ctx.setComposerText(line);
+      composer.cursorOffset = offset;
+    } else this.ctx.setComposerText(line);
+  }
+
   private setChoices(choices: string[]): void {
+    this.mentions = [];
     if (!choices.length && !this.choices.length) return;
     this.choices = choices.filter((value) => !value.startsWith("… +"));
     this.choiceIndex = -1;
@@ -1050,6 +1091,12 @@ export class TuiReader implements PromptReader {
   private acceptChoice(): void {
     const value = this.choices[Math.max(0, this.choiceIndex)];
     if (!value) return;
+    if (this.mentions.length) {
+      const choice = this.lookUp()?.choices?.find((c) => c.label === value);
+      this.setChoices([]);
+      if (choice) this.setLine(choice.line, choice.cursor);
+      return;
+    }
     const line = this.ctx.composer.plainText;
     const dir = value.endsWith("/");
     const quoted = /\s/.test(value) || /@"[^"]*$/.test(line);
@@ -1084,11 +1131,12 @@ export class TuiReader implements PromptReader {
   }
 
   private complete(): void {
-    const result = this.completer?.(this.ctx.composer.plainText) ?? null;
+    const result = this.lookUp();
     if (result === null) return;
     this.completed = result.line;
-    this.ctx.setComposerText(result.line);
-    this.setChoices(result.candidates);
+    this.setLine(result.line, result.cursor);
+    if (result.choices && result.candidates.length) this.setMentions(this.lookUp()?.choices ?? []);
+    else this.setChoices(result.candidates);
   }
 
   private historyStep(direction: -1 | 1): void {
@@ -1185,7 +1233,7 @@ export class TuiReader implements PromptReader {
       if (name === "tab" || ((name === "return" || name === "kpenter") && (this.choiceIndex >= 0 || this.ctx.composer.plainText === "/"))) {
         key.preventDefault();
         key.stopPropagation();
-        if (name === "tab" && this.choiceIndex < 0 && this.completer?.(this.ctx.composer.plainText)?.line !== this.ctx.composer.plainText) this.complete();
+        if (name === "tab" && this.choiceIndex < 0 && this.lookUp()?.line !== this.ctx.composer.plainText) this.complete();
         else this.acceptChoice();
         return;
       }
@@ -1193,7 +1241,7 @@ export class TuiReader implements PromptReader {
     if (name === "tab" && !ctrl && !meta) {
       key.preventDefault();
       key.stopPropagation();
-      if (shift || !this.completer?.(this.ctx.composer.plainText)) {
+      if (shift || !this.lookUp()) {
         this.setChoices([]);
         this.onCycleMode?.();
       } else this.complete();

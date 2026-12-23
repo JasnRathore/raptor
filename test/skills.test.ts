@@ -18,12 +18,15 @@ test("skills load from home and workspace, and the workspace wins", async () => 
     await add(path.join(home, "skills"), "review", "global review");
     await add(path.join(ws, ".codemode", "skills"), "review", "project review");
     await add(path.join(ws, ".claude", "skills"), "release", "cut a release");
+    await add(path.join(ws, ".agents", "skills"), "release", "replaced by .claude");
+    await add(path.join(ws, ".agents", "skills"), "from-agents", "workspace .agents");
     const user = path.join(root, "user");
+    await add(path.join(user, ".agents", "skills"), "global-agents", "user .agents");
     await add(path.join(user, ".claude", "skills"), "shared", "from claude code");
     await add(path.join(user, ".claude", "skills"), "review", "claude review");
     const { skills, warnings } = await loadSkills(ws, home, user);
     assert.deepEqual(warnings, []);
-    assert.deepEqual(skills.map((s) => s.name).sort(), ["release", "review", "shared"]);
+    assert.deepEqual(skills.map((s) => s.name).sort(), ["from-agents", "global-agents", "release", "review", "shared"]);
     assert.match(skillCatalog(skills), /- review: project review/);
     const load = createSkillsNamespace(() => skills).tools[0]!;
     const loaded = (await load.run({ name: "review" })) as { instructions: string };

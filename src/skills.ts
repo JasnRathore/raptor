@@ -11,7 +11,9 @@ import { ToolError, type ToolNamespace } from "./tools/types.js";
 import { asObject, getString } from "./tools/validate.js";
 
 const MAX_SKILL_BYTES = 64 * 1024;
-const MAX_SKILLS = 50;
+const MAX_SKILLS = 200;
+/** Room for the list in the instructions; descriptions are shortened to share it. */
+const CATALOG_CHARS = 12_000;
 const NAME_RE = /^[a-z0-9][a-z0-9_-]*$/;
 
 export interface Skill {
@@ -38,9 +40,11 @@ export async function loadSkills(
   const warnings: string[] = [];
   const realRoot = await fsp.realpath(workspaceRoot).catch(() => workspaceRoot);
   const sources = [
-    // Claude Code's global skills; freecode's own (next) replace them by name.
+    // Later folders replace earlier ones by name: the shared .agents folder, then Claude Code's, then freecode's own.
+    { dir: path.join(userHome, ".agents", "skills"), root: null },
     { dir: path.join(userHome, ".claude", "skills"), root: null },
     { dir: path.join(home, "skills"), root: null },
+    { dir: path.join(workspaceRoot, ".agents", "skills"), root: realRoot },
     { dir: path.join(workspaceRoot, ".claude", "skills"), root: realRoot },
     { dir: path.join(workspaceRoot, ".codemode", "skills"), root: realRoot },
   ];
@@ -72,15 +76,22 @@ export async function loadSkills(
       }
     }
   }
-  return { skills: [...byName.values()].slice(0, MAX_SKILLS), warnings };
+  // Workspace skills come first, so they are the last to be cut when there are many.
+  const ordered = [...byName.values()].sort((a, b) => Number(inside(workspaceRoot, b.dir)) - Number(inside(workspaceRoot, a.dir)));
+  return { skills: ordered.slice(0, MAX_SKILLS), warnings };
 }
 
 /** The list that goes into the instructions; empty when there are no skills. */
 export function skillCatalog(skills: readonly Skill[]): string {
   if (skills.length === 0) return "";
+  const share = Math.floor(CATALOG_CHARS / skills.length);
+  const line = (s: Skill): string => {
+    const room = Math.max(40, share - s.name.length - 5);
+    return "- " + s.name + ": " + (s.description.length > room ? s.description.slice(0, room - 1) + "…" : s.description);
+  };
   return (
     "Skills are instructions for particular kinds of work. When a task matches one, load it with tools.skills.load({ name }) before starting.\n" +
-    skills.map((s) => "- " + s.name + ": " + s.description).join("\n")
+    skills.map(line).join("\n")
   );
 }
 

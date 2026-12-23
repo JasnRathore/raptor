@@ -2640,7 +2640,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
                 break;
               case "skills":
                 if (skills.length === 0) {
-                  ui.printInfo("No skills. Add <name>/SKILL.md under .codemode/skills, .claude/skills or " + paths.home + "/skills, then /reload.", { force: true });
+                  ui.printInfo("No skills. Add <name>/SKILL.md under .codemode/skills, .claude/skills, .agents/skills or " + paths.home + "/skills, then /reload.", { force: true });
                 } else {
                   ui.printInfo("Skills (" + skills.length + "). Claude loads one when a task matches; /<name> runs it now:", { force: true });
                   for (const s of skills) ui.printInfo("  /" + s.name + "  " + s.description, { force: true });

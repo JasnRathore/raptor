@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
-import type { State } from "@/state";
+import type { State, Suggestions } from "@/state";
 
 const MODES: Record<string, [string, string]> = {
   edit: ["Edit files", "Changes files directly, asks before commands"],
@@ -17,19 +17,43 @@ const MODES: Record<string, [string, string]> = {
   auto: ["Auto", "Changes files and runs commands without asking"],
 };
 
+/** How long typing has to stop before @ files are looked up. */
+const PAUSE_MS = 250;
+
 const EFFORTS: [string, string][] = [["low", "Low"], ["medium", "Medium"], ["high", "High"]];
 
-type Props = { state: State; history: string[]; completion: { line: string } | null; send: (m: object) => void; command: (text: string) => void };
+type Props = { state: State; history: string[]; completion: { line: string } | null; suggestions?: Suggestions; send: (m: object) => void; command: (text: string) => void };
 
-export function Composer({ state, history, completion, send, command }: Props) {
+export function Composer({ state, history, completion, suggestions, send, command }: Props) {
   const [text, setText] = useState("");
   const [index, setIndex] = useState(0);
+  const [caret, setCaret] = useState(0);
   const [hidden, setHidden] = useState(false);
   const recall = useRef<number | null>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   const [images, setImages] = useState<string[]>([]); // data: URLs of pasted images
   const typed = hidden ? null : text.match(/^\/(\S*)$/);
-  const matches = typed ? (state.catalog?.commands.filter((c) => c.name.startsWith(typed[1]!)) ?? []) : [];
+  // The @file mention the caret is at the end of, if any.
+  const mentioning = !hidden && /(?:^|\s)@(?:"[^"\n]*|[^\s"]*)$/.test(text.slice(0, caret)) && /^(\s|$)/.test(text.slice(caret));
+  const lookup = useRef(Math.max(100, Date.now()));
+  // The lookup on screen, and the text and caret it was made for.
+  const [asked, setAsked] = useState({ id: 0, text: "", caret: 0 });
+  useEffect(() => {
+    if (!mentioning) return;
+    // Wait for a pause in typing; every further change starts the wait again.
+    const wait = setTimeout(() => {
+      const id = ++lookup.current;
+      setAsked({ id, text, caret });
+      setIndex(0);
+      send({ type: "complete", id, line: text, cursor: caret });
+    }, PAUSE_MS);
+    return () => clearTimeout(wait);
+  }, [text, caret, mentioning]);
+  const matches: { label: string; detail: string; line: string; cursor: number }[] = typed
+    ? (state.catalog?.commands.filter((c) => c.name.startsWith(typed[1]!)) ?? []).map((c) => ({ label: "/" + c.name, detail: c.description, line: "/" + c.name + " ", cursor: c.name.length + 2 }))
+    : mentioning && suggestions?.id === asked.id && asked.text === text && asked.caret === caret
+      ? (suggestions.result?.choices ?? []).map((c) => ({ ...c, detail: "" }))
+      : [];
   const empty = !text.trim() && !images.length;
   const stop = state.busy && empty;
   // A follow-up may be folded into the running task, which cannot take files.
@@ -44,7 +68,14 @@ export function Composer({ state, history, completion, send, command }: Props) {
       reader.readAsDataURL(file);
     }
   };
-  const edit = (value: string) => { setText(value); setIndex(0); setHidden(false); };
+  const edit = (value: string, at = value.length) => { setText(value); setCaret(at); setIndex(0); setHidden(false); };
+  const accept = (choice: { line: string; cursor: number }) => {
+    edit(choice.line, choice.cursor);
+    requestAnimationFrame(() => {
+      input.current?.focus();
+      input.current?.setSelectionRange(choice.cursor, choice.cursor);
+    });
+  };
 
   // Take focus back once a prompt card closes, but never steal it from one.
   useEffect(() => { if (!state.question) input.current?.focus(); }, [state.question === null]);
@@ -80,7 +111,7 @@ export function Composer({ state, history, completion, send, command }: Props) {
     const pick = matches[index];
     if (e.key === "Escape" && matches.length) setHidden(true);
     else if (pick && move) setIndex((index + move + matches.length) % matches.length);
-    else if (pick && (e.key === "Tab" || (e.key === "Enter" && text !== "/" + pick.name))) edit("/" + pick.name + " ");
+    else if (pick && (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey && pick.line.trimEnd() !== text.trimEnd()))) accept(pick);
     else if (e.key === "Tab" && e.shiftKey) send({ type: "cycleMode" });
     else if (e.key === "Tab" && text) send({ type: "complete", id: 2, line: text });
     else if (e.key === "Enter" && !e.shiftKey) submit();
@@ -104,10 +135,10 @@ export function Composer({ state, history, completion, send, command }: Props) {
           <motion.div initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: 6 }} transition={{ duration: 0.12 }}
             className="bg-popover absolute inset-x-0 bottom-full z-20 mb-2 max-h-72 overflow-auto rounded-xl border p-1 shadow-xl">
             {matches.map((c, i) => (
-              <button key={c.name} ref={i === index ? (node) => node?.scrollIntoView({ block: "nearest" }) : undefined}
+              <button key={c.label} ref={i === index ? (node) => node?.scrollIntoView({ block: "nearest" }) : undefined}
                 className={cn("flex w-full gap-3 rounded-md px-2 py-1.5 text-left", i === index && "bg-accent")}
-                onClick={() => { edit("/" + c.name + " "); input.current?.focus(); }}>
-                <span>/{c.name}</span><span className="text-muted-foreground truncate">{c.description}</span>
+                onClick={() => accept(c)}>
+                <span className="truncate">{c.label}</span><span className="text-muted-foreground truncate">{c.detail}</span>
               </button>
             ))}
           </motion.div>
@@ -126,9 +157,9 @@ export function Composer({ state, history, completion, send, command }: Props) {
             {held && <span className="text-muted-foreground text-xs">Images can be sent when this task finishes.</span>}
           </div>
         )}
-        <Textarea onPaste={onPaste} ref={input} rows={1} value={text} placeholder={state.busy ? "Add a follow-up. It runs after this task." : "Describe a task, or type / for commands"} aria-label="Message"
+        <Textarea onPaste={onPaste} ref={input} rows={1} value={text} placeholder={state.busy ? "Add a follow-up. It runs after this task." : "Describe a task, or type / for commands, @ for files"} aria-label="Message"
           className="max-h-52 min-h-10 resize-none border-0 bg-transparent px-2 text-sm shadow-none focus-visible:ring-0 dark:bg-transparent"
-          onChange={(e) => edit(e.target.value)} onKeyDown={onKeyDown} />
+          onChange={(e) => edit(e.target.value, e.target.selectionStart)} onSelect={(e) => setCaret(e.currentTarget.selectionStart)} onKeyDown={onKeyDown} />
         <div className="flex items-center gap-1.5">
           {/* Stepping never lands on Auto, which skips approvals. */}
           <Stepper ids={Object.keys(MODES).filter((id) => id !== "auto")} value={state.mode} onChange={setMode}>
