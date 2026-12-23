@@ -103,7 +103,7 @@ export type LiveStore = {
 export const initialStore: LiveStore = { active: null, sessions: {}, lastCatalog: null };
 
 export type StoreAction =
-  | { type: "start"; key: number; cwd: string; resumeId?: string }
+  | { type: "start"; key: number; cwd: string; resumeId?: string; background?: boolean }
   | { type: "started"; key: number; cwd: string }
   | { type: "attach"; key: number }
   | { type: "openPreview"; key: number; cwd: string; id: string }
@@ -209,7 +209,8 @@ export function reduceStore(store: LiveStore, action: StoreAction): LiveStore {
   if (action.type === "start") {
     return {
       ...store,
-      active: action.key,
+      // A background start only feeds the sidebar; the home screen stays up.
+      active: action.background ? store.active : action.key,
       sessions: {
         ...dropPreviews(store.sessions),
         [action.key]: {
@@ -324,8 +325,7 @@ export function reduceStore(store: LiveStore, action: StoreAction): LiveStore {
     if (!store.sessions[action.key]) return store;
     const sessions = { ...store.sessions };
     delete sessions[action.key];
-    const remaining = Object.keys(sessions).map(Number);
-    const active = store.active === action.key ? (remaining.length > 0 ? Math.max(...remaining) : null) : store.active;
+    const active = store.active === action.key ? null : store.active;
     return { ...store, active, sessions };
   }
   if (action.type === "startFailed") {
@@ -437,10 +437,7 @@ export function reduceStore(store: LiveStore, action: StoreAction): LiveStore {
       const lastCatalog =
         store.lastCatalog && sessionsList ? { ...store.lastCatalog, sessions: sessionsList } : store.lastCatalog;
       let next: LiveStore = { ...store, sessions, lastCatalog };
-      if (next.active !== null && !sessions[next.active]) {
-        const remaining = Object.keys(sessions).map(Number);
-        next = { ...next, active: remaining.length > 0 ? Math.max(...remaining) : null };
-      }
+      if (next.active !== null && !sessions[next.active]) next = { ...next, active: null };
       return next;
     }
     if (id === 1) {

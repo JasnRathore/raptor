@@ -14,6 +14,9 @@ import { ResizeHandle } from "@/components/resize-handle";
 import { folderKey, folderName, tauri, type BridgeEvent, type Session, type Transcript } from "@/bridge";
 import { initial, initialStore, reduceStore } from "@/state";
 
+// A session with nothing but the startup pills has not been used yet.
+const unused = (items: { kind: string }[]) => items.every((item) => item.kind === "loaded");
+
 // These fill the composer so the wording can be changed before sending.
 const STARTERS = [
   ["Explain how this project works", "Explain how this project is laid out and how the main parts fit together."],
@@ -44,7 +47,7 @@ export function App() {
   const [store, dispatch] = useReducer(reduceStore, initialStore);
   const activeKey = store.active;
   const active = activeKey !== null ? store.sessions[activeKey] : undefined;
-  const state = active?.state ?? initial;
+  const state = active?.state ?? { ...initial, busy: false };
   const cwd = active?.cwd ?? "";
   // Keep the sidebar's lists stable while a preview loads or a bridge starts: fall back to the last catalog.
   const sidebarCatalog = state.catalog ?? store.lastCatalog;
@@ -114,24 +117,28 @@ export function App() {
     postTo(key, message);
   };
   const send = (message: object) => { if (activeKey !== null) sendTo(activeKey, message); };
-  const command = (text: string) => send({ type: "submit", text, silent: true });
+  // From the home screen, account and model commands go to the background bridge.
+  const command = (text: string) => {
+    const key = activeKey ?? liveBridge();
+    if (key !== null) sendTo(key, { type: "submit", text, silent: true });
+  };
 
   // Untouched idle sessions not in the saved list would otherwise run hidden in the background.
   const pruneEmpty = () => {
     for (const s of Object.values(storeRef.current.sessions)) {
-      if (!s.live || s.state.ended || s.state.busy || s.state.items.length > 0 || s.state.catalog === null || s.savedId || s.attaching) continue;
+      if (!s.live || s.state.ended || s.state.busy || !unused(s.state.items) || s.state.catalog === null || s.savedId || s.attaching) continue;
       void tauri().core.invoke("stop", { session: s.key }).catch(() => {});
       dispatch({ type: "remove", key: s.key });
     }
   };
 
-  async function spawn(key: number, dir: string, resumeId?: string | null, fallbackToCwd = true): Promise<void> {
+  async function spawn(key: number, dir: string, resumeId?: string | null, fallbackToCwd = true, background = false): Promise<void> {
     try {
       const folder = await tauri().core.invoke<string>("start", { cwd: dir, session: key, resume: resumeId ?? null });
       dispatch({ type: "started", key, cwd: folder });
       postTo(key, { type: "focus", focused: document.hasFocus() });
-      remember(folder);
-      setProjects((all) => {
+      if (!background) remember(folder);
+      if (!background) setProjects((all) => {
         const next = all.some((p) => folderKey(p) === folderKey(folder)) ? all : [...all, folder];
         try { localStorage.setItem("projects", JSON.stringify(next)); } catch {}
         return next;
@@ -141,17 +148,17 @@ export function App() {
       pendingSends.current.delete(key);
       if (dir && fallbackToCwd) {
         dispatch({ type: "remove", key });
-        return start("");
+        return start("", undefined, background);
       }
       dispatch({ type: "startFailed", key, text: String(e) });
     }
   }
 
-  async function start(dir: string, resumeId?: string): Promise<void> {
+  async function start(dir: string, resumeId?: string, background = false): Promise<void> {
     pruneEmpty();
     const key = ++nextKey.current;
-    dispatch({ type: "start", key, cwd: dir, resumeId });
-    await spawn(key, dir, resumeId);
+    dispatch({ type: "start", key, cwd: dir, resumeId, background });
+    await spawn(key, dir, resumeId, true, background);
   }
   // Looking at a saved session reads its transcript without starting a bridge; it only wakes on use.
   const loadPreview = (session: Session) => {
@@ -205,10 +212,12 @@ export function App() {
   };
   // New sessions get their own bridge, so they run alongside any session that is already busy.
   const newSession = (path: string) => {
-    if (path) revealProject(path);
+    // No project is chosen on the home screen, so ask for one.
+    if (!path) return void openFolder();
+    revealProject(path);
     const empty = Object.values(storeRef.current.sessions).find(
       (x) => x.live && !x.state.ended && !x.savedId && !x.attaching && x.state.catalog !== null &&
-        folderKey(x.cwd) === folderKey(path) && x.state.items.length === 0 && !x.state.busy,
+        folderKey(x.cwd) === folderKey(path) && unused(x.state.items) && !x.state.busy,
     );
     if (empty) { dispatch({ type: "activate", key: empty.key }); return; }
     void start(path);
@@ -311,7 +320,7 @@ export function App() {
       await tauri().event.listen("bridge-error", ({ payload: [id, line] }) => {
         dispatch({ type: "bridge", key: id, event: { type: "note", level: "error", text: line } });
       });
-      await start(remember() ?? "");
+      await start(remember() ?? "", undefined, true);
     })();
   }, []);
 
@@ -324,6 +333,13 @@ export function App() {
     window.addEventListener("blur", focus);
     return () => { window.removeEventListener("focus", focus); window.removeEventListener("blur", focus); };
   }, []);
+
+  // A hidden bridge that needs an answer (sign-in) or failed to start has to be shown.
+  useEffect(() => {
+    if (activeKey !== null) return;
+    const needy = Object.values(store.sessions).find((s) => s.state.question || s.state.ended);
+    if (needy) dispatch({ type: "activate", key: needy.key });
+  }, [activeKey, store.sessions]);
 
   // Switching back to a live session refreshes its catalog so shared lists are current.
   useEffect(() => {
@@ -366,7 +382,7 @@ export function App() {
   const visibleSessions = sidebarCatalog?.sessions.filter((s) => !hidden.has(folderKey(s.workspace)));
   const sidebarCatalogView = sidebarCatalog ? { ...sidebarCatalog, sessions: visibleSessions ?? [] } : null;
   const sidebarState = sidebarCatalogView ? { ...state, catalog: sidebarCatalogView } : state;
-  const title =
+  const title = !active ? "Home" :
     (selectedId ? sidebarCatalog?.sessions.find((s) => s.id === selectedId)?.title : "") ||
     (active?.savedId && active.savedId === selectedId ? "Untitled session" : "New session");
   const usage = active?.usage && active.usage.account === account ? active.usage.usage : sidebarCatalog?.usage;
@@ -388,15 +404,21 @@ export function App() {
         <motion.aside initial={false} animate={{ width: sidebar ? 256 : 56 }} transition={{ type: "spring", stiffness: 400, damping: 40 }} className="shrink-0 overflow-hidden">
           <Sidebar renameSession={renameSession} deleteSession={deleteSession} deleteProject={deleteProject} usage={usage} state={sidebarState} selectedId={selectedId} cwd={sidebarCwd} mini={!sidebar} live={live} open={open} projects={projects.filter((p) => !hidden.has(folderKey(p)))} newSession={newSession} openFolder={openFolder} search={() => setPalette(true)} command={command} />
         </motion.aside>
-        <main className={"bg-background my-2 flex min-w-0 flex-1 flex-col overflow-hidden rounded-xl border shadow-sm" + (review ? "" : " mr-2")}>
-          <header data-tauri-drag-region className={"flex h-11 shrink-0 items-center gap-2 border-b px-2" + (review ? "" : " pr-[118px]")}>
+        <main className={"bg-background my-2 flex min-w-0 flex-1 flex-col overflow-hidden rounded-xl border shadow-sm" + (review && active ? "" : " mr-2")}>
+          <header data-tauri-drag-region className={"flex h-11 shrink-0 items-center gap-2 border-b px-2" + (review && active ? "" : " pr-[118px]")}>
             <Button variant="ghost" size="icon" className="size-7" title="Toggle sidebar (Ctrl B)" onClick={() => setSidebar(!sidebar)}><PanelLeft /></Button>
             <h1 data-tauri-drag-region className="flex-1 truncate font-medium">{title}</h1>
-            <Button variant={review ? "secondary" : "ghost"} size="sm" title="Ctrl D" onClick={() => setReview(!review)}><FileDiff />Review</Button>
+            {active && <Button variant={review ? "secondary" : "ghost"} size="sm" title="Ctrl D" onClick={() => setReview(!review)}><FileDiff />Review</Button>}
           </header>
           <div ref={scroll} className="min-h-0 flex-1 overflow-y-auto px-5"
             onScroll={(e) => { const v = e.currentTarget; stick.current = v.scrollHeight - v.scrollTop - v.clientHeight < 60; setAway(!stick.current); }}>
-            {state.loading ? (
+            {!active ? (
+              <motion.div initial={{ opacity: 0, scale: 0.97 }} animate={{ opacity: 1, scale: 1 }} className="text-muted-foreground flex h-full flex-col items-center justify-center gap-3 text-center">
+                <h2 className="text-foreground text-2xl font-semibold tracking-tight">Welcome to freecode</h2>
+                <p>Open a folder to start, or pick a session from the sidebar.</p>
+                <Button variant="outline" className="text-foreground mt-2" onClick={() => void openFolder()}><FolderOpen />Open folder</Button>
+              </motion.div>
+            ) : state.loading ? (
               <div className="text-muted-foreground flex h-full items-center justify-center gap-2 text-sm">
                 <LoaderCircle className="text-brand size-4 animate-spin" /> Loading session…
               </div>
@@ -414,7 +436,7 @@ export function App() {
               <div key={activeKey ?? 0} className="mx-auto flex max-w-3xl flex-col gap-3 py-6">{state.items.map((item) => <TimelineItem key={item.id} item={item} />)}</div>
             )}
           </div>
-          <div className="relative mx-auto w-full max-w-3xl shrink-0 px-4 pb-4">
+          {active && <div className="relative mx-auto w-full max-w-3xl shrink-0 px-4 pb-4">
             {away && state.items.length > 0 && (
               <Button variant="secondary" size="sm" className="absolute -top-10 left-1/2 -translate-x-1/2 rounded-full shadow-md"
                 onClick={() => scroll.current?.scrollTo({ top: scroll.current.scrollHeight })}><ArrowDown />Latest</Button>
@@ -425,11 +447,11 @@ export function App() {
               {state.question && <PromptCard key={(activeKey ?? 0) + ":" + state.question.id} q={state.question} send={send} />}
             </AnimatePresence>
             <Composer key={activeKey ?? 0} state={state} history={history} completion={completion} suggestions={active?.suggestions} send={send} command={command} />
-          </div>
+          </div>}
         </main>
         <AnimatePresence initial={false}>
-          {review && <ResizeHandle key="resize" width={clampReview(reviewWidth)} resize={resizeReview} dragging={setResizing} />}
-          {review && (
+          {review && active && <ResizeHandle key="resize" width={clampReview(reviewWidth)} resize={resizeReview} dragging={setResizing} />}
+          {review && active && (
             <motion.section key="review" initial={{ width: 0, opacity: 0 }} animate={{ width: clampReview(reviewWidth), opacity: 1 }} exit={{ width: 0, opacity: 0 }}
               transition={resizing ? { duration: 0 } : { type: "spring", stiffness: 400, damping: 40 }} className="bg-background my-2 mr-2 shrink-0 overflow-hidden rounded-xl border">
               <Review changes={active?.changes ?? null} refresh={refresh} close={() => setReview(false)} />
