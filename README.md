@@ -42,6 +42,15 @@ npm link            # optional: puts `raptor` on your PATH
 
 Without `npm link`, use `node dist/cli.js …` or `npm run dev -- …` (runs `src/cli.ts` through `tsx`).
 
+To package the Windows desktop app, bundle the CLI first so it can be included as a resource, then run the Tauri build:
+
+```powershell
+npm run bundle:cli                              # writes dist-release/raptor-cli.js
+npm --prefix desktop run build                  # builds the app, MSI and NSIS installer
+```
+
+The MSI and NSIS installers are written under `desktop/src-tauri/target/release/bundle/msi` and `.../bundle/nsis`.
+
 ## Updates
 
 raptor has a self-updater driven by a JSON update manifest (usually named `latest.json`):
@@ -60,6 +69,12 @@ raptor has a self-updater driven by a JSON update manifest (usually named `lates
     "windows": { "url": "assets/raptor.exe", "sha256": "..." },
     "macos": { "url": "assets/raptor.dmg", "sha256": "..." },
     "linux": { "url": "assets/raptor.AppImage", "sha256": "..." }
+  },
+  "installers": {
+    "windows": {
+      "msi": { "url": "assets/raptor-windows-x64.msi", "sha256": "...", "size": 123456 },
+      "nsis": { "url": "assets/raptor-windows-x64-setup.exe", "sha256": "...", "size": 123456 }
+    }
   }
 }
 ```
@@ -67,7 +82,41 @@ raptor has a self-updater driven by a JSON update manifest (usually named `lates
 - The default source is the latest GitHub release of this repository: `https://github.com/JasnRathore/raptor/releases/latest/download/latest.json`. Set `raptor update --set-source <url>` (stored in `config.json` as `updateUrl`) or `RAPTOR_UPDATE_URL` to override it; `RAPTOR_UPDATE_URL=off` disables update checks.
 - `raptor update --check` prints the current and latest versions; `raptor update` downloads and installs the CLI asset, replacing the built `dist/cli.js` (or installed binary) atomically. When `sha256`/`size` are present they are verified before replacing anything. Running from the TypeScript source with `tsx` is refused; build the CLI first.
 - Desktop app: **Settings → Updates** checks the manifest, lets you edit the source URL, shows release notes, and installs both the CLI and desktop app. The desktop asset is staged beside the executable and a small helper replaces it after the app exits and relaunches it. If no desktop asset exists for the current platform, only the CLI is updated and the app restarts.
-- Releases are published by GitHub Actions (`.github/workflows/release.yml`) when a `v*` tag matching the package versions is pushed. The workflow runs the test suite, bundles `raptor-cli.js`, builds the Windows desktop executable, generates `latest.json` with checksums, and uploads all assets to the GitHub release. Manifest asset URLs may be relative or absolute; automated tests only use loopback servers.
+- Releases are published by GitHub Actions (`.github/workflows/release.yml`) when a `v*` tag matching the package versions is pushed. The workflow runs the test suite, bundles `raptor-cli.js`, builds the Windows desktop app plus its MSI and NSIS installers, generates `latest.json` with checksums, and uploads all assets to the GitHub release: `raptor-cli.js`, `raptor-windows-x64.exe`, `raptor-windows-x64.msi`, `raptor-windows-x64-setup.exe` and `latest.json`. Manifest asset URLs may be relative or absolute; automated tests only use loopback servers.
+
+## Custom data folder and executable paths
+
+By default raptor keeps accounts, sessions, history and cached config in `~/.raptor` (`%USERPROFILE%\.raptor` on Windows), or in an existing legacy `~/.codemode` folder while `~/.raptor` does not exist. You can move the data folder and tell the desktop app which CLI and Node executables to run instead of re-installing.
+
+All of these paths are saved in a small bootstrap file, `~/.raptor-location.json`, so they still apply if the data folder itself is moved or temporarily unavailable:
+
+```json
+{
+  "home": "D:\\raptor-data",
+  "cliPath": "D:\\tools\\raptor-cli.js",
+  "nodePath": "C:\\Program Files\\nodejs\\node.exe"
+}
+```
+
+Use `raptor paths` to inspect or change them:
+
+```powershell
+raptor paths                                  # show the active data folder and saved paths
+raptor paths --json                           # machine-readable status (used by the desktop app)
+raptor paths --set-data D:\raptor-data        # move data to a new or empty folder
+raptor paths --reset-data                     # move back to the default data folder
+raptor paths --set-cli D:\tools\raptor-cli.js # desktop CLI script or native executable
+raptor paths --reset-cli
+raptor paths --set-node C:\nodejs\node.exe    # Node used to run a JavaScript CLI
+raptor paths --reset-node
+```
+
+- **Precedence for the data folder:** `RAPTOR_HOME` / `CODEMODE_HOME` > `raptor paths --set-data` (or **Settings -> Paths** in the desktop app) > `~/.raptor` / legacy `~/.codemode`. While `RAPTOR_HOME`/`CODEMODE_HOME` is set, saving a custom folder is refused; unset it first. Automated tests (`RAPTOR_TEST=1` or `NODE_ENV=test`) always use a temporary folder and refuse saved-folder changes.
+- **Moving data:** when the destination does not exist or is empty, existing files are copied into it before the pointer is updated. If the destination already contains data, its files are kept and nothing is overwritten (only the pointer changes). Lock files and symlinks are skipped. Restart running sessions and the background daemon after moving the folder; the old folder is left in place as a backup.
+- **Desktop CLI resolution:** `RAPTOR_CLI` (or `CODEMODE_CLI`) > saved `cliPath` > bundled `raptor-cli.js` resource installed next to the desktop app > development `dist/cli.js`. A `.js`/`.mjs`/`.cjs` CLI runs through Node; any other file (for example `raptor.exe`) is executed directly.
+- **Desktop Node resolution:** `RAPTOR_NODE` (or `CODEMODE_NODE`) > saved `nodePath` > `node` on `PATH`. Node is only used when the active CLI is a JavaScript file; the bundled CLI still needs Node installed.
+- **Desktop app:** **Settings -> Paths** shows the active data folder, CLI, Node, bundled CLI and app executable paths with source badges (`default`, `custom`, `saved`, `bundled`, `development build`, `environment variable`), folder/file pickers, Save and Reset buttons. Saving the CLI/Node path validates that the file exists and is a file. Custom paths can be edited with the desktop app or with `raptor paths` from any terminal.
+- **Windows installers:** the release MSI and NSIS installers include the bundled CLI and let you choose the install directory. NSIS supports both per-user and per-machine installs (`installMode: both`). The app folder and data folder are independent, so reinstalling or updating the app does not move your accounts and sessions.
 
 ## Signing in to claude.ai
 

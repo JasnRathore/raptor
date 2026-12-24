@@ -4,7 +4,13 @@ type Tauri = {
   event: { listen(name: string, handler: (event: { payload: [number, string] }) => void): Promise<() => void> };
   window: { getCurrentWindow(): { minimize(): Promise<void>; toggleMaximize(): Promise<void>; isMaximized(): Promise<boolean>; close(): Promise<void> } };
   dialog: {
-    open(options: { directory?: boolean; multiple?: boolean; title?: string }): Promise<string | string[] | null>;
+    open(options: {
+      directory?: boolean;
+      multiple?: boolean;
+      title?: string;
+      defaultPath?: string;
+      filters?: { name: string; extensions: string[] }[];
+    }): Promise<string | string[] | null>;
   };
 };
 export const tauri = () => (window as unknown as { __TAURI__: Tauri }).__TAURI__;

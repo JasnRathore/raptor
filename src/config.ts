@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { envVar, isHermeticTest, isLoopbackUrl } from "./env.js";
 import { promises as fsp } from "node:fs";
@@ -53,6 +53,15 @@ export function uniqueAccountName(accounts: Record<string, string>, base = INITI
   }
 }
 
+export interface LocationSettings {
+  /** Custom data folder (the desktop and CLI store this outside the folder itself). */
+  home?: string;
+  /** Optional CLI script or executable used by the desktop app. */
+  cliPath?: string;
+  /** Optional Node executable used by the desktop app to run a JavaScript CLI. */
+  nodePath?: string;
+}
+
 export interface ConfigPaths {
   home: string;
   file: string;
@@ -60,6 +69,28 @@ export interface ConfigPaths {
   identityFile: string;
   /** Persistent REPL history (one JSON-encoded entry per line). */
   historyFile: string;
+  /** How `home` was chosen. */
+  source: "env" | "hermetic" | "custom" | "default";
+  /** Default data folder when no custom path is saved (~/.raptor, or legacy ~/.codemode). */
+  defaultHome: string;
+  /** Folder holding the bootstrap location file (usually the user home). */
+  userHome: string;
+  /** Bootstrap pointer file (`~/.raptor-location.json`). */
+  locationFile: string;
+  /** Saved custom data folder, even while an env override is active. */
+  customHome: string | null;
+}
+
+export interface DataHomeChangeResult {
+  home: string;
+  previousHome: string;
+  source: ConfigPaths["source"];
+  migrated: boolean;
+  copiedFiles: number;
+  destinationHadData: boolean;
+  configFile: string;
+  locationFile: string;
+  defaultHome: string;
 }
 
 export type CredentialSource = "env:CLAUDE_SESSION_KEY" | "env:CLAUDE_COOKIE" | "config" | "login";
@@ -87,19 +118,325 @@ function defaultHome(userHome: string): string {
   return !existsSync(current) && existsSync(legacy) ? legacy : current;
 }
 
-/** Where raptor keeps its config. `RAPTOR_HOME` overrides `~/.raptor`. */
+const LOCATION_FILE_NAME = ".raptor-location.json";
+
+/** Location of the small bootstrap file that stores custom data/executable paths. */
+export function locationFilePath(userHome: string = os.homedir()): string {
+  return path.join(userHome, LOCATION_FILE_NAME);
+}
+
+function expandUserPath(raw: string, userHome: string, cwd: string = process.cwd()): string {
+  let value = raw.trim();
+  if (value.startsWith("~") && (value.length === 1 || value[1] === "/" || value[1] === "\\")) {
+    value = path.join(userHome, value.slice(1));
+  }
+  if (path.isAbsolute(value)) return path.normalize(value);
+  return path.resolve(cwd, value);
+}
+
+function isFilesystemRoot(target: string): boolean {
+  const resolved = path.resolve(target);
+  const root = path.parse(resolved).root;
+  return resolved.length <= root.length && resolved.toLowerCase() === root.toLowerCase();
+}
+
+function validateDataHomePath(raw: string, userHome: string, cwd: string = process.cwd()): string {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) throw new Error("The data folder path is empty.");
+  if (trimmed.includes("\0")) throw new Error("The data folder path is not valid.");
+  const resolved = expandUserPath(trimmed, userHome, cwd);
+  if (isFilesystemRoot(resolved)) throw new Error("The data folder cannot be the root of the drive or filesystem.");
+  return resolved;
+}
+
+function parseLocationSettings(raw: unknown, userHome: string): LocationSettings {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const obj = raw as Record<string, unknown>;
+  const out: LocationSettings = {};
+  const homeRaw = obj["home"] ?? obj["dataHome"];
+  if (typeof homeRaw === "string" && homeRaw.trim().length > 0 && !homeRaw.includes("\0")) {
+    const resolved = expandUserPath(homeRaw, userHome, userHome);
+    if (!isFilesystemRoot(resolved)) out.home = resolved;
+  }
+  const cliRaw = obj["cliPath"] ?? obj["cli"];
+  if (typeof cliRaw === "string" && cliRaw.trim().length > 0 && !cliRaw.includes("\0")) {
+    out.cliPath = expandUserPath(cliRaw, userHome, userHome);
+  }
+  const nodeRaw = obj["nodePath"] ?? obj["node"];
+  if (typeof nodeRaw === "string" && nodeRaw.trim().length > 0 && !nodeRaw.includes("\0")) {
+    out.nodePath = expandUserPath(nodeRaw, userHome, userHome);
+  }
+  return out;
+}
+
+/** Read the bootstrap location file (missing or malformed files yield no overrides). */
+export function readLocationSettings(userHome: string = os.homedir()): LocationSettings {
+  try {
+    const raw: unknown = JSON.parse(readFileSync(locationFilePath(userHome), "utf8"));
+    return parseLocationSettings(raw, userHome);
+  } catch {
+    return {};
+  }
+}
+
+async function writeLocationSettings(userHome: string, settings: LocationSettings): Promise<void> {
+  const file = locationFilePath(userHome);
+  const clean: LocationSettings = {};
+  if (settings.home !== undefined) clean.home = settings.home;
+  if (settings.cliPath !== undefined) clean.cliPath = settings.cliPath;
+  if (settings.nodePath !== undefined) clean.nodePath = settings.nodePath;
+  if (Object.keys(clean).length === 0) {
+    try {
+      await fsp.unlink(file);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    }
+    return;
+  }
+  await fsp.mkdir(userHome, { recursive: true, mode: 0o700 });
+  const body = JSON.stringify(clean, null, 2) + "\n";
+  const temp = `${file}.${process.pid}.${Date.now().toString(36)}.${Math.random().toString(36).slice(2)}.tmp`;
+  try {
+    await fsp.writeFile(temp, body, { encoding: "utf8", mode: 0o600 });
+    try {
+      await fsp.chmod(temp, 0o600);
+    } catch {
+      /* best effort (Windows ignores POSIX modes) */
+    }
+    try {
+      await fsp.rename(temp, file);
+    } catch {
+      await fsp.writeFile(file, body, { encoding: "utf8", mode: 0o600 });
+      await fsp.rm(temp, { force: true }).catch(() => {});
+    }
+  } catch (err) {
+    await fsp.rm(temp, { force: true }).catch(() => {});
+    throw err;
+  }
+}
+
+/**
+ * Where raptor keeps its config. Precedence: `RAPTOR_HOME`/`CODEMODE_HOME`,
+ * then the test sandbox, then a custom folder saved in `~/.raptor-location.json`,
+ * then `~/.raptor` (or legacy `~/.codemode` while `~/.raptor` does not exist).
+ */
 export function getConfigPaths(env: NodeJS.ProcessEnv = process.env, userHome: string = os.homedir()): ConfigPaths {
   const override = envVar(env, "HOME")?.trim();
+  const fallback = defaultHome(userHome);
+  const locationFile = locationFilePath(userHome);
+  const saved = readLocationSettings(userHome);
+  const customHome = saved.home ?? null;
   let home: string;
-  if (override !== undefined && override.length > 0) home = path.resolve(override);
-  else if (isHermeticTest(env)) home = path.join(os.tmpdir(), "raptor-hermetic-" + process.pid);
-  else home = defaultHome(userHome);
+  let source: ConfigPaths["source"];
+  if (override !== undefined && override.length > 0) {
+    home = path.resolve(override);
+    source = "env";
+  } else if (isHermeticTest(env)) {
+    home = path.join(os.tmpdir(), "raptor-hermetic-" + process.pid);
+    source = "hermetic";
+  } else if (customHome !== null) {
+    home = customHome;
+    source = "custom";
+  } else {
+    home = fallback;
+    source = "default";
+  }
   return {
     home,
     file: path.join(home, "config.json"),
     identityFile: path.join(home, "install-id.json"),
     historyFile: path.join(home, "history"),
+    source,
+    defaultHome: fallback,
+    userHome,
+    locationFile,
+    customHome,
   };
+}
+
+async function directoryHasEntries(dir: string): Promise<boolean> {
+  try {
+    return (await fsp.readdir(dir)).length > 0;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw err;
+  }
+}
+
+async function copyTreeContents(from: string, to: string): Promise<number> {
+  let entries: import("node:fs").Dirent[];
+  try {
+    entries = await fsp.readdir(from, { withFileTypes: true });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return 0;
+    throw err;
+  }
+  await fsp.mkdir(to, { recursive: true, mode: 0o700 });
+  let copied = 0;
+  for (const entry of entries) {
+    // Skip transient lock/temp files so a migration never copies a stale lock.
+    if (entry.name.endsWith(".lock")) continue;
+    const source = path.join(from, entry.name);
+    const target = path.join(to, entry.name);
+    if (entry.isDirectory()) {
+      copied += await copyTreeContents(source, target);
+    } else if (entry.isFile()) {
+      if (existsSync(target)) continue;
+      await fsp.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
+      await fsp.copyFile(source, target);
+      try {
+        const info = await fsp.stat(source);
+        await fsp.chmod(target, info.mode & 0o777);
+      } catch {
+        /* best effort (Windows ignores POSIX modes) */
+      }
+      copied += 1;
+    }
+    // Symlinks/junctions are skipped so moving data cannot copy a path outside the data folder.
+  }
+  return copied;
+}
+
+async function migrateIfEmpty(
+  from: string,
+  to: string,
+): Promise<{ migrated: boolean; copiedFiles: number; destinationHadData: boolean }> {
+  if (path.resolve(from) === path.resolve(to)) {
+    return { migrated: false, copiedFiles: 0, destinationHadData: false };
+  }
+  let stat: Awaited<ReturnType<typeof fsp.stat>> | null = null;
+  try {
+    stat = await fsp.stat(to);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+  if (stat !== null && !stat.isDirectory()) throw new Error("The data path is not a folder: " + to);
+  if (stat !== null) {
+    if (await directoryHasEntries(to)) {
+      return { migrated: false, copiedFiles: 0, destinationHadData: true };
+    }
+  } else {
+    await fsp.mkdir(to, { recursive: true, mode: 0o700 });
+  }
+  const copiedFiles = await copyTreeContents(from, to);
+  return { migrated: copiedFiles > 0, copiedFiles, destinationHadData: false };
+}
+
+export interface DataHomeOptions {
+  env?: NodeJS.ProcessEnv;
+  userHome?: string;
+  cwd?: string;
+}
+
+function assertCanChangeDataHome(env: NodeJS.ProcessEnv): void {
+  if (isHermeticTest(env)) {
+    throw new Error("Cannot change the saved data folder while RAPTOR_TEST/NODE_ENV=test is set.");
+  }
+  const override = envVar(env, "HOME")?.trim();
+  if (override !== undefined && override.length > 0) {
+    throw new Error("RAPTOR_HOME/CODEMODE_HOME is set; unset it before changing the saved data folder.");
+  }
+}
+
+/**
+ * Save a custom data folder. When the destination is new or empty, existing data
+ * from the current folder is copied into it before the pointer is updated.
+ */
+export async function setDataHome(rawPath: string, opts: DataHomeOptions = {}): Promise<DataHomeChangeResult> {
+  const env = opts.env ?? process.env;
+  const userHome = opts.userHome ?? os.homedir();
+  assertCanChangeDataHome(env);
+  const target = validateDataHomePath(rawPath, userHome, opts.cwd ?? process.cwd());
+  const previous = getConfigPaths(env, userHome);
+  let stat: Awaited<ReturnType<typeof fsp.stat>> | null = null;
+  try {
+    stat = await fsp.stat(target);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+  if (stat !== null && !stat.isDirectory()) {
+    throw new Error("The data path is not a folder: " + target);
+  }
+  const move = await migrateIfEmpty(previous.home, target);
+  const settings = readLocationSettings(userHome);
+  if (path.resolve(target) === path.resolve(previous.defaultHome)) delete settings.home;
+  else settings.home = target;
+  await writeLocationSettings(userHome, settings);
+  const next = getConfigPaths(env, userHome);
+  return {
+    home: next.home,
+    previousHome: previous.home,
+    source: next.source,
+    migrated: move.migrated,
+    copiedFiles: move.copiedFiles,
+    destinationHadData: move.destinationHadData,
+    configFile: next.file,
+    locationFile: next.locationFile,
+    defaultHome: next.defaultHome,
+  };
+}
+
+/** Remove the custom data folder pointer, copying data back to the default folder if it is empty. */
+export async function resetDataHome(opts: DataHomeOptions = {}): Promise<DataHomeChangeResult> {
+  const env = opts.env ?? process.env;
+  const userHome = opts.userHome ?? os.homedir();
+  assertCanChangeDataHome(env);
+  const previous = getConfigPaths(env, userHome);
+  const target = previous.defaultHome;
+  const move = previous.source === "custom" ? await migrateIfEmpty(previous.home, target) : { migrated: false, copiedFiles: 0, destinationHadData: false };
+  const settings = readLocationSettings(userHome);
+  delete settings.home;
+  await writeLocationSettings(userHome, settings);
+  const next = getConfigPaths(env, userHome);
+  return {
+    home: next.home,
+    previousHome: previous.home,
+    source: next.source,
+    migrated: move.migrated,
+    copiedFiles: move.copiedFiles,
+    destinationHadData: move.destinationHadData,
+    configFile: next.file,
+    locationFile: next.locationFile,
+    defaultHome: next.defaultHome,
+  };
+}
+
+export interface LocationPathUpdate {
+  cliPath?: string | null;
+  nodePath?: string | null;
+}
+
+/** Save or clear the desktop CLI / Node executable paths in the bootstrap location file. */
+export async function saveLocationPaths(
+  update: LocationPathUpdate,
+  opts: { userHome?: string; cwd?: string } = {},
+): Promise<LocationSettings> {
+  const userHome = opts.userHome ?? os.homedir();
+  const settings = readLocationSettings(userHome);
+  const fields: Array<{ key: "cliPath" | "nodePath"; value: string | null | undefined; label: string }> = [
+    { key: "cliPath", value: update.cliPath, label: "CLI path" },
+    { key: "nodePath", value: update.nodePath, label: "Node executable path" },
+  ];
+  for (const field of fields) {
+    if (field.value === undefined) continue;
+    if (field.value === null || field.value.trim().length === 0) {
+      delete settings[field.key];
+      continue;
+    }
+    if (field.value.includes("\0")) throw new Error(`The ${field.label} is not valid.`);
+    const resolved = expandUserPath(field.value, userHome, opts.cwd ?? process.cwd());
+    if (isFilesystemRoot(resolved)) throw new Error(`The ${field.label} cannot be the root of the drive or filesystem.`);
+    let stat: Awaited<ReturnType<typeof fsp.stat>>;
+    try {
+      stat = await fsp.stat(resolved);
+    } catch {
+      throw new Error(`The ${field.label} was not found: ${resolved}`);
+    }
+    if (!stat.isFile()) throw new Error(`The ${field.label} is not a file: ${resolved}`);
+    settings[field.key] = resolved;
+  }
+  await writeLocationSettings(userHome, settings);
+  return settings;
 }
 
 /**

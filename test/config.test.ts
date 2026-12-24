@@ -10,11 +10,16 @@ import {
   loadConfig,
   loadHistory,
   loadOrCreateInstallIdentity,
+  locationFilePath,
+  readLocationSettings,
+  resetDataHome,
   resolveCookie,
   saveAccount,
   saveAccountIfCurrent,
   saveActiveAccount,
   saveHistory,
+  saveLocationPaths,
+  setDataHome,
   uniqueAccountName,
 } from "../src/config.js";
 
@@ -351,4 +356,184 @@ it("the home folder falls back to ~/.codemode until ~/.raptor exists", async () 
   } finally {
     await fsp.rm(userHome, { recursive: true, force: true });
   }
+});
+
+describe("custom data folder and executable path settings", () => {
+  const makeUserHome = async (label: string): Promise<string> =>
+    fsp.mkdtemp(path.join(os.tmpdir(), `raptor-location-${label}-`));
+
+  it("reads a saved custom data folder and keeps env and test precedence", async () => {
+    const userHome = await makeUserHome("read");
+    try {
+      const location = locationFilePath(userHome);
+      await fsp.writeFile(location, JSON.stringify({ home: "custom-data" }), "utf8");
+      const custom = getConfigPaths({}, userHome);
+      assert.equal(custom.source, "custom");
+      assert.equal(custom.home, path.join(userHome, "custom-data"));
+      assert.equal(custom.defaultHome, path.join(userHome, ".raptor"));
+      assert.equal(custom.customHome, path.join(userHome, "custom-data"));
+      assert.equal(custom.locationFile, location);
+      assert.equal(custom.file, path.join(userHome, "custom-data", "config.json"));
+
+      const envHome = path.join(userHome, "env-data");
+      const fromEnv = getConfigPaths({ RAPTOR_HOME: envHome }, userHome);
+      assert.equal(fromEnv.source, "env");
+      assert.equal(fromEnv.home, envHome);
+      assert.equal(fromEnv.customHome, path.join(userHome, "custom-data"));
+
+      const hermetic = getConfigPaths({ RAPTOR_TEST: "1" }, userHome);
+      assert.equal(hermetic.source, "hermetic");
+      assert.equal(hermetic.customHome, path.join(userHome, "custom-data"));
+      assert.match(hermetic.home, /raptor-hermetic-/);
+
+      await fsp.writeFile(location, "not json", "utf8");
+      assert.equal(getConfigPaths({}, userHome).source, "default");
+      await fsp.writeFile(location, JSON.stringify({ home: path.parse(path.resolve(userHome)).root }), "utf8");
+      assert.equal(getConfigPaths({}, userHome).source, "default", "a drive root is ignored");
+    } finally {
+      await fsp.rm(userHome, { recursive: true, force: true });
+    }
+  });
+
+  it("copies existing data into a new or empty folder and records the pointer", async () => {
+    const userHome = await makeUserHome("copy");
+    try {
+      const defaultHome = path.join(userHome, ".raptor");
+      await fsp.mkdir(path.join(defaultHome, "sessions"), { recursive: true });
+      await fsp.writeFile(path.join(defaultHome, "config.json"), '{"accounts":{}}', "utf8");
+      await fsp.writeFile(path.join(defaultHome, "history"), "entry\n", "utf8");
+      await fsp.writeFile(path.join(defaultHome, "config.json.lock"), "123\n", "utf8");
+      await fsp.writeFile(path.join(defaultHome, "sessions", "one.jsonl"), "session\n", "utf8");
+
+      const target = path.join(userHome, "custom-data");
+      const result = await setDataHome(target, { env: {}, userHome });
+      assert.equal(result.source, "custom");
+      assert.equal(result.home, target);
+      assert.equal(result.previousHome, defaultHome);
+      assert.equal(result.migrated, true);
+      assert.equal(result.copiedFiles, 3);
+      assert.equal(result.destinationHadData, false);
+      assert.equal(result.locationFile, locationFilePath(userHome));
+      assert.equal(result.configFile, path.join(target, "config.json"));
+
+      assert.equal(await fsp.readFile(path.join(target, "config.json"), "utf8"), '{"accounts":{}}');
+      assert.equal(await fsp.readFile(path.join(target, "history"), "utf8"), "entry\n");
+      assert.equal(await fsp.readFile(path.join(target, "sessions", "one.jsonl"), "utf8"), "session\n");
+      assert.equal(existsSync(path.join(target, "config.json.lock")), false);
+      assert.deepEqual(readLocationSettings(userHome), { home: target });
+      assert.equal(getConfigPaths({}, userHome).home, target);
+
+      // Switching to a folder that already has data keeps that data untouched.
+      const existing = path.join(userHome, "existing-data");
+      await fsp.mkdir(existing);
+      await fsp.writeFile(path.join(existing, "config.json"), "keep-me", "utf8");
+      const second = await setDataHome(existing, { env: {}, userHome });
+      assert.equal(second.migrated, false);
+      assert.equal(second.copiedFiles, 0);
+      assert.equal(second.destinationHadData, true);
+      assert.equal(second.home, existing);
+      assert.equal(await fsp.readFile(path.join(existing, "config.json"), "utf8"), "keep-me");
+      assert.deepEqual(readLocationSettings(userHome), { home: existing });
+
+      // Saving the default folder removes the custom pointer instead of pinning it.
+      const back = await setDataHome(defaultHome, { env: {}, userHome });
+      assert.equal(back.source, "default");
+      assert.equal(back.home, defaultHome);
+      assert.deepEqual(readLocationSettings(userHome), {});
+      assert.equal(existsSync(locationFilePath(userHome)), false);
+    } finally {
+      await fsp.rm(userHome, { recursive: true, force: true });
+    }
+  });
+
+  it("validates data folder targets and refuses to change while an override is active", async () => {
+    const userHome = await makeUserHome("validate");
+    try {
+      const root = path.parse(path.resolve(userHome)).root;
+      await assert.rejects(setDataHome("", { env: {}, userHome }), /empty/i);
+      await assert.rejects(setDataHome(root, { env: {}, userHome }), /root/i);
+      const file = path.join(userHome, "not-a-folder");
+      await fsp.writeFile(file, "x", "utf8");
+      await assert.rejects(setDataHome(file, { env: {}, userHome }), /not a folder/i);
+      await assert.rejects(
+        setDataHome(path.join(userHome, "env-blocked"), {
+          env: { RAPTOR_HOME: path.join(userHome, "override") },
+          userHome,
+        }),
+        /RAPTOR_HOME\/CODEMODE_HOME is set/i,
+      );
+      await assert.rejects(
+        setDataHome(path.join(userHome, "test-blocked"), { env: { RAPTOR_TEST: "1" }, userHome }),
+        /RAPTOR_TEST\/NODE_ENV=test/i,
+      );
+      await assert.rejects(resetDataHome({ env: { NODE_ENV: "test" }, userHome }), /RAPTOR_TEST\/NODE_ENV=test/i);
+    } finally {
+      await fsp.rm(userHome, { recursive: true, force: true });
+    }
+  });
+
+  it("resetDataHome copies a custom folder back only when the default folder is empty", async () => {
+    const userHome = await makeUserHome("reset");
+    try {
+      const defaultHome = path.join(userHome, ".raptor");
+      await fsp.mkdir(defaultHome, { recursive: true });
+      await fsp.writeFile(path.join(defaultHome, "config.json"), "from-default", "utf8");
+      const custom = path.join(userHome, "custom-data");
+      await setDataHome(custom, { env: {}, userHome });
+      await fsp.rm(defaultHome, { recursive: true, force: true });
+      await fsp.writeFile(path.join(custom, "history"), "new-entry\n", "utf8");
+
+      const sinceDefaultRemoved = await resetDataHome({ env: {}, userHome });
+      assert.equal(sinceDefaultRemoved.source, "default");
+      assert.equal(sinceDefaultRemoved.home, defaultHome);
+      assert.equal(sinceDefaultRemoved.previousHome, custom);
+      assert.equal(sinceDefaultRemoved.migrated, true);
+      assert.equal(sinceDefaultRemoved.copiedFiles, 2);
+      assert.equal(await fsp.readFile(path.join(defaultHome, "config.json"), "utf8"), "from-default");
+      assert.equal(await fsp.readFile(path.join(defaultHome, "history"), "utf8"), "new-entry\n");
+      assert.equal(existsSync(locationFilePath(userHome)), false);
+
+      // When the default folder already has data, reset leaves it alone.
+      const custom2 = path.join(userHome, "custom-2");
+      await fsp.mkdir(custom2, { recursive: true });
+      await fsp.writeFile(path.join(custom2, "config.json"), "from-custom", "utf8");
+      await setDataHome(custom2, { env: {}, userHome });
+      await fsp.writeFile(path.join(defaultHome, "local.txt"), "keep", "utf8");
+      const blocked = await resetDataHome({ env: {}, userHome });
+      assert.equal(blocked.source, "default");
+      assert.equal(blocked.migrated, false);
+      assert.equal(blocked.destinationHadData, true);
+      assert.equal(await fsp.readFile(path.join(defaultHome, "config.json"), "utf8"), "from-default");
+      assert.equal(await fsp.readFile(path.join(defaultHome, "local.txt"), "utf8"), "keep");
+    } finally {
+      await fsp.rm(userHome, { recursive: true, force: true });
+    }
+  });
+
+  it("saves and clears desktop CLI and Node paths alongside the data pointer", async () => {
+    const userHome = await makeUserHome("exe");
+    try {
+      const custom = path.join(userHome, "custom-data");
+      await setDataHome(custom, { env: {}, userHome });
+      const cliFile = path.join(userHome, "raptor-cli.js");
+      const nodeFile = path.join(userHome, "node.exe");
+      await fsp.writeFile(cliFile, "// cli\n", "utf8");
+      await fsp.writeFile(nodeFile, "node", "utf8");
+
+      const saved = await saveLocationPaths({ cliPath: cliFile, nodePath: nodeFile }, { userHome });
+      assert.deepEqual(saved, { home: custom, cliPath: cliFile, nodePath: nodeFile });
+      assert.deepEqual(readLocationSettings(userHome), { home: custom, cliPath: cliFile, nodePath: nodeFile });
+
+      const clearedCli = await saveLocationPaths({ cliPath: null }, { userHome });
+      assert.deepEqual(clearedCli, { home: custom, nodePath: nodeFile });
+      const clearedAll = await saveLocationPaths({ nodePath: "" }, { userHome });
+      assert.deepEqual(clearedAll, { home: custom });
+
+      await assert.rejects(saveLocationPaths({ cliPath: path.join(userHome, "missing.js") }, { userHome }), /not found/i);
+      await assert.rejects(saveLocationPaths({ nodePath: userHome }, { userHome }), /not a file/i);
+      await assert.rejects(saveLocationPaths({ cliPath: path.parse(path.resolve(userHome)).root }, { userHome }), /root/i);
+    } finally {
+      await fsp.rm(userHome, { recursive: true, force: true });
+    }
+  });
 });

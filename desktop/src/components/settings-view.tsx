@@ -5,6 +5,7 @@ import {
   Download,
   FolderOpen,
   FolderPlus,
+  HardDrive,
   KeyRound,
   LogIn,
   Power,
@@ -23,7 +24,7 @@ import { Button } from "@/components/ui/button";
 import { folderKey, folderName, tauri, type DaemonSessionList, type Session } from "@/bridge";
 import { cn } from "@/lib/utils";
 
-type Tab = "startup" | "accounts" | "projects" | "transfer" | "update";
+type Tab = "startup" | "accounts" | "projects" | "transfer" | "paths" | "update";
 
 type ExportBundle = {
   version: number;
@@ -72,7 +73,51 @@ type UpdateCheckResult = {
   platform: string;
   cliAsset: boolean;
   desktopAsset: boolean;
+  installers?: string[];
   error?: string;
+};
+
+type PathSettings = {
+  home: string;
+  configFile: string;
+  historyFile: string;
+  identityFile: string;
+  source: "env" | "hermetic" | "custom" | "default";
+  defaultHome: string;
+  userHome: string;
+  locationFile: string;
+  customHome: string | null;
+  savedCliPath: string | null;
+  savedNodePath: string | null;
+  overrides: { home: string | null; cli: string | null; node: string | null };
+  cliError?: string;
+  appExe: string | null;
+  appDir: string | null;
+  bundledCliPath: string | null;
+  activeCliPath: string;
+  activeCliSource: "env" | "saved" | "bundled" | "dev";
+  activeCliKind: "js" | "executable";
+  activeNodePath: string;
+  nodeSource: "env" | "saved" | "path";
+};
+
+type DataHomeChange = {
+  home: string;
+  previousHome: string;
+  source: PathSettings["source"];
+  migrated: boolean;
+  copiedFiles: number;
+  destinationHadData: boolean;
+  defaultHome: string;
+};
+
+type PathsMutationResult = {
+  status: PathSettings;
+  changed: {
+    data?: DataHomeChange;
+    cliPath?: string | null;
+    nodePath?: string | null;
+  };
 };
 
 type UpdateInstallResult = {
@@ -147,6 +192,7 @@ const TABS: { id: Tab; label: string; icon: React.ReactNode }[] = [
   { id: "startup", label: "Startup", icon: <Power className="size-3.5" /> },
   { id: "accounts", label: "Accounts", icon: <User className="size-3.5" /> },
   { id: "projects", label: "Projects", icon: <FolderOpen className="size-3.5" /> },
+  { id: "paths", label: "Paths", icon: <HardDrive className="size-3.5" /> },
   { id: "transfer", label: "Import / Export", icon: <ArrowLeftRight className="size-3.5" /> },
   { id: "update", label: "Updates", icon: <RefreshCw className="size-3.5" /> },
 ];
@@ -197,6 +243,16 @@ export function SettingsView({
   const [updateSource, setUpdateSource] = useState("");
   const [updateSourceBusy, setUpdateSourceBusy] = useState(false);
 
+  // Paths / installation state
+  const [pathsInfo, setPathsInfo] = useState<PathSettings | null>(null);
+  const [pathsLoaded, setPathsLoaded] = useState(false);
+  const [pathsLoading, setPathsLoading] = useState(false);
+  const [pathsBusy, setPathsBusy] = useState<string | null>(null);
+  const [pathsNotice, setPathsNotice] = useState<{ level: "ok" | "error" | "info"; text: string } | null>(null);
+  const [dataPathInput, setDataPathInput] = useState("");
+  const [cliPathInput, setCliPathInput] = useState("");
+  const [nodePathInput, setNodePathInput] = useState("");
+
   // Import / Export state
   const [overwriteImport, setOverwriteImport] = useState(true);
   const [importText, setImportText] = useState("");
@@ -228,6 +284,10 @@ export function SettingsView({
   useEffect(() => {
     if (tab === "update" && !updateChecked) void checkForUpdates(false);
   }, [tab, updateChecked]);
+
+  useEffect(() => {
+    if (tab === "paths" && !pathsLoaded) void loadPaths();
+  }, [tab, pathsLoaded]);
 
   // Accounts are checked only when the person asks (Check all or a row's check button).
 
@@ -527,6 +587,175 @@ export function SettingsView({
       setUpdateNotice({ level: "error", text: err instanceof Error ? err.message : String(err) });
     }
   };
+
+  const applyPathStatus = (status: PathSettings): void => {
+    setPathsInfo(status);
+    setDataPathInput(status.home);
+    setCliPathInput(status.savedCliPath ?? "");
+    setNodePathInput(status.savedNodePath ?? "");
+  };
+
+  async function loadPaths(): Promise<void> {
+    setPathsLoading(true);
+    setPathsNotice(null);
+    try {
+      const raw = await tauri().core.invoke<string>("paths_status");
+      applyPathStatus(JSON.parse(raw) as PathSettings);
+    } catch (err) {
+      setPathsNotice({ level: "error", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setPathsLoaded(true);
+      setPathsLoading(false);
+    }
+  }
+
+  const describeDataChange = (data: DataHomeChange | undefined): string => {
+    if (data === undefined) return "Data folder updated.";
+    if (data.home === data.previousHome) return `Data folder is already ${data.home}.`;
+    const moved = data.migrated
+      ? ` Copied ${data.copiedFiles} ${data.copiedFiles === 1 ? "file" : "files"}.`
+      : data.destinationHadData
+        ? " The destination already had data, so its files were kept and nothing was overwritten."
+        : " The previous folder had no files to copy.";
+    return `Data folder changed to ${data.home}.${moved} Restart running sessions and the background daemon to use it.`;
+  };
+
+  const saveDataPath = async (): Promise<void> => {
+    const target = dataPathInput.trim();
+    if (!target) {
+      setPathsNotice({ level: "error", text: "Enter a data folder path." });
+      return;
+    }
+    setPathsBusy("data");
+    setPathsNotice(null);
+    try {
+      const raw = await tauri().core.invoke<string>("paths_set_data", { path: target });
+      const result = JSON.parse(raw) as PathsMutationResult;
+      applyPathStatus(result.status);
+      setPathsNotice({ level: "ok", text: describeDataChange(result.changed.data) });
+    } catch (err) {
+      setPathsNotice({ level: "error", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setPathsBusy(null);
+    }
+  };
+
+  const resetDataPath = async (): Promise<void> => {
+    setPathsBusy("data");
+    setPathsNotice(null);
+    try {
+      const raw = await tauri().core.invoke<string>("paths_reset_data");
+      const result = JSON.parse(raw) as PathsMutationResult;
+      applyPathStatus(result.status);
+      setPathsNotice({ level: "ok", text: describeDataChange(result.changed.data) });
+    } catch (err) {
+      setPathsNotice({ level: "error", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setPathsBusy(null);
+    }
+  };
+
+  const pickDataFolder = async (): Promise<void> => {
+    try {
+      const dir = await tauri().dialog.open({
+        directory: true,
+        multiple: false,
+        title: "Choose raptor data folder",
+        ...(pathsInfo?.home ? { defaultPath: pathsInfo.home } : {}),
+      });
+      if (typeof dir === "string" && dir) {
+        setDataPathInput(dir);
+        setPathsNotice(null);
+      }
+    } catch (err) {
+      setPathsNotice({ level: "error", text: err instanceof Error ? err.message : String(err) });
+    }
+  };
+
+  const saveExecutablePath = async (kind: "cli" | "node"): Promise<void> => {
+    const target = (kind === "cli" ? cliPathInput : nodePathInput).trim();
+    if (!target) {
+      setPathsNotice({ level: "error", text: kind === "cli" ? "Enter a CLI path." : "Enter a Node executable path." });
+      return;
+    }
+    setPathsBusy(kind);
+    setPathsNotice(null);
+    try {
+      const raw = await tauri().core.invoke<string>(
+        kind === "cli" ? "paths_set_cli" : "paths_set_node",
+        { path: target },
+      );
+      applyPathStatus(JSON.parse(raw) as PathSettings);
+      setPathsNotice({
+        level: "ok",
+        text: kind === "cli" ? "CLI path saved. New sessions will use it." : "Node path saved. New sessions will use it.",
+      });
+    } catch (err) {
+      setPathsNotice({ level: "error", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setPathsBusy(null);
+    }
+  };
+
+  const resetExecutablePath = async (kind: "cli" | "node"): Promise<void> => {
+    setPathsBusy(kind);
+    setPathsNotice(null);
+    try {
+      const raw = await tauri().core.invoke<string>(
+        kind === "cli" ? "paths_reset_cli" : "paths_reset_node",
+      );
+      applyPathStatus(JSON.parse(raw) as PathSettings);
+      setPathsNotice({
+        level: "ok",
+        text: kind === "cli" ? "CLI path reset; using the bundled or development CLI." : "Node path reset; using node from PATH.",
+      });
+    } catch (err) {
+      setPathsNotice({ level: "error", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setPathsBusy(null);
+    }
+  };
+
+  const pickExecutable = async (kind: "cli" | "node"): Promise<void> => {
+    try {
+      const current = kind === "cli" ? pathsInfo?.activeCliPath : pathsInfo?.activeNodePath;
+      const picked = await tauri().dialog.open({
+        directory: false,
+        multiple: false,
+        title: kind === "cli" ? "Choose raptor CLI script or executable" : "Choose Node executable",
+        ...(current && current !== "node" ? { defaultPath: current } : {}),
+        filters:
+          kind === "cli"
+            ? [{ name: "CLI script or executable", extensions: ["js", "mjs", "cjs", "exe", "cmd", "bat", "ps1"] }]
+            : [{ name: "Node executable", extensions: ["exe", "cmd", "bat"] }],
+      });
+      if (typeof picked === "string" && picked) {
+        if (kind === "cli") setCliPathInput(picked);
+        else setNodePathInput(picked);
+        setPathsNotice(null);
+      }
+    } catch (err) {
+      setPathsNotice({ level: "error", text: err instanceof Error ? err.message : String(err) });
+    }
+  };
+
+  const pathsBusyAny = pathsLoading || pathsBusy !== null;
+  const sourceLabel = (source: string): string =>
+    source === "custom"
+      ? "custom"
+      : source === "env"
+        ? "environment variable"
+        : source === "hermetic"
+          ? "test sandbox"
+          : source === "saved"
+            ? "saved"
+            : source === "bundled"
+              ? "bundled"
+              : source === "dev"
+                ? "development build"
+                : source === "path"
+                  ? "PATH"
+                  : "default";
 
   const daemonSessions = daemonList?.sessions ?? [];
 
@@ -910,6 +1139,246 @@ export function SettingsView({
         </div>
       )}
 
+      {tab === "paths" && (
+        <div className="flex flex-col gap-3">
+          {pathsInfo === null ? (
+            <div className="bg-card text-muted-foreground flex items-center justify-between gap-3 rounded-lg border px-4 py-3 text-xs">
+              <span>{pathsLoading ? "Loading path settings." : "Path settings are unavailable."}</span>
+              {!pathsLoading && (
+                <Button variant="outline" size="sm" onClick={() => void loadPaths()}>
+                  <RefreshCw className="size-3.5" />
+                  Retry
+                </Button>
+              )}
+            </div>
+          ) : (
+            <>
+              <div className="bg-card flex flex-col gap-3 rounded-lg border p-4">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <div className="flex items-center gap-2 text-sm font-medium">
+                      Data folder
+                      <Badge variant="secondary" className="text-[10px]">
+                        {sourceLabel(pathsInfo.source)}
+                      </Badge>
+                    </div>
+                    <div className="text-muted-foreground text-xs">
+                      Accounts, sessions, history and cached config live here. Changing it copies existing files when the new folder is empty and never overwrites files already in the destination.
+                    </div>
+                  </div>
+                  <Button variant="outline" size="sm" disabled={pathsBusyAny} onClick={() => void loadPaths()}>
+                    <RefreshCw className={cn("size-3.5", pathsLoading && "animate-spin")} />
+                    Refresh
+                  </Button>
+                </div>
+                <div className="bg-muted/40 min-w-0 rounded-md border px-2.5 py-2 font-mono text-[11px] break-all">
+                  {pathsInfo.home}
+                </div>
+                {pathsInfo.overrides.home !== null && (
+                  <p className="text-muted-foreground text-[11px]">
+                    <code>RAPTOR_HOME</code> is set to <span className="font-mono">{pathsInfo.overrides.home}</span>, so the saved
+                    data folder is not used until it is unset.
+                  </p>
+                )}
+                {pathsInfo.source === "hermetic" && (
+                  <p className="text-muted-foreground text-[11px]">
+                    Test mode is active (<code>RAPTOR_TEST</code> or <code>NODE_ENV=test</code>), so a temporary data folder is
+                    used and saved folder changes are disabled.
+                  </p>
+                )}
+                <div className="flex flex-wrap gap-2">
+                  <input
+                    value={dataPathInput}
+                    onChange={(e) => {
+                      setDataPathInput(e.target.value);
+                      setPathsNotice(null);
+                    }}
+                    placeholder="Custom data folder"
+                    aria-label="Data folder path"
+                    className="bg-background border-input focus-visible:border-ring focus-visible:ring-ring/50 min-w-48 flex-1 rounded-md border px-2.5 py-1.5 font-mono text-xs outline-none focus-visible:ring-2"
+                  />
+                  <Button variant="outline" size="sm" disabled={pathsBusyAny} onClick={() => void pickDataFolder()}>
+                    <FolderOpen className="size-3.5" />
+                    Browse
+                  </Button>
+                  <Button size="sm" disabled={pathsBusyAny} onClick={() => void saveDataPath()}>
+                    {pathsBusy === "data" ? "Saving." : "Save folder"}
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={pathsBusyAny || pathsInfo.source !== "custom"}
+                    onClick={() => void resetDataPath()}
+                  >
+                    <RotateCcw className="size-3.5" />
+                    Reset
+                  </Button>
+                </div>
+                <div className="text-muted-foreground flex flex-col gap-1 text-[11px]">
+                  <span>
+                    Default: <span className="font-mono break-all">{pathsInfo.defaultHome}</span>
+                  </span>
+                  <span>
+                    Bootstrap file: <span className="font-mono break-all">{pathsInfo.locationFile}</span>
+                  </span>
+                  <span>Restart running sessions and the background daemon after moving the data folder.</span>
+                </div>
+              </div>
+
+              <div className="bg-card flex flex-col gap-3 rounded-lg border p-4">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2 text-sm font-medium">
+                    CLI executable
+                    <Badge variant="secondary" className="text-[10px]">
+                      {sourceLabel(pathsInfo.activeCliSource)}
+                    </Badge>
+                    <Badge variant="outline" className="text-[10px]">
+                      {pathsInfo.activeCliKind === "js" ? "JavaScript (uses Node)" : "native executable"}
+                    </Badge>
+                  </div>
+                  <div className="text-muted-foreground text-xs">
+                    The desktop app runs this CLI for sessions and background helpers. A JavaScript CLI runs through the Node executable below; a native executable runs directly.
+                  </div>
+                </div>
+                <div className="bg-muted/40 min-w-0 rounded-md border px-2.5 py-2 font-mono text-[11px] break-all">
+                  {pathsInfo.activeCliPath}
+                </div>
+                {pathsInfo.overrides.cli !== null && (
+                  <p className="text-muted-foreground text-[11px]">
+                    <code>RAPTOR_CLI</code> is set to <span className="font-mono">{pathsInfo.overrides.cli}</span>, so the saved CLI
+                    path is not used until it is unset.
+                  </p>
+                )}
+                {pathsInfo.cliError && (
+                  <p className="text-muted-foreground text-[11px]">CLI status fallback: {pathsInfo.cliError}</p>
+                )}
+                <div className="flex flex-wrap gap-2">
+                  <input
+                    value={cliPathInput}
+                    onChange={(e) => {
+                      setCliPathInput(e.target.value);
+                      setPathsNotice(null);
+                    }}
+                    placeholder="Bundled CLI or path to raptor-cli.js / raptor.exe"
+                    aria-label="CLI script or executable path"
+                    className="bg-background border-input focus-visible:border-ring focus-visible:ring-ring/50 min-w-48 flex-1 rounded-md border px-2.5 py-1.5 font-mono text-xs outline-none focus-visible:ring-2"
+                  />
+                  <Button variant="outline" size="sm" disabled={pathsBusyAny} onClick={() => void pickExecutable("cli")}>
+                    <FolderOpen className="size-3.5" />
+                    Browse
+                  </Button>
+                  <Button
+                    size="sm"
+                    disabled={pathsBusyAny || cliPathInput.trim().length === 0}
+                    onClick={() => void saveExecutablePath("cli")}
+                  >
+                    {pathsBusy === "cli" ? "Saving." : "Save CLI path"}
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={pathsBusyAny || pathsInfo.savedCliPath === null}
+                    onClick={() => void resetExecutablePath("cli")}
+                  >
+                    <RotateCcw className="size-3.5" />
+                    Reset
+                  </Button>
+                </div>
+                <div className="text-muted-foreground text-[11px]">
+                  {pathsInfo.bundledCliPath ? (
+                    <>
+                      Bundled CLI: <span className="font-mono break-all">{pathsInfo.bundledCliPath}</span>
+                    </>
+                  ) : (
+                    "No bundled CLI found; the development build is used."
+                  )}
+                </div>
+              </div>
+
+              <div className="bg-card flex flex-col gap-3 rounded-lg border p-4">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2 text-sm font-medium">
+                    Node executable
+                    <Badge variant="secondary" className="text-[10px]">
+                      {sourceLabel(pathsInfo.nodeSource)}
+                    </Badge>
+                  </div>
+                  <div className="text-muted-foreground text-xs">
+                    Node.js is needed when the active CLI is a JavaScript file. Choose a custom <code>node.exe</code> if Node is not on PATH or you want a specific version.
+                  </div>
+                </div>
+                <div className="bg-muted/40 min-w-0 rounded-md border px-2.5 py-2 font-mono text-[11px] break-all">
+                  {pathsInfo.activeNodePath}
+                </div>
+                {pathsInfo.overrides.node !== null && (
+                  <p className="text-muted-foreground text-[11px]">
+                    <code>RAPTOR_NODE</code> is set to <span className="font-mono">{pathsInfo.overrides.node}</span>, so the saved Node
+                    path is not used until it is unset.
+                  </p>
+                )}
+                <div className="flex flex-wrap gap-2">
+                  <input
+                    value={nodePathInput}
+                    onChange={(e) => {
+                      setNodePathInput(e.target.value);
+                      setPathsNotice(null);
+                    }}
+                    placeholder="Path to node.exe (default: node from PATH)"
+                    aria-label="Node executable path"
+                    className="bg-background border-input focus-visible:border-ring focus-visible:ring-ring/50 min-w-48 flex-1 rounded-md border px-2.5 py-1.5 font-mono text-xs outline-none focus-visible:ring-2"
+                  />
+                  <Button variant="outline" size="sm" disabled={pathsBusyAny} onClick={() => void pickExecutable("node")}>
+                    <FolderOpen className="size-3.5" />
+                    Browse
+                  </Button>
+                  <Button
+                    size="sm"
+                    disabled={pathsBusyAny || nodePathInput.trim().length === 0}
+                    onClick={() => void saveExecutablePath("node")}
+                  >
+                    {pathsBusy === "node" ? "Saving." : "Save Node path"}
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={pathsBusyAny || pathsInfo.savedNodePath === null}
+                    onClick={() => void resetExecutablePath("node")}
+                  >
+                    <RotateCcw className="size-3.5" />
+                    Reset
+                  </Button>
+                </div>
+              </div>
+
+              <div className="bg-card flex flex-col gap-1.5 rounded-lg border p-4 text-[11px]">
+                <div className="text-sm font-medium">Installation</div>
+                <div className="text-muted-foreground">
+                  App executable: <span className="font-mono break-all">{pathsInfo.appExe ?? "(unknown)"}</span>
+                </div>
+                <div className="text-muted-foreground">
+                  App folder: <span className="font-mono break-all">{pathsInfo.appDir ?? "(unknown)"}</span>
+                </div>
+                <div className="text-muted-foreground">
+                  Config file: <span className="font-mono break-all">{pathsInfo.configFile}</span>
+                </div>
+                <div className="text-muted-foreground">
+                  History file: <span className="font-mono break-all">{pathsInfo.historyFile}</span>
+                </div>
+                <p className="text-muted-foreground mt-1">
+                  The MSI and NSIS installers let you choose where the app is installed. App files and your data folder are kept
+                  separate, so updating or reinstalling the app does not move your accounts or sessions.
+                </p>
+              </div>
+            </>
+          )}
+          {pathsNotice && (
+            <p className={cn("text-xs", pathsNotice.level === "error" ? "text-destructive" : "text-muted-foreground")}>
+              {pathsNotice.text}
+            </p>
+          )}
+        </div>
+      )}
+
       {tab === "transfer" && (
         <div className="flex flex-col gap-4">
           <div className="bg-card flex flex-col gap-3 rounded-lg border p-4">
@@ -1011,6 +1480,11 @@ export function SettingsView({
                 {updateInfo?.publishedAt && updateInfo.updateAvailable && (
                   <div className="text-muted-foreground mt-0.5 text-[11px]">
                     Published {new Date(updateInfo.publishedAt).toLocaleString()}
+                  </div>
+                )}
+                {updateInfo?.updateAvailable && updateInfo.installers && updateInfo.installers.length > 0 && (
+                  <div className="text-muted-foreground mt-0.5 text-[11px]">
+                    Installers in this release: {updateInfo.installers.map((name) => name.toUpperCase()).join(", ")}
                   </div>
                 )}
               </div>

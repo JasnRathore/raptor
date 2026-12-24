@@ -39,6 +39,8 @@ export interface UpdateManifest {
   cli: UpdateAsset | null;
   /** Asset for this platform, already selected from the manifest's desktop map. */
   desktop: UpdateAsset | null;
+  /** Optional installer assets for this platform (for example `msi` and `nsis`). */
+  installers: Record<string, UpdateAsset>;
 }
 
 export interface UpdateCheckResult {
@@ -53,6 +55,8 @@ export interface UpdateCheckResult {
   platform: NodeJS.Platform;
   cliAsset: boolean;
   desktopAsset: boolean;
+  /** Names of installer assets listed for this platform, e.g. `["msi", "nsis"]`. */
+  installers: string[];
   error?: string;
 }
 
@@ -125,6 +129,8 @@ const DESKTOP_KEYS: Record<string, string[]> = {
   linux: ["linux"],
 };
 
+const PLATFORM_CONTAINER_KEYS = new Set(Object.values(DESKTOP_KEYS).flat());
+
 function parseDesktopAsset(raw: unknown, baseUrl: string, platform: NodeJS.Platform): UpdateAsset | null {
   if (raw === null || raw === undefined) return null;
   if (typeof raw === "string") return parseAsset(raw, baseUrl);
@@ -135,6 +141,30 @@ function parseDesktopAsset(raw: unknown, baseUrl: string, platform: NodeJS.Platf
     if (Object.hasOwn(obj, key)) return parseAsset(obj[key], baseUrl);
   }
   return null;
+}
+
+function parseInstallerAssets(raw: unknown, baseUrl: string, platform: NodeJS.Platform): Record<string, UpdateAsset> {
+  const out: Record<string, UpdateAsset> = {};
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return out;
+  const obj = raw as Record<string, unknown>;
+  const isPlatformMap = Object.keys(obj).some((key) => PLATFORM_CONTAINER_KEYS.has(key.toLowerCase()));
+  let entries: Record<string, unknown> = obj;
+  if (isPlatformMap) {
+    const selected = (DESKTOP_KEYS[platform] ?? [platform])
+      .map((key) => obj[key])
+      .find((value): value is Record<string, unknown> =>
+        value !== null && typeof value === "object" && !Array.isArray(value),
+      );
+    if (selected === undefined) return out;
+    entries = selected;
+  }
+  for (const [rawName, value] of Object.entries(entries)) {
+    const name = rawName.trim().toLowerCase();
+    if (name.length === 0 || name === "url") continue;
+    const asset = parseAsset(value, baseUrl);
+    if (asset !== null) out[name] = asset;
+  }
+  return out;
 }
 
 export function parseUpdateManifest(
@@ -155,8 +185,9 @@ export function parseUpdateManifest(
     typeof obj["publishedAt"] === "string" && obj["publishedAt"].trim().length > 0 ? obj["publishedAt"].trim() : null;
   const cli = parseAsset(obj["cli"], manifestUrl);
   const desktop = parseDesktopAsset(obj["desktop"], manifestUrl, platform);
+  const installers = parseInstallerAssets(obj["installers"], manifestUrl, platform);
   return {
-    manifest: { version, notes, publishedAt, cli, desktop },
+    manifest: { version, notes, publishedAt, cli, desktop, installers },
   };
 }
 
@@ -230,6 +261,7 @@ export async function loadUpdate(opts: UpdateCheckOptions): Promise<LoadedUpdate
     platform,
     cliAsset: false,
     desktopAsset: false,
+    installers: [],
   };
   if (source.url === null) return { result: base, manifest: null };
   if (isHermeticTest(env) && !isLoopbackUrl(source.url)) {
@@ -271,6 +303,7 @@ export async function loadUpdate(opts: UpdateCheckOptions): Promise<LoadedUpdate
       publishedAt: manifest.publishedAt,
       cliAsset: manifest.cli !== null,
       desktopAsset: manifest.desktop !== null,
+      installers: Object.keys(manifest.installers),
     },
     manifest,
   };

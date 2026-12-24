@@ -43,12 +43,21 @@ if (macos !== null) desktop.macos = macos;
 const linux = asset("raptor-linux-x64");
 if (linux !== null) desktop.linux = linux;
 
+const installers = {};
+const windowsInstallers = {};
+const msi = asset("raptor-windows-x64.msi");
+if (msi !== null) windowsInstallers.msi = msi;
+const nsis = asset("raptor-windows-x64-setup.exe");
+if (nsis !== null) windowsInstallers.nsis = nsis;
+if (Object.keys(windowsInstallers).length > 0) installers.windows = windowsInstallers;
+
 const manifest = {
   version,
   notes: (process.env.RELEASE_NOTES ?? `raptor ${version}`).trim(),
   publishedAt: new Date().toISOString(),
   cli,
   ...(Object.keys(desktop).length > 0 ? { desktop } : {}),
+  ...(Object.keys(installers).length > 0 ? { installers } : {}),
 };
 const outFile = path.resolve(outArg);
 writeFileSync(outFile, JSON.stringify(manifest, null, 2) + "\n", "utf8");

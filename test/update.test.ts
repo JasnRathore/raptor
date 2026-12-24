@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { promises as fsp } from "node:fs";
 import http from "node:http";
@@ -121,6 +122,13 @@ describe("update manifests and checks", () => {
           macos: { url: "assets/raptor.dmg" },
           linux: "assets/raptor.AppImage",
         },
+        installers: {
+          windows: {
+            msi: { url: "assets/raptor.msi", sha256: "B".repeat(64), size: 456 },
+            nsis: "assets/raptor-setup.exe",
+          },
+          linux: { appimage: "assets/raptor.AppImage" },
+        },
       },
       "https://example.com/releases/latest.json",
       "win32",
@@ -132,6 +140,20 @@ describe("update manifests and checks", () => {
     assert.equal(parsed.manifest?.cli?.sha256, "a".repeat(64));
     assert.equal(parsed.manifest?.desktop?.url, "https://example.com/releases/assets/raptor.exe");
     assert.equal(parsed.manifest?.desktop?.size, 123);
+    assert.deepEqual(Object.keys(parsed.manifest?.installers ?? {}).sort(), ["msi", "nsis"]);
+    assert.equal(parsed.manifest?.installers.msi?.url, "https://example.com/releases/assets/raptor.msi");
+    assert.equal(parsed.manifest?.installers.msi?.sha256, "b".repeat(64));
+    assert.equal(parsed.manifest?.installers.msi?.size, 456);
+    assert.equal(parsed.manifest?.installers.nsis?.url, "https://example.com/releases/assets/raptor-setup.exe");
+    assert.equal(
+      parseUpdateManifest(
+        { version: "1.0.0", installers: { windows: { msi: "raptor.msi" } } },
+        "https://example.com/latest.json",
+        "linux",
+      ).manifest?.installers.msi,
+      undefined,
+      "Windows installers are not selected on Linux",
+    );
     assert.equal(
       parseUpdateManifest({ version: "1.0.0", desktop: { linux: "linux.bin" } }, "https://example.com/latest.json", "linux")
         .manifest?.desktop?.url,
@@ -141,6 +163,60 @@ describe("update manifests and checks", () => {
     assert.match(parseUpdateManifest([], "https://example.com/latest.json").error ?? "", /object/i);
   });
 
+  it("generates a release manifest that includes MSI and NSIS installers", async () => {
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "raptor-manifest-test-"));
+    try {
+      const assets = path.join(root, "assets");
+      await fsp.mkdir(assets);
+      const files: Record<string, Buffer> = {
+        "raptor-cli.js": Buffer.from("// cli\n"),
+        "raptor-windows-x64.exe": Buffer.from("exe-bytes"),
+        "raptor-windows-x64.msi": Buffer.from("msi-bytes"),
+        "raptor-windows-x64-setup.exe": Buffer.from("nsis-bytes"),
+      };
+      for (const [name, bytes] of Object.entries(files)) await fsp.writeFile(path.join(assets, name), bytes);
+      const outFile = path.join(root, "latest.json");
+      execFileSync(
+        process.execPath,
+        [
+          path.resolve("scripts/release-manifest.mjs"),
+          "v0.3.0",
+          "https://github.com/JasnRathore/raptor/releases/download/v0.3.0",
+          assets,
+          outFile,
+        ],
+        { env: { ...process.env, RELEASE_NOTES: "Installer release" }, stdio: "pipe" },
+      );
+      const manifest = JSON.parse(await fsp.readFile(outFile, "utf8")) as {
+        version: string;
+        notes: string;
+        cli: { url: string; sha256: string; size: number; filename: string };
+        desktop: { windows: { url: string; filename: string; size: number } };
+        installers: {
+          windows: {
+            msi: { url: string; filename: string; sha256: string; size: number };
+            nsis: { url: string; filename: string; sha256: string; size: number };
+          };
+        };
+      };
+      assert.equal(manifest.version, "0.3.0");
+      assert.equal(manifest.notes, "Installer release");
+      assert.equal(manifest.desktop.windows.url.endsWith("/raptor-windows-x64.exe"), true);
+      assert.equal(manifest.installers.windows.msi.filename, "raptor-windows-x64.msi");
+      assert.equal(manifest.installers.windows.msi.size, files["raptor-windows-x64.msi"]!.length);
+      assert.equal(manifest.installers.windows.msi.sha256, sha256(files["raptor-windows-x64.msi"]!));
+      assert.equal(manifest.installers.windows.msi.url.endsWith("/raptor-windows-x64.msi"), true);
+      assert.equal(manifest.installers.windows.nsis.filename, "raptor-windows-x64-setup.exe");
+      assert.equal(
+        manifest.installers.windows.nsis.url.endsWith("/raptor-windows-x64-setup.exe"),
+        true,
+      );
+      assert.equal(manifest.installers.windows.nsis.sha256, sha256(files["raptor-windows-x64-setup.exe"]!));
+    } finally {
+      await fsp.rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("checks a manifest and reports update availability and platform assets", async () => {
     const manifest = JSON.stringify({
       version: "0.2.0",
@@ -148,6 +224,7 @@ describe("update manifests and checks", () => {
       publishedAt: "2026-12-24T00:00:00Z",
       cli: { url: "cli.js" },
       desktop: { win32: { url: "raptor.exe" }, darwin: { url: "raptor.dmg" } },
+      installers: { windows: { msi: "raptor.msi", nsis: "raptor-setup.exe" } },
     });
     const server = await startServer({ "/latest.json": { body: manifest }, "/cli.js": { body: "cli" }, "/raptor.exe": { body: "exe" } });
     try {
@@ -160,6 +237,7 @@ describe("update manifests and checks", () => {
       assert.equal(result.notes, "New things");
       assert.equal(result.cliAsset, true);
       assert.equal(result.desktopAsset, true);
+      assert.deepEqual(result.installers, ["msi", "nsis"]);
       assert.equal(result.error, undefined);
       const linux = await checkForUpdate({ currentVersion: "0.1.0", paths, env: {}, platform: "linux" });
       assert.equal(linux.desktopAsset, false, "no Linux desktop asset in this manifest");

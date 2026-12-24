@@ -1,6 +1,6 @@
 {
   "name": "raptor-cli",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "A Code Mode coding agent CLI for Claude via your own claude.ai account: one `exec` tool, typed TypeScript tools, local workspace.",
   "repository": {
     "type": "git",

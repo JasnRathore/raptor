@@ -120,6 +120,7 @@ import {
   type WebConversationRef,
 } from "./sessions.js";
 import { runDoctorCommand } from "./doctor.js";
+import { runPathsCommand } from "./paths.js";
 import { runUpdateCommand } from "./update.js";
 
 const require = createRequire(import.meta.url);
@@ -3753,6 +3754,40 @@ async function main(argv: string[]): Promise<void> {
         if (code !== 0) process.exitCode = code;
       },
     );
+
+  program
+    .command("paths")
+    .description("show or customize the data folder and desktop CLI/Node executable paths")
+    .option("--json", "print the result as JSON", false)
+    .option("--set-data <path>", "save a custom data folder (copies existing data when the new folder is empty)")
+    .option("--reset-data", "move the data folder back to the default location", false)
+    .option("--set-cli <path>", "save the CLI script or executable used by the desktop app")
+    .option("--reset-cli", "clear the saved desktop CLI path", false)
+    .option("--set-node <path>", "save the Node executable used by the desktop app to run a JavaScript CLI")
+    .option("--reset-node", "clear the saved desktop Node path", false)
+    .action(async (options: {
+      json?: boolean;
+      setData?: string;
+      resetData?: boolean;
+      setCli?: string;
+      resetCli?: boolean;
+      setNode?: string;
+      resetNode?: boolean;
+    }) => {
+      const code = await runPathsCommand(
+        {
+          ...(options.json === true ? { json: true } : {}),
+          ...(options.setData !== undefined ? { setData: options.setData } : {}),
+          ...(options.resetData === true ? { resetData: true } : {}),
+          ...(options.setCli !== undefined ? { setCli: options.setCli } : {}),
+          ...(options.resetCli === true ? { resetCli: true } : {}),
+          ...(options.setNode !== undefined ? { setNode: options.setNode } : {}),
+          ...(options.resetNode === true ? { resetNode: true } : {}),
+        },
+        { env: process.env, userHome: os.homedir() },
+      );
+      if (code !== 0) process.exitCode = code;
+    });
 
   await program.parseAsync(argv);
 }

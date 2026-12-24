@@ -81,22 +81,39 @@ jobs:
         run: npm ci
       - name: Install desktop dependencies
         run: npm --prefix desktop ci
-      - name: Build desktop app
+      - name: Bundle CLI for desktop resources
+        env:
+          RAPTOR_VERSION: ${{ github.ref_name }}
+          RAPTOR_BUNDLE_OUT: dist-release/raptor-cli.js
+        run: node scripts/bundle-cli.mjs
+      - name: Build desktop app and Windows installers
         working-directory: desktop
-        run: npx tauri build --no-bundle
-      - name: Stage Windows executable
+        run: npx tauri build
+      - name: Stage Windows executable and installers
         shell: pwsh
         run: |
           $bin = Get-ChildItem -Path "desktop/src-tauri/target/release" -Filter "*.exe" |
             Where-Object { $_.Name -in @("raptor.exe", "raptor-desktop.exe") } |
             Select-Object -First 1
           if (-not $bin) { throw "Desktop executable was not produced." }
+          $msi = Get-ChildItem -Path "desktop/src-tauri/target/release/bundle/msi" -Filter "*.msi" -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+          if (-not $msi) { throw "MSI installer was not produced." }
+          $nsis = Get-ChildItem -Path "desktop/src-tauri/target/release/bundle/nsis" -Filter "*-setup.exe" -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+          if (-not $nsis) { throw "NSIS installer was not produced." }
           New-Item -ItemType Directory -Path "release-assets" -Force | Out-Null
           Copy-Item $bin.FullName "release-assets/raptor-windows-x64.exe"
+          Copy-Item $msi.FullName "release-assets/raptor-windows-x64.msi"
+          Copy-Item $nsis.FullName "release-assets/raptor-windows-x64-setup.exe"
+          Get-ChildItem release-assets | Select-Object Name, Length
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-windows
-          path: release-assets/raptor-windows-x64.exe
+          path: |
+            release-assets/raptor-windows-x64.exe
+            release-assets/raptor-windows-x64.msi
+            release-assets/raptor-windows-x64-setup.exe
 
   release:
     needs: [test, build-cli, build-desktop-windows]
@@ -133,11 +150,15 @@ jobs:
             gh release upload "${GITHUB_REF_NAME}" \
               release-assets/raptor-cli.js \
               release-assets/raptor-windows-x64.exe \
+              release-assets/raptor-windows-x64.msi \
+              release-assets/raptor-windows-x64-setup.exe \
               release-assets/latest.json --clobber
           else
             gh release create "${GITHUB_REF_NAME}" \
               release-assets/raptor-cli.js \
               release-assets/raptor-windows-x64.exe \
+              release-assets/raptor-windows-x64.msi \
+              release-assets/raptor-windows-x64-setup.exe \
               release-assets/latest.json \
               --title "raptor ${GITHUB_REF_NAME}" \
               --notes-file release-notes.txt \

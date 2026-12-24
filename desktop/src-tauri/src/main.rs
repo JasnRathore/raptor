@@ -5,10 +5,11 @@
 //! Also maintains a system tray icon showing live daemon session status.
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
@@ -173,18 +174,328 @@ fn cancel_sign_in(app: AppHandle) {
     }
 }
 
-fn cli_path() -> String {
-    std::env::var("RAPTOR_CLI")
-        .unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../../dist/cli.js").into())
+const LOCATION_FILE_NAME: &str = ".raptor-location.json";
+
+fn home_dir(app: &AppHandle) -> PathBuf {
+    app.path()
+        .home_dir()
+        .ok()
+        .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
-fn run_cli_args(args: &[String]) -> Result<String, String> {
-    let mut command = Command::new("node");
-    command.arg(cli_path()).args(args);
+fn location_file(app: &AppHandle) -> PathBuf {
+    home_dir(app).join(LOCATION_FILE_NAME)
+}
+
+fn env_value(names: &[&str]) -> Option<String> {
+    for name in names {
+        if let Ok(value) = std::env::var(name) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn read_location_map(app: &AppHandle) -> serde_json::Map<String, serde_json::Value> {
+    let raw = match std::fs::read_to_string(location_file(app)) {
+        Ok(text) => text,
+        Err(_) => return serde_json::Map::new(),
+    };
+    match serde_json::from_str::<serde_json::Value>(&raw) {
+        Ok(serde_json::Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    }
+}
+
+fn location_string(map: &serde_json::Map<String, serde_json::Value>, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Some(value) = map.get(*key).and_then(|v| v.as_str()) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn is_filesystem_root(path: &Path) -> bool {
+    match (path.parent(), path.file_name()) {
+        (None, _) => true,
+        (Some(parent), _) if parent == path => true,
+        _ => false,
+    }
+}
+
+fn expand_home_prefix(raw: &str, home: &Path) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        return home.to_path_buf();
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+        return home.join(rest);
+    }
+    PathBuf::from(trimmed)
+}
+
+fn saved_absolute_path(raw: &str, home: &Path) -> PathBuf {
+    let path = expand_home_prefix(raw, home);
+    if path.is_absolute() {
+        path
+    } else {
+        home.join(path)
+    }
+}
+
+fn env_absolute_path(raw: &str, home: &Path) -> PathBuf {
+    let path = expand_home_prefix(raw, home);
+    if path.is_absolute() {
+        path
+    } else {
+        std::path::absolute(&path).unwrap_or(path)
+    }
+}
+
+fn write_location_map(app: &AppHandle, map: &serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
+    let file = location_file(app);
+    if map.is_empty() {
+        match std::fs::remove_file(&file) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(format!("Could not update {}: {err}", file.display())),
+        }
+    }
+    if let Some(parent) = file.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
+    }
+    let mut body = serde_json::to_string_pretty(&serde_json::Value::Object(map.clone()))
+        .map_err(|e| format!("Could not encode path settings: {e}"))?;
+    body.push('\n');
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let temp = file.with_file_name(format!(
+        ".raptor-location.{}.{}.tmp",
+        std::process::id(),
+        nanos
+    ));
+    if let Err(err) = std::fs::write(&temp, body.as_bytes()) {
+        return Err(format!("Could not save path settings: {err}"));
+    }
+    if std::fs::rename(&temp, &file).is_err() {
+        let fallback = std::fs::write(&file, body.as_bytes());
+        let _ = std::fs::remove_file(&temp);
+        fallback.map_err(|e| format!("Could not save path settings: {e}"))?;
+    }
+    Ok(())
+}
+
+fn normalize_existing_file(raw: &str, home: &Path, label: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("The {label} is empty."));
+    }
+    if trimmed.contains('\0') {
+        return Err(format!("The {label} is not valid."));
+    }
+    let expanded = expand_home_prefix(trimmed, home);
+    let absolute = std::path::absolute(&expanded).unwrap_or(expanded);
+    if is_filesystem_root(&absolute) {
+        return Err(format!("The {label} cannot be the root of the drive or filesystem."));
+    }
+    let meta = std::fs::metadata(&absolute).map_err(|_| {
+        format!("The {label} was not found: {}", absolute.display())
+    })?;
+    if !meta.is_file() {
+        return Err(format!("The {label} is not a file: {}", absolute.display()));
+    }
+    Ok(absolute)
+}
+
+fn save_location_field(
+    app: &AppHandle,
+    field: &str,
+    aliases: &[&str],
+    raw: Option<String>,
+    label: &str,
+) -> Result<(), String> {
+    let home = home_dir(app);
+    let mut map = read_location_map(app);
+    match raw {
+        Some(value) if !value.trim().is_empty() => {
+            let path = normalize_existing_file(&value, &home, label)?;
+            map.insert(
+                field.to_string(),
+                serde_json::Value::String(path.display().to_string()),
+            );
+            for alias in aliases {
+                map.remove(*alias);
+            }
+        }
+        _ => {
+            map.remove(field);
+            for alias in aliases {
+                map.remove(*alias);
+            }
+        }
+    }
+    write_location_map(app, &map)
+}
+
+#[derive(Clone, Default)]
+struct SavedPaths {
+    home: Option<PathBuf>,
+    cli: Option<PathBuf>,
+    node: Option<PathBuf>,
+}
+
+fn read_saved_paths(app: &AppHandle) -> SavedPaths {
+    let home = home_dir(app);
+    let map = read_location_map(app);
+    let resolve = |keys: &[&str]| -> Option<PathBuf> {
+        let raw = location_string(&map, keys)?;
+        let path = saved_absolute_path(&raw, &home);
+        if is_filesystem_root(&path) {
+            None
+        } else {
+            Some(path)
+        }
+    };
+    SavedPaths {
+        home: resolve(&["home", "dataHome"]),
+        cli: resolve(&["cliPath", "cli"]),
+        node: resolve(&["nodePath", "node"]),
+    }
+}
+
+#[derive(Clone)]
+struct ResolvedCli {
+    path: PathBuf,
+    kind: &'static str,
+    source: &'static str,
+}
+
+#[derive(Clone)]
+struct ResolvedNode {
+    path: String,
+    source: &'static str,
+}
+
+fn bundled_cli_path(app: &AppHandle) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(dir) = app.path().resource_dir() {
+        candidates.push(dir.join("raptor-cli.js"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("raptor-cli.js"));
+            candidates.push(dir.join("resources").join("raptor-cli.js"));
+        }
+    }
+    candidates.into_iter().find(|path| path.is_file())
+}
+
+fn cli_kind(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if matches!(ext.as_str(), "js" | "mjs" | "cjs") {
+        "js"
+    } else {
+        "executable"
+    }
+}
+
+fn resolve_cli(app: &AppHandle) -> ResolvedCli {
+    let home = home_dir(app);
+    if let Some(raw) = env_value(&["RAPTOR_CLI", "CODEMODE_CLI"]) {
+        let path = env_absolute_path(&raw, &home);
+        let kind = cli_kind(&path);
+        return ResolvedCli {
+            path,
+            kind,
+            source: "env",
+        };
+    }
+    let saved = read_saved_paths(app);
+    if let Some(path) = saved.cli.filter(|path| path.is_file()) {
+        let kind = cli_kind(&path);
+        return ResolvedCli {
+            path,
+            kind,
+            source: "saved",
+        };
+    }
+    if let Some(path) = bundled_cli_path(app) {
+        let kind = cli_kind(&path);
+        return ResolvedCli {
+            path,
+            kind,
+            source: "bundled",
+        };
+    }
+    let path = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../dist/cli.js"));
+    let kind = cli_kind(&path);
+    ResolvedCli {
+        path,
+        kind,
+        source: "dev",
+    }
+}
+
+fn resolve_node(app: &AppHandle) -> ResolvedNode {
+    let home = home_dir(app);
+    if let Some(raw) = env_value(&["RAPTOR_NODE", "CODEMODE_NODE"]) {
+        return ResolvedNode {
+            path: raw,
+            source: "env",
+        };
+    }
+    let saved = read_saved_paths(app);
+    if let Some(path) = saved.node.filter(|path| path.is_file()) {
+        return ResolvedNode {
+            path: path.display().to_string(),
+            source: "saved",
+        };
+    }
+    let _ = home;
+    ResolvedNode {
+        path: "node".into(),
+        source: "path",
+    }
+}
+
+fn cli_command(app: &AppHandle, args: &[String]) -> Result<Command, String> {
+    let cli = resolve_cli(app);
+    let mut command = if cli.kind == "js" {
+        let node = resolve_node(app);
+        let mut cmd = Command::new(&node.path);
+        cmd.arg(&cli.path);
+        cmd
+    } else {
+        Command::new(&cli.path)
+    };
+    command.args(args);
+    Ok(command)
+}
+
+fn run_cli_args(app: &AppHandle, args: &[String]) -> Result<String, String> {
+    let mut command = cli_command(app, args)?;
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
-    let output = command.output().map_err(|e| format!("Could not run node: {e}"))?;
+    let output = command
+        .output()
+        .map_err(|e| format!("Could not run the raptor CLI: {e}"))?;
     if !output.status.success() {
         let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(if detail.is_empty() {
@@ -196,28 +507,190 @@ fn run_cli_args(args: &[String]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-fn run_cli_flag(flag: &str) -> Result<String, String> {
-    run_cli_args(&[flag.to_string()])
+fn run_cli_flag(app: &AppHandle, flag: &str) -> Result<String, String> {
+    run_cli_args(app, &[flag.to_string()])
+}
+
+fn fallback_paths_status(app: &AppHandle, error: &str) -> serde_json::Value {
+    let user_home = home_dir(app);
+    let saved = read_saved_paths(app);
+    let default_home = {
+        let current = user_home.join(".raptor");
+        let legacy = user_home.join(".codemode");
+        if !current.exists() && legacy.exists() {
+            legacy
+        } else {
+            current
+        }
+    };
+    let env_home = env_value(&["RAPTOR_HOME", "CODEMODE_HOME"])
+        .map(|raw| env_absolute_path(&raw, &user_home));
+    let env_cli = env_value(&["RAPTOR_CLI", "CODEMODE_CLI"]);
+    let env_node = env_value(&["RAPTOR_NODE", "CODEMODE_NODE"]);
+    let allow_live = env_value(&["RAPTOR_ALLOW_LIVE", "CODEMODE_ALLOW_LIVE"]).as_deref() == Some("1");
+    let hermetic = !allow_live
+        && (env_value(&["RAPTOR_TEST", "CODEMODE_TEST"]).as_deref() == Some("1")
+            || std::env::var("NODE_ENV").ok().as_deref() == Some("test"));
+    let (home, source) = if let Some(path) = env_home.clone() {
+        (path, "env")
+    } else if hermetic {
+        (
+            std::env::temp_dir().join(format!("raptor-hermetic-{}", std::process::id())),
+            "hermetic",
+        )
+    } else if let Some(path) = saved.home.clone() {
+        (path, "custom")
+    } else {
+        (default_home.clone(), "default")
+    };
+    let display = |path: &Path| path.display().to_string();
+    let location = location_file(app);
+    serde_json::json!({
+        "home": display(&home),
+        "configFile": display(&home.join("config.json")),
+        "historyFile": display(&home.join("history")),
+        "identityFile": display(&home.join("install-id.json")),
+        "source": source,
+        "defaultHome": display(&default_home),
+        "userHome": display(&user_home),
+        "locationFile": display(&location),
+        "customHome": saved.home.as_ref().map(|p| display(p)),
+        "savedCliPath": saved.cli.as_ref().map(|p| display(p)),
+        "savedNodePath": saved.node.as_ref().map(|p| display(p)),
+        "overrides": {
+            "home": env_home.as_ref().map(|p| display(p)),
+            "cli": env_cli,
+            "node": env_node,
+        },
+        "cliError": error,
+    })
+}
+
+fn merge_desktop_path_info(app: &AppHandle, mut value: serde_json::Value) -> serde_json::Value {
+    if let serde_json::Value::Object(ref mut obj) = value {
+        let cli = resolve_cli(app);
+        let node = resolve_node(app);
+        let exe = std::env::current_exe().ok();
+        obj.insert(
+            "appExe".into(),
+            serde_json::json!(exe.as_ref().map(|p| p.display().to_string())),
+        );
+        obj.insert(
+            "appDir".into(),
+            serde_json::json!(exe
+                .as_ref()
+                .and_then(|p| p.parent())
+                .map(|p| p.display().to_string())),
+        );
+        obj.insert(
+            "bundledCliPath".into(),
+            serde_json::json!(bundled_cli_path(app).map(|p| p.display().to_string())),
+        );
+        obj.insert(
+            "activeCliPath".into(),
+            serde_json::json!(cli.path.display().to_string()),
+        );
+        obj.insert("activeCliSource".into(), serde_json::json!(cli.source));
+        obj.insert("activeCliKind".into(), serde_json::json!(cli.kind));
+        obj.insert("activeNodePath".into(), serde_json::json!(node.path));
+        obj.insert("nodeSource".into(), serde_json::json!(node.source));
+    }
+    value
+}
+
+fn collect_paths_status(app: &AppHandle) -> serde_json::Value {
+    match run_cli_args(app, &["paths".into(), "--json".into()]) {
+        Ok(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
+            Ok(value) => merge_desktop_path_info(app, value),
+            Err(err) => merge_desktop_path_info(
+                app,
+                fallback_paths_status(app, &format!("Could not read path status: {err}")),
+            ),
+        },
+        Err(err) => merge_desktop_path_info(app, fallback_paths_status(app, &err)),
+    }
+}
+
+/// Returns the effective data/CLI/Node path settings as JSON.
+#[tauri::command]
+fn paths_status(app: AppHandle) -> Result<String, String> {
+    Ok(collect_paths_status(&app).to_string())
+}
+
+fn run_paths_mutation(app: &AppHandle, args: &[String]) -> Result<String, String> {
+    let raw = run_cli_args(app, args)?;
+    let value: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("Could not read the path update result: {e}"))?;
+    let mut obj = match value {
+        serde_json::Value::Object(map) => map,
+        _ => return Err("The path update returned an unexpected result.".into()),
+    };
+    let status = match obj.remove("status") {
+        Some(status) => merge_desktop_path_info(app, status),
+        None => collect_paths_status(app),
+    };
+    let changed = obj.remove("changed").unwrap_or(serde_json::Value::Null);
+    Ok(serde_json::json!({ "status": status, "changed": changed }).to_string())
+}
+
+/// Moves the data folder, or saves/resets the desktop CLI/Node executable paths.
+#[tauri::command]
+fn paths_set_data(app: AppHandle, path: String) -> Result<String, String> {
+    run_paths_mutation(
+        &app,
+        &["paths".into(), "--set-data".into(), path, "--json".into()],
+    )
+}
+
+#[tauri::command]
+fn paths_reset_data(app: AppHandle) -> Result<String, String> {
+    run_paths_mutation(&app, &["paths".into(), "--reset-data".into(), "--json".into()])
+}
+
+#[tauri::command]
+fn paths_set_cli(app: AppHandle, path: String) -> Result<String, String> {
+    let raw = if path.trim().is_empty() { None } else { Some(path) };
+    save_location_field(&app, "cliPath", &["cli"], raw, "CLI path")?;
+    Ok(collect_paths_status(&app).to_string())
+}
+
+#[tauri::command]
+fn paths_reset_cli(app: AppHandle) -> Result<String, String> {
+    save_location_field(&app, "cliPath", &["cli"], None, "CLI path")?;
+    Ok(collect_paths_status(&app).to_string())
+}
+
+#[tauri::command]
+fn paths_set_node(app: AppHandle, path: String) -> Result<String, String> {
+    let raw = if path.trim().is_empty() { None } else { Some(path) };
+    save_location_field(&app, "nodePath", &["node"], raw, "Node executable path")?;
+    Ok(collect_paths_status(&app).to_string())
+}
+
+#[tauri::command]
+fn paths_reset_node(app: AppHandle) -> Result<String, String> {
+    save_location_field(&app, "nodePath", &["node"], None, "Node executable path")?;
+    Ok(collect_paths_status(&app).to_string())
 }
 
 /// Returns the update check result JSON from the configured manifest.
 #[tauri::command]
-fn update_check() -> Result<String, String> {
-    run_cli_args(&["update".into(), "--check".into(), "--json".into()])
+fn update_check(app: AppHandle) -> Result<String, String> {
+    run_cli_args(&app, &["update".into(), "--check".into(), "--json".into()])
 }
 
 /// Saves (or clears, with an empty string) the update manifest URL.
 #[tauri::command]
-fn update_set_source(url: String) -> Result<String, String> {
-    run_cli_args(&["update".into(), "--set-source".into(), url, "--json".into()])
+fn update_set_source(app: AppHandle, url: String) -> Result<String, String> {
+    run_cli_args(&app, &["update".into(), "--set-source".into(), url, "--json".into()])
 }
 
 /// Downloads and installs the update for both the CLI and this desktop app.
 #[tauri::command]
-fn update_install() -> Result<String, String> {
+fn update_install(app: AppHandle) -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|e| format!("Could not find app path: {e}"))?;
     let pid = std::process::id().to_string();
-    run_cli_args(&[
+    run_cli_args(&app, &[
         "update".into(),
         "--json".into(),
         "--desktop-exe".into(),
@@ -246,8 +719,8 @@ fn restart_app(app: AppHandle, relaunch: bool) {
 
 /// Lists running background daemon sessions as JSON (never starts a daemon).
 #[tauri::command]
-fn daemon_sessions() -> Result<String, String> {
-    run_cli_flag("--daemon-list").map_err(|e| {
+fn daemon_sessions(app: AppHandle) -> Result<String, String> {
+    run_cli_flag(&app, "--daemon-list").map_err(|e| {
         if e == "Command failed." {
             "Could not list background sessions.".into()
         } else {
@@ -259,7 +732,7 @@ fn daemon_sessions() -> Result<String, String> {
 /// Stops all running background daemon sessions cleanly.
 #[tauri::command]
 fn stop_all_daemon_sessions(app: AppHandle, tray: State<TrayStatus>) -> Result<String, String> {
-    let result = run_cli_flag("--daemon-stop-all");
+    let result = run_cli_flag(&app, "--daemon-stop-all");
     tray.notify_refresh();
     let _ = app.emit("daemon-changed", ());
     result
@@ -333,8 +806,8 @@ fn hide_window(app: AppHandle) {
     }
 }
 
-fn fetch_tray_sessions() -> (bool, Vec<DaemonSessionSummary>) {
-    let Ok(raw) = run_cli_flag("--daemon-list") else {
+fn fetch_tray_sessions(app: &AppHandle) -> (bool, Vec<DaemonSessionSummary>) {
+    let Ok(raw) = run_cli_flag(app, "--daemon-list") else {
         return (false, Vec::new());
     };
     let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
@@ -512,7 +985,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             } else if id == "stop-all" {
                 let handle = app.clone();
                 std::thread::spawn(move || {
-                    let _ = run_cli_flag("--daemon-stop-all");
+                    let _ = run_cli_flag(&handle, "--daemon-stop-all");
                     handle.state::<TrayStatus>().notify_refresh();
                     let _ = handle.emit("daemon-changed", ());
                 });
@@ -539,7 +1012,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     std::thread::spawn(move || {
         let mut last_state: Option<(bool, Vec<DaemonSessionSummary>)> = None;
         loop {
-            let current = fetch_tray_sessions();
+            let current = fetch_tray_sessions(&poll_app);
             poll_app
                 .state::<TrayStatus>()
                 .has_sessions
@@ -575,8 +1048,7 @@ fn start(
     daemon_session: Option<String>,
 ) -> Result<String, String> {
     let dir = if cwd.is_empty() { std::env::current_dir().map_err(|e| e.to_string())? } else { cwd.into() };
-    let mut command = Command::new("node");
-    command.arg(cli_path()).arg("--client");
+    let mut command = cli_command(&app, &["--client".into()])?;
     if let Some(id) = daemon_session.as_deref().filter(|id| !id.is_empty()) {
         command.arg("--daemon-session").arg(id);
     }
@@ -587,7 +1059,7 @@ fn start(
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000); // no console window
-    let mut child = command.spawn().map_err(|e| format!("Could not start node: {e}"))?;
+    let mut child = command.spawn().map_err(|e| format!("Could not start the raptor CLI: {e}"))?;
     let stdin = child.stdin.take().ok_or("no stdin")?;
     let stdout = child.stdout.take().ok_or("no stdout")?;
     let stderr = child.stderr.take().ok_or("no stderr")?;
@@ -665,6 +1137,13 @@ fn main() {
             get_launch_at_startup,
             set_launch_at_startup,
             hide_window,
+            paths_status,
+            paths_set_data,
+            paths_reset_data,
+            paths_set_cli,
+            paths_reset_cli,
+            paths_set_node,
+            paths_reset_node,
             sign_in,
             cancel_sign_in,
             update_check,

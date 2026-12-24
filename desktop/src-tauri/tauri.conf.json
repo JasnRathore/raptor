@@ -1,6 +1,6 @@
 {
   "productName": "raptor",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "identifier": "dev.raptor.desktop",
   "build": {
     "frontendDist": "../dist",
@@ -26,10 +26,28 @@
     }
   },
   "bundle": {
-    "active": false,
+    "active": true,
+    "targets": ["msi", "nsis"],
+    "publisher": "JasnRathore",
+    "copyright": "Copyright \u00a9 2026 JasnRathore",
+    "category": "DeveloperTool",
+    "shortDescription": "raptor desktop coding agent for your own claude.ai account",
+    "longDescription": "raptor is a desktop and terminal coding agent that uses your own claude.ai account. This installer includes the desktop app and its bundled CLI; the app can use a custom Node.js installation, a custom CLI script or executable, and a custom data folder.",
     "icon": [
       "icons/icon.ico",
       "icons/icon.png"
-    ]
+    ],
+    "resources": {
+      "../../dist-release/raptor-cli.js": "raptor-cli.js"
+    },
+    "windows": {
+      "wix": {
+        "language": "en-US"
+      },
+      "nsis": {
+        "installMode": "both",
+        "languages": ["English"]
+      }
+    }
   }
 }
