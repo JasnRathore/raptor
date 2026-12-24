@@ -9,7 +9,7 @@ export type AddMethod = "login" | "add";
 export function AddAccount({ method, close, command }: { method: AddMethod | null; close: () => void; command: (text: string) => void }) {
   const [name, setName] = useState("");
   // The same rule as /account add.
-  const valid = /^[A-Za-z0-9._-]{1,32}$/.test(name) && name.toLowerCase() !== "default";
+  const valid = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$/.test(name) && name.toLowerCase() !== "default";
   const done = () => { setName(""); close(); };
   const submit = () => {
     if (!valid) return;

@@ -41,6 +41,7 @@ export type Usage = {
 };
 export type Catalog = {
   usage?: Usage | null;
+  saved?: boolean;
   model: string; mode: string; effort: string; sessionId: string | null; workspace: string; account: string; usagePercent: number | null;
   models: { id: string; name: string }[]; accounts: string[]; sessions: Session[];
   commands: { name: string; description: string }[];

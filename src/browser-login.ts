@@ -10,7 +10,7 @@
 import { envVar } from "./env.js";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { Readable, Writable } from "node:stream";
@@ -188,9 +188,21 @@ export function browserLaunchArgs(profile: string, url: string, extraArgs: reado
   ];
 }
 
-export async function launchBrowser(executable: string, url: string, extraArgs: string[] = []): Promise<BrowserSession> {
-  const profile = await mkdtemp(path.join(tmpdir(), "raptor-login-"));
-  // A throwaway profile should never ask the OS keyring for a password.
+export async function launchBrowser(
+  executable: string,
+  url: string,
+  extraArgs: string[] = [],
+  profileDir?: string,
+): Promise<BrowserSession> {
+  const persistent = profileDir !== undefined && profileDir.trim().length > 0;
+  let profile: string;
+  if (persistent) {
+    await mkdir(profileDir, { recursive: true, mode: 0o700 });
+    profile = profileDir;
+  } else {
+    profile = await mkdtemp(path.join(tmpdir(), "raptor-login-"));
+  }
+  // Use the mock/basic password store so launching the sign-in window never prompts for the OS keyring.
   const platformArgs =
     process.platform === "darwin" ? ["--use-mock-keychain"]
     : process.platform === "linux" ? ["--password-store=basic"]
@@ -230,7 +242,7 @@ export async function launchBrowser(executable: string, url: string, extraArgs: 
     });
   } catch (err) {
     child.kill();
-    await rm(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }).catch(() => {});
+    if (!persistent) await rm(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }).catch(() => {});
     throw err;
   }
 
@@ -283,7 +295,7 @@ export async function launchBrowser(executable: string, url: string, extraArgs: 
     await exited;
     clearTimeout(timer);
     // Windows releases profile file locks a moment after the process exits.
-    await rm(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }).catch(() => {});
+    if (!persistent) await rm(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }).catch(() => {});
   };
 
   return { send, close };
@@ -297,13 +309,15 @@ interface Cookie {
 
 /**
  * Open a browser at `url` and wait until it holds a sessionKey cookie for that host.
- * The window and its temporary profile are removed before this returns or throws.
+ * When `profileDir` is set, the browser reuses that persistent profile (and its
+ * cookies) instead of creating a brand-new throwaway browser session on every sign-in.
  */
 export async function loginViaBrowser(opts: {
   url?: string;
   signal?: AbortSignal;
   timeoutMs?: number;
   pollMs?: number;
+  profileDir?: string;
   launch?: (url: string) => Promise<BrowserSession>;
 }): Promise<string> {
   const url = opts.url ?? "https://claude.ai/login";
@@ -318,7 +332,7 @@ export async function loginViaBrowser(opts: {
       let lastError: unknown = null;
       for (const executable of executables) {
         try {
-          return await launchBrowser(executable, target);
+          return await launchBrowser(executable, target, [], opts.profileDir);
         } catch (err) {
           lastError = err;
         }

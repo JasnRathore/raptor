@@ -98,11 +98,12 @@ fn clip_label(text: &str, max_chars: usize) -> String {
     format!("{prefix}…")
 }
 
-/// Opens an ephemeral webview at `url` and resolves with the claude.ai
+/// Opens a persistent sign-in webview at `url` and resolves with the claude.ai
 /// `sessionKey` cookie once the person finishes signing in. Closing the window
 /// (or calling `cancel_sign_in`) resolves with `None`. The command is async and
 /// polls on a worker thread because reading cookies deadlocks if done on the
-/// main thread on Windows.
+/// main thread on Windows. The non-incognito profile is kept between sign-ins so
+/// repeated sign-ins reuse the same browser session instead of creating a new one.
 #[tauri::command]
 async fn sign_in(app: AppHandle, url: Option<String>) -> Result<Option<String>, String> {
     let target = url.unwrap_or_else(|| "https://claude.ai/login".into());
@@ -129,7 +130,6 @@ async fn sign_in(app: AppHandle, url: Option<String>) -> Result<Option<String>, 
         .title("Sign in to claude.ai")
         .inner_size(540.0, 780.0)
         .center()
-        .incognito(true)
         .build()
         .map_err(|e| format!("Could not open the sign-in window: {e}"))?;
 

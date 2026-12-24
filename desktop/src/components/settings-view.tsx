@@ -30,7 +30,6 @@ type ExportBundle = {
   exportedAt: string;
   activeAccount: string | null;
   accounts: Record<string, string>;
-  defaultSessionKey?: string;
 };
 
 type ImportResult = {
@@ -38,7 +37,6 @@ type ImportResult = {
   updated: number;
   skipped: number;
   invalid: string[];
-  importedDefault: boolean;
   accounts: string[];
 };
 
@@ -158,7 +156,6 @@ export function SettingsView({
   const [editingKeyFor, setEditingKeyFor] = useState<string | null>(null);
   const [keyDraft, setKeyDraft] = useState("");
   const [reauthBusy, setReauthBusy] = useState<Record<string, boolean>>({});
-  const autoCheckedAccounts = useRef(false);
 
   // Startup state
   const [launchOnBoot, setLaunchOnBoot] = useState(false);
@@ -168,9 +165,7 @@ export function SettingsView({
   const [daemonLoading, setDaemonLoading] = useState(false);
 
   // Import / Export state
-  const [includeDefaultExport, setIncludeDefaultExport] = useState(true);
   const [overwriteImport, setOverwriteImport] = useState(true);
-  const [includeDefaultImport, setIncludeDefaultImport] = useState(true);
   const [importText, setImportText] = useState("");
   const [transferNotice, setTransferNotice] = useState<{ level: "ok" | "error"; text: string } | null>(null);
   const [transferBusy, setTransferBusy] = useState(false);
@@ -197,15 +192,7 @@ export function SettingsView({
     void loadDaemon();
   }, []);
 
-  useEffect(() => {
-    if (tab !== "accounts") {
-      autoCheckedAccounts.current = false;
-      return;
-    }
-    if (autoCheckedAccounts.current || accounts.length === 0) return;
-    autoCheckedAccounts.current = true;
-    void handleCheckAccounts();
-  }, [tab, accounts.length]);
+  // Accounts are checked only when the person asks (Check all or a row's check button).
 
   const toggleLaunchOnBoot = async (next: boolean) => {
     setStartupBusy(true);
@@ -350,15 +337,14 @@ export function SettingsView({
     count: sessionCounts.get(key)?.count ?? 0,
   }));
 
-  const buildExport = async (): Promise<ExportBundle> =>
-    request<ExportBundle>("exportAccounts", { includeDefault: includeDefaultExport });
+  const buildExport = async (): Promise<ExportBundle> => request<ExportBundle>("exportAccounts");
 
   const handleDownloadExport = async () => {
     setTransferBusy(true);
     setTransferNotice(null);
     try {
       const bundle = await buildExport();
-      const count = Object.keys(bundle.accounts).length + (bundle.defaultSessionKey ? 1 : 0);
+      const count = Object.keys(bundle.accounts).length;
       const blob = new Blob([JSON.stringify(bundle, null, 2) + "\n"], { type: "application/json" });
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
@@ -384,7 +370,7 @@ export function SettingsView({
       await navigator.clipboard.writeText(JSON.stringify(bundle, null, 2));
       setCopied(true);
       setTimeout(() => setCopied(false), 1800);
-      const count = Object.keys(bundle.accounts).length + (bundle.defaultSessionKey ? 1 : 0);
+      const count = Object.keys(bundle.accounts).length;
       setTransferNotice({ level: "ok", text: `Copied ${count} ${count === 1 ? "account" : "accounts"} as JSON.` });
     } catch (err) {
       setTransferNotice({ level: "error", text: err instanceof Error ? err.message : String(err) });
@@ -407,7 +393,8 @@ export function SettingsView({
       const names = Object.keys(map).filter(
         (k) => !(map === record && ["version", "exportedAt", "activeAccount", "defaultSessionKey"].includes(k)),
       );
-      return { count: names.length, hasDefault: typeof record.defaultSessionKey === "string" && record.defaultSessionKey.trim().length > 0 };
+      const legacyKey = typeof record.defaultSessionKey === "string" && record.defaultSessionKey.trim().length > 0;
+      return { count: names.length, legacyKey };
     } catch {
       return { error: "Invalid JSON." };
     }
@@ -439,13 +426,11 @@ export function SettingsView({
       const res = await request<ImportResult>("importAccounts", {
         data: parsed,
         overwrite: overwriteImport,
-        includeDefault: includeDefaultImport,
       });
       const parts = [`${res.imported} added`, `${res.updated} updated`, `${res.skipped} skipped`];
-      if (res.importedDefault) parts.push("default updated");
       if (res.invalid.length > 0) parts.push(`${res.invalid.length} invalid`);
       setTransferNotice({ level: "ok", text: `Import complete: ${parts.join(", ")}.` });
-      if (res.imported > 0 || res.updated > 0 || res.importedDefault) setImportText("");
+      if (res.imported > 0 || res.updated > 0) setImportText("");
     } catch (err) {
       setTransferNotice({ level: "error", text: err instanceof Error ? err.message : String(err) });
     } finally {
@@ -556,6 +541,12 @@ export function SettingsView({
             </Button>
           </div>
 
+          {activeAccount === "" && (
+            <p className="text-muted-foreground text-xs">
+              This session is using credentials from the environment or an unsaved sign-in. Add a named account to keep it.
+            </p>
+          )}
+
           {accountNotice && (
             <p className={cn("text-xs", accountNotice.level === "error" ? "text-destructive" : "text-muted-foreground")}>
               {accountNotice.text}
@@ -600,7 +591,6 @@ export function SettingsView({
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="truncate text-sm font-medium">{name}</span>
                         {isCurrent && <Badge variant="secondary" className="text-[10px]">active</Badge>}
-                        {name === "default" && <span className="text-muted-foreground text-[11px]">built-in</span>}
                         {check?.status === "valid" && check.withinLimit === false && (
                           <Badge variant="outline" className="border-amber-500/40 text-[10px] text-amber-500">limited</Badge>
                         )}
@@ -643,18 +633,16 @@ export function SettingsView({
                               Use
                             </Button>
                           )}
-                          {name !== "default" && (
-                            <Button
-                              variant="ghost"
-                              size="icon"
-                              className="text-muted-foreground hover:text-destructive size-7"
-                              title={"Remove " + name}
-                              disabled={busy || updating}
-                              onClick={() => setConfirmRemove(name)}
-                            >
-                              <Trash2 className="size-3.5" />
-                            </Button>
-                          )}
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            className="text-muted-foreground hover:text-destructive size-7"
+                            title={"Remove " + name}
+                            disabled={busy || updating}
+                            onClick={() => setConfirmRemove(name)}
+                          >
+                            <Trash2 className="size-3.5" />
+                          </Button>
                         </>
                       )}
                     </div>
@@ -838,18 +826,9 @@ export function SettingsView({
             <div>
               <div className="text-sm font-medium">Export accounts</div>
               <div className="text-muted-foreground text-xs">
-                Save your accounts to a JSON file to back them up or move them to another device. Keep it private — it contains session keys.
+                Save your accounts to a JSON file to back them up or move them to another device. Keep it private - it contains session keys.
               </div>
             </div>
-            <label className="flex items-center gap-2 text-xs">
-              <input
-                type="checkbox"
-                checked={includeDefaultExport}
-                onChange={(e) => setIncludeDefaultExport(e.target.checked)}
-                className="accent-brand size-3.5"
-              />
-              Include default account sessionKey
-            </label>
             <div className="flex flex-wrap gap-2">
               <Button variant="outline" size="sm" disabled={transferBusy} onClick={() => void handleDownloadExport()}>
                 <Download className="size-3.5" />
@@ -891,15 +870,6 @@ export function SettingsView({
                 />
                 Overwrite existing accounts
               </label>
-              <label className="flex items-center gap-2">
-                <input
-                  type="checkbox"
-                  checked={includeDefaultImport}
-                  onChange={(e) => setIncludeDefaultImport(e.target.checked)}
-                  className="accent-brand size-3.5"
-                />
-                Import default sessionKey if present
-              </label>
             </div>
             <div className="flex items-center justify-between gap-2">
               <span className={cn("text-xs", parsedPreview && "error" in parsedPreview ? "text-destructive" : "text-muted-foreground")}>
@@ -907,7 +877,7 @@ export function SettingsView({
                   ? ""
                   : "error" in parsedPreview
                     ? parsedPreview.error
-                    : `${parsedPreview.count} named ${parsedPreview.count === 1 ? "account" : "accounts"}${parsedPreview.hasDefault ? " + default" : ""} detected`}
+                    : `${parsedPreview.count} named ${parsedPreview.count === 1 ? "account" : "accounts"}${parsedPreview.legacyKey ? " + 1 legacy sessionKey" : ""} detected`}
               </span>
               <Button
                 size="sm"

@@ -113,16 +113,21 @@ export type LiveStore = {
 
 export const initialStore: LiveStore = { active: null, sessions: {}, lastCatalog: null, usageByAccount: {}, usageEpoch: 0 };
 
+/** Usage key for the current session when it is not backed by a saved account. Account names cannot start with "~". */
+export const UNNAMED_USAGE_KEY = "~environment";
+export const usageAccountKey = (account: string) => account || UNNAMED_USAGE_KEY;
+
 function recordCatalogUsage(
   map: Record<string, AccountUsage>,
   account: string,
   usage: Usage | null | undefined,
 ): Record<string, AccountUsage> {
-  if (!account || !usage) return map;
+  if (!usage) return map;
+  const key = usageAccountKey(account);
   // Never let a potentially stale catalog snapshot (from another session or
   // daemon event replay) overwrite an authoritative live /usage response.
-  if (map[account]?.source === "live") return map;
-  return { ...map, [account]: { usage, source: "catalog", at: Date.now() } };
+  if (map[key]?.source === "live") return map;
+  return { ...map, [key]: { usage, source: "catalog", at: Date.now() } };
 }
 
 export type StoreAction =
@@ -428,11 +433,12 @@ export function reduceStore(store: LiveStore, action: StoreAction): LiveStore {
     const id = event.id;
     if (id === 4) {
       if (event.result?.usage) {
-        const account = String(event.result.account ?? "");
+        const account = usageAccountKey(String(event.result.account ?? ""));
         const usage = event.result.usage as Usage;
-        const usageByAccount = account
-          ? { ...store.usageByAccount, [account]: { usage, source: "live" as const, at: Date.now() } }
-          : store.usageByAccount;
+        const usageByAccount = {
+          ...store.usageByAccount,
+          [account]: { usage, source: "live" as const, at: Date.now() },
+        };
         return { ...patch(store, key, { usage: { account, usage } }), usageByAccount };
       }
       return store;

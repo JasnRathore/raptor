@@ -15,8 +15,8 @@
     "build:all": "npm run build && npm --prefix desktop run web:build",
     "start": "node dist/cli.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "npm run build && node --import tsx --test test/*.test.ts",
-    "test:unit": "node --import tsx --test test/*.test.ts"
+    "test": "npm run build && node --import ./test/hermetic.mjs --import tsx --test test/*.test.ts",
+    "test:unit": "node --import ./test/hermetic.mjs --import tsx --test test/*.test.ts"
   },
   "engines": {
     "node": ">=20"

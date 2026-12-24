@@ -6,7 +6,13 @@ import {
   type CompletionResult,
   type WebAccount,
 } from "./claude-web.js";
-import { getConfigPaths, loadConfig, resolveCookie, saveConfigCookie } from "./config.js";
+import {
+  getConfigPaths,
+  loadConfig,
+  loadOrCreateInstallIdentity,
+  resolveCookie,
+  saveAccountIfCurrent,
+} from "./config.js";
 import { DEFAULT_MODEL } from "./prompt.js";
 
 const identity = (s: string): string => s;
@@ -213,6 +219,7 @@ export async function runDoctorCommand(ping: boolean, env: NodeJS.ProcessEnv = p
   const stored = await loadConfig(paths);
   const cred = resolveCookie(env, stored);
   const baseUrl = env.CLAUDE_BASE_URL?.trim() || undefined;
+  const installIdentity = await loadOrCreateInstallIdentity(paths);
 
   const rotation = { header: null as string | null, lastKey: cred?.sessionKey ?? "" };
   const client =
@@ -221,6 +228,8 @@ export async function runDoctorCommand(ping: boolean, env: NodeJS.ProcessEnv = p
       : new ClaudeWebClient({
           cookie: cred.cookie,
           ...(baseUrl ? { baseUrl } : {}),
+          ...installIdentity,
+          env,
           onCookieChange: (header) => {
             const key = sessionKeyOf(header);
             if (key.length > 0 && key !== rotation.lastKey) {
@@ -243,10 +252,24 @@ export async function runDoctorCommand(ping: boolean, env: NodeJS.ProcessEnv = p
   }
 
   if (rotation.header !== null && cred !== null) {
-    if (cred.source === "config") {
+    if (cred.source === "config" && stored?.activeAccount !== undefined) {
       try {
-        await saveConfigCookie(paths, rotation.header);
-        checks.push({ name: "session key", status: "ok", detail: "claude.ai rotated it; saved the new one to " + paths.file });
+        const result = await saveAccountIfCurrent(paths, stored.activeAccount, rotation.header, cred.sessionKey);
+        if (result.conflict) {
+          checks.push({
+            name: "session key",
+            status: "warn",
+            detail: "claude.ai rotated it, but another session saved a newer sessionKey; kept the newer one",
+          });
+        } else {
+          checks.push({
+            name: "session key",
+            status: "ok",
+            detail: result.saved
+              ? "claude.ai rotated it; saved the new one to " + paths.file
+              : "claude.ai rotated it; the new one is already saved",
+          });
+        }
       } catch (err) {
         checks.push({ name: "session key", status: "warn", detail: "claude.ai rotated it but saving failed (" + messageOf(err) + ")" });
       }

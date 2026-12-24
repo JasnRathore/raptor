@@ -47,36 +47,47 @@ import {
   type WebUsage,
 } from "./claude-web.js";
 import {
-  ACCOUNT_NAME_RE,
   clearConfig,
   getConfigPaths,
+  isValidAccountName,
   loadConfig,
   loadHistory,
+  loadOrCreateInstallIdentity,
   removeAccount,
   resolveCookie,
   saveAccount,
+  saveAccountIfCurrent,
   saveActiveAccount,
-  saveConfigCookie,
   saveHistory,
+  uniqueAccountName,
   type ConfigPaths,
+  type InstallIdentity,
   type ResolvedCredential,
 } from "./config.js";
 import { formatDuration } from "./format.js";
 import {
   checkAccountStatus,
   clearAccountCooldown,
+  clearAccountQuarantine,
   exportAccountsBundle,
+  filterQuarantinedCandidates,
   formatPendingExecNotice,
   importAccountsBundle,
+  isAccountQuarantined,
   loadAccountCooldowns,
+  loadAccountQuarantine,
   partitionCooldownCandidates,
+  quarantineAccount,
   recordAccountCooldown,
+  type AccountCheckResult,
 } from "./accounts.js";
+import { fetchAccountUsage } from "./usage-cache.js";
 import { MAX_LIMIT_WAIT_MS, limitResetAt } from "./limits.js";
 import { LineReader, canSteer, stripLineContinuation, type PromptReader } from "./input.js";
 import { ensureTuiRuntime } from "./tui-runtime.js";
 import type { TuiApp } from "./tui.js";
 import { openBridge, type Bridge, type BridgeHost } from "./bridge.js";
+import { draftStore } from "./drafts.js";
 import {
   DEFAULT_MODEL,
   buildAccountHandoff,
@@ -285,7 +296,11 @@ async function browserSignIn(ui: Ui, reader: PromptReader, baseUrl: string | und
     { force: true },
   );
   try {
-    return await loginViaBrowser({ signal: abort.signal, ...(baseUrl ? { url: new URL("/login", baseUrl).href } : {}) });
+    return await loginViaBrowser({
+      signal: abort.signal,
+      profileDir: path.join(getConfigPaths().home, "signin-profile"),
+      ...(baseUrl ? { url: new URL("/login", baseUrl).href } : {}),
+    });
   } catch (err) {
     if (abort.signal.aborted || /window was closed/i.test(errorText(err))) {
       ui.printError(errorText(err));
@@ -311,8 +326,11 @@ async function loginWithReader(opts: {
   ui: Ui;
   paths: ConfigPaths;
   baseUrl: string | undefined;
-}): Promise<{ credential: ResolvedCredential; saved: boolean } | null> {
+  /** Save over this existing account instead of creating a newly named one. */
+  accountName?: string;
+}): Promise<{ credential: ResolvedCredential; saved: boolean; savedAccount?: string } | null> {
   const { reader, ui, paths, baseUrl } = opts;
+  const installIdentity = await loadOrCreateInstallIdentity(paths);
   ui.printLoginIntro();
   for (let attempt = 1; attempt <= MAX_LOGIN_ATTEMPTS; attempt++) {
     let answer: string | null;
@@ -343,7 +361,7 @@ async function loginWithReader(opts: {
     }
 
     // Validate before asking to save anything.
-    const probe = new ClaudeWebClient({ cookie: normalized, ...(baseUrl ? { baseUrl } : {}) });
+    const probe = new ClaudeWebClient({ cookie: normalized, ...(baseUrl ? { baseUrl } : {}), ...installIdentity });
     try {
       await probe.warmUp();
       await probe.getAccount();
@@ -359,23 +377,40 @@ async function loginWithReader(opts: {
       }
       return null;
     }
+    const liveKey = sessionKeyOf(probe.cookieHeader) || key;
+    await clearAccountQuarantine(paths, key);
+    if (liveKey !== key) await clearAccountQuarantine(paths, liveKey);
     ui.printInfo("Signed in to claude.ai.");
 
     let saved = false;
+    let savedAccount: string | undefined;
     const saveAnswer = await reader.question(
       `  Save this session to ${paths.file}? ${ui.c.bold("y")}es · ${ui.c.bold("N")}o › `,
       { remember: false, kind: "confirm" },
     );
     if (saveAnswer !== null && /^y(es)?$/i.test(saveAnswer.trim())) {
       try {
-        await saveConfigCookie(paths, normalized);
+        const cfg = await loadConfig(paths);
+        const name =
+          opts.accountName !== undefined && isValidAccountName(opts.accountName) && !Object.hasOwn(cfg?.accounts ?? {}, opts.accountName)
+            ? opts.accountName
+            : opts.accountName !== undefined && isValidAccountName(opts.accountName)
+              ? opts.accountName
+              : uniqueAccountName(cfg?.accounts ?? {});
+        await saveAccount(paths, name, "sessionKey=" + liveKey);
+        await saveActiveAccount(paths, name);
         saved = true;
-        ui.printInfo(`Saved session to ${paths.file}`);
+        savedAccount = name;
+        ui.printInfo(`Saved session to ${paths.file} as account "${name}"`);
       } catch (err) {
         ui.printWarning(`Could not save the session: ${errorText(err)}`);
       }
     }
-    return { credential: { cookie: normalized, source: "login", sessionKey: key }, saved };
+    return {
+      credential: { cookie: probe.cookieHeader || normalized, source: "login", sessionKey: liveKey },
+      saved,
+      ...(savedAccount !== undefined ? { savedAccount } : {}),
+    };
   }
   ui.printError(`Sign-in failed after ${MAX_LOGIN_ATTEMPTS} attempts.`);
   return null;
@@ -513,6 +548,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
   }
 
   const paths = getConfigPaths();
+  const installIdentity = await loadOrCreateInstallIdentity(paths);
   let reader: PromptReader | null = null;
   let tuiApp: TuiApp | null = null;
   let bridge: Bridge | null = null;
@@ -568,11 +604,10 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
     const stored = await loadConfig(paths);
     const baseUrl = process.env.CLAUDE_BASE_URL?.trim() || undefined;
     let cred: ResolvedCredential | null = resolveCookie(process.env, stored);
-    let startCred = cred;
-    let activeAccountName = stored?.activeAccount ?? null;
+    // Environment credentials are a startup credential, not a saved account.
+    let activeAccountName = cred !== null && cred.source !== "config" ? null : (stored?.activeAccount ?? null);
     const savedKey = activeAccountName === null ? undefined : stored?.accounts?.[activeAccountName];
-    if (savedKey) cred = { cookie: "sessionKey=" + savedKey, sessionKey: savedKey, source: "login" };
-    let savedAtLogin = false;
+    if (cred === null && savedKey) cred = { cookie: "sessionKey=" + savedKey, sessionKey: savedKey, source: "config" };
 
     if (cred === null) {
       if (reader === null && stdinIsTty) {
@@ -585,8 +620,8 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       }
       const login = await loginWithReader({ reader, ui, paths, baseUrl });
       if (login === null) return 1;
-      startCred = cred = login.credential;
-      savedAtLogin = login.saved;
+      cred = login.credential;
+      activeAccountName = login.savedAccount ?? null;
     }
     let activeCred: ResolvedCredential = cred;
     let loggedOut = false;
@@ -603,44 +638,36 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
     let lastSavedKey = activeCred.sessionKey;
     const persistRotation = (header: string): void => {
       const key = sessionKeyOf(header);
-      if (key.length === 0 || key === lastSavedKey) return;
-      lastSavedKey = key;
-      if (loggedOut) return;
+      if (key.length === 0) return;
       saveChain = saveChain
         .then(async () => {
-          if (loggedOut) return;
-          if (activeAccountName !== null) {
-            // A named account rotated its key: keep it in its own slot, never over the default session.
+          if (loggedOut || key === lastSavedKey) return;
+          const expectedKey = lastSavedKey;
+          const targetAccount = activeAccountName;
+          if (targetAccount !== null) {
+            // Keep a rotated key in the account's own slot; observe a newer key
+            // another session already saved instead of overwriting it.
             try {
-              await saveAccount(paths, activeAccountName, header);
-              if (opts.verbose) ui.printInfo("claude.ai rotated the session key for account " + activeAccountName + "; saved the new one.");
+              const result = await saveAccountIfCurrent(paths, targetAccount, header, expectedKey);
+              if (result.conflict) {
+                lastSavedKey = result.currentKey;
+                if (activeAccountName === targetAccount && result.currentKey.length > 0) {
+                  activeCred = { ...activeCred, cookie: "sessionKey=" + result.currentKey, sessionKey: result.currentKey };
+                }
+                return;
+              }
+              lastSavedKey = result.currentKey || key;
+              if (activeAccountName === targetAccount) activeCred = { ...activeCred, cookie: header, sessionKey: lastSavedKey };
+              if (result.saved && opts.verbose) ui.printInfo("claude.ai rotated the session key for account " + targetAccount + "; saved the new one.");
             } catch {
               /* best effort */
             }
             return;
           }
-          const source = activeCred.source;
-          const mayWrite = source === "config" || savedAtLogin;
-          try {
-            await saveConfigCookie(paths, header);
-            if (mayWrite) {
-              if (opts.verbose) ui.printInfo("claude.ai rotated the session key; saved the new one.");
-            } else if (source === "login") {
-              if (!quietLimits) ui.printInfo(`claude.ai rotated your sessionKey; saved the new one to ${paths.file}.`);
-            } else {
-              if (!quietLimits) {
-                ui.printWarning(
-                  `claude.ai rotated your sessionKey (this is normal). The new one was saved to ${paths.file}, but ${source} takes priority next run — update it or unset it to use the saved key.`,
-                );
-              }
-            }
-          } catch {
-            if (!mayWrite && !quietLimits) {
-              ui.printWarning(
-                "claude.ai rotated your sessionKey. If the next run fails to sign in, copy a fresh sessionKey from your browser.",
-              );
-            }
-          }
+          // Credentials from the environment or an unsaved login have no saved
+          // slot; keep the rotated key for this session only.
+          lastSavedKey = key;
+          activeCred = { ...activeCred, cookie: header, sessionKey: key };
         })
         .catch(() => {});
     };
@@ -648,6 +675,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
     let client = new ClaudeWebClient({
       cookie: activeCred.cookie,
       ...(baseUrl ? { baseUrl } : {}),
+      ...installIdentity,
       onCookieChange: persistRotation,
     });
 
@@ -655,18 +683,21 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
     let account: WebAccount;
     try {
       account = await client.getAccount();
+      await clearAccountQuarantine(paths, activeCred.sessionKey);
+      const liveKey = sessionKeyOf(client.cookieHeader);
+      if (liveKey.length > 0 && liveKey !== activeCred.sessionKey) await clearAccountQuarantine(paths, liveKey);
     } catch (err) {
       if (!isAuthError(err)) {
         ui.printError(describeWebError(err));
         return 1;
       }
+      await quarantineAccount(paths, activeCred.sessionKey);
+      const quarantine = await loadAccountQuarantine(paths);
       const triedKeys = new Set<string>([activeCred.sessionKey]);
-      const fallbacks: Array<{ name: string | null; cred: ResolvedCredential }> = [];
-      if (activeAccountName !== null && startCred && !triedKeys.has(startCred.sessionKey)) {
-        fallbacks.push({ name: null, cred: startCred });
-      }
+      const fallbacks: Array<{ name: string; cred: ResolvedCredential }> = [];
       for (const [name, key] of Object.entries(stored?.accounts ?? {}).sort(([a], [b]) => a.localeCompare(b))) {
         if (name === activeAccountName || triedKeys.has(key)) continue;
+        if (isAccountQuarantined(key, quarantine)) continue;
         fallbacks.push({ name, cred: { cookie: "sessionKey=" + key, sessionKey: key, source: "login" } });
       }
       let lastAuthError: unknown = err;
@@ -674,10 +705,12 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       for (const candidate of fallbacks) {
         if (triedKeys.has(candidate.cred.sessionKey)) continue;
         triedKeys.add(candidate.cred.sessionKey);
-        const currentLabel = activeAccountName ?? "default";
-        const nextLabel = candidate.name ?? "default";
-        if (!quietLimits || candidate.name === null) {
-          ui.printWarning("Saved account " + currentLabel + " could not sign in. Trying " + nextLabel + ".");
+        if (!quietLimits) {
+          ui.printWarning(
+            activeAccountName === null
+              ? `Could not sign in with the current credentials. Trying saved account "${candidate.name}".`
+              : `Saved account "${activeAccountName}" could not sign in. Trying "${candidate.name}".`,
+          );
         }
         await saveChain;
         activeAccountName = candidate.name;
@@ -686,16 +719,21 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         client = new ClaudeWebClient({
           cookie: activeCred.cookie,
           ...(baseUrl ? { baseUrl } : {}),
+          ...installIdentity,
           onCookieChange: persistRotation,
         });
         try {
           await client.warmUp();
           recovered = await client.getAccount();
+          await clearAccountQuarantine(paths, candidate.cred.sessionKey);
+          const liveKey = sessionKeyOf(client.cookieHeader);
+          if (liveKey.length > 0 && liveKey !== candidate.cred.sessionKey) await clearAccountQuarantine(paths, liveKey);
           await rememberAccount();
           break;
         } catch (fallbackError) {
           lastAuthError = fallbackError;
           if (!isAuthError(fallbackError)) break;
+          await quarantineAccount(paths, candidate.cred.sessionKey);
         }
       }
       if (recovered === null) {
@@ -1157,11 +1195,21 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
     };
     /** True once the active session has a file, so changing a setting never creates an empty one. */
     let sessionOnDisk = false;
+    const drafts = tuiApp !== null ? draftStore(paths.home) : null;
+    const syncDraft = (): void => {
+      if (drafts === null || tuiApp === null) return;
+      tuiApp.reader.useDraft(drafts, {
+        sessionId: writer?.id ?? null,
+        saved: sessionOnDisk,
+        workspace: workspaceRoot,
+      });
+    };
     savePermissions = (): void => {
       sessionLog({ type: "permissions", mode, ...grants, prefixes: [...grants.prefixes] });
     };
     const saveState = (): void => {
       sessionOnDisk = true;
+      syncDraft();
       if (mode !== startMode || grants.allShell || grants.allWrites || grants.prefixes.length > 0) savePermissions();
       sessionLog({
         type: "state",
@@ -1219,6 +1267,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       }
       writer = sessions !== null ? sessions.open(loaded.id) : null;
       sessionOnDisk = true;
+      syncDraft();
       // Each session has its own approvals, and they only apply in the workspace where they were given.
       const here = loaded.parsed.header !== null && sameWorkspace(loaded.parsed.header.workspace, workspaceRoot);
       const saved = here ? loaded.parsed.permissions : undefined;
@@ -1317,10 +1366,11 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       };
       currentReply = "";
       currentUserText = text;
-      // If another saved account is configured, fail over straight away on rate limits
+      // If another usable saved account is configured, fail over straight away on rate limits
       // instead of waiting out a short Retry-After on the exhausted account.
-      const allowFastFailover = (await accountEntries()).some((e) => e.key !== activeCred.sessionKey) ||
-        (activeAccountName !== null && (resolveCookie(process.env, await loadConfig(paths)) ?? startCred) !== null);
+      const quarantine = await loadAccountQuarantine(paths);
+      const allowFastFailover =
+        filterQuarantinedCandidates(await accountEntries(), quarantine).some((e) => e.key !== activeCred.sessionKey);
       let preparedAttachments: PreparedAttachments = { attachments: [], files: [], included: [], warnings: [] };
       if (attachmentPaths.length > 0) {
         try {
@@ -1345,6 +1395,10 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
           ? { attachments: preparedAttachments.included.map((item) => item.path) }
           : {}),
       });
+      if (writer !== null) {
+        sessionOnDisk = true;
+        syncDraft();
+      }
       // A new session must show in the client's list now, not when the reply ends.
       if (bridge !== null) {
         await writer?.flush();
@@ -1425,6 +1479,12 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
             if (result.model !== null && result.model.length > 0) activeModel = result.model;
             if (result.usage !== null) lastUsage = result.usage;
             void clearAccountCooldown(paths, activeCred.sessionKey);
+            void clearAccountQuarantine(paths, activeCred.sessionKey);
+            const liveKey = sessionKeyOf(client.cookieHeader);
+            if (liveKey.length > 0 && liveKey !== activeCred.sessionKey) {
+              void clearAccountCooldown(paths, liveKey);
+              void clearAccountQuarantine(paths, liveKey);
+            }
             return result;
           } catch (err) {
             const delay = !sawDelta && !signal?.aborted ? retryDelayMs(err, attempt, allowFastFailover) : null;
@@ -1542,25 +1602,29 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
 
     /**
      * Parallel sessions share one config.json, so another session may have
-     * already saved a rotated sessionKey for this account (or the default).
+     * already saved a rotated sessionKey for this account.
      * Try that key before asking the person to sign in again.
      */
     const adoptSavedKey = async (): Promise<boolean> => {
+      if (activeAccountName === null) return false;
+      await saveChain;
       const cfg = await loadConfig(paths);
-      const latest =
-        activeAccountName !== null
-          ? (cfg?.accounts?.[activeAccountName] ?? "").trim()
-          : (typeof cfg?.sessionKey === "string" ? cfg.sessionKey.trim() : "");
-      if (latest.length === 0 || latest === activeCred.sessionKey) return false;
+      const latest = (cfg?.accounts?.[activeAccountName] ?? "").trim();
+      const currentClientKey = sessionKeyOf(client.cookieHeader) || activeCred.sessionKey;
+      if (latest.length === 0 || latest === currentClientKey) return false;
       const next = new ClaudeWebClient({
         cookie: "sessionKey=" + latest,
         ...(baseUrl ? { baseUrl } : {}),
+        ...installIdentity,
         onCookieChange: persistRotation,
       });
       try {
         await next.warmUp();
         const nextAccount = await next.getAccount();
         await saveChain;
+        await clearAccountQuarantine(paths, latest);
+        const nextLiveKey = sessionKeyOf(next.cookieHeader);
+        if (nextLiveKey.length > 0 && nextLiveKey !== latest) await clearAccountQuarantine(paths, nextLiveKey);
         client = next;
         account = nextAccount;
         activeCred = {
@@ -1577,10 +1641,11 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
           account: [account.email, account.plan].filter(Boolean).join(" · "),
         });
         if (!quietLimits) {
-          ui.printInfo("Using the sessionKey saved by another session for " + (activeAccountName ?? "the default account") + ".", { force: true });
+          ui.printInfo("Using the sessionKey saved by another session for " + activeAccountName + ".", { force: true });
         }
         return true;
-      } catch {
+      } catch (err) {
+        if (err instanceof ClaudeWebError && err.kind === "auth") await quarantineAccount(paths, latest);
         return false;
       }
     };
@@ -1589,16 +1654,22 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
     const relogin = async (): Promise<boolean> => {
       if (reader === null) return false;
       ui.printWarning("Your claude.ai session expired — sign in again to continue.");
-      const login = await loginWithReader({ reader, ui, paths, baseUrl });
+      const login = await loginWithReader({
+        reader,
+        ui,
+        paths,
+        baseUrl,
+        ...(activeAccountName !== null ? { accountName: activeAccountName } : {}),
+      });
       if (login === null) return false;
-      startCred = activeCred = login.credential;
-      activeAccountName = null;
-      savedAtLogin = savedAtLogin || login.saved;
+      activeCred = login.credential;
+      activeAccountName = login.savedAccount ?? null;
       loggedOut = false;
       lastSavedKey = activeCred.sessionKey;
       const next = new ClaudeWebClient({
         cookie: activeCred.cookie,
         ...(baseUrl ? { baseUrl } : {}),
+        ...installIdentity,
         onCookieChange: persistRotation,
       });
       await next.warmUp();
@@ -1608,6 +1679,9 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         ui.printError(describeWebError(err));
         return false;
       }
+      await clearAccountQuarantine(paths, activeCred.sessionKey);
+      const liveKey = sessionKeyOf(next.cookieHeader);
+      if (liveKey.length > 0 && liveKey !== activeCred.sessionKey) await clearAccountQuarantine(paths, liveKey);
       client = next;
       await rememberAccount();
       checkpoints = [];
@@ -1622,13 +1696,22 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         .sort((a, b) => a.name.localeCompare(b.name));
     };
 
-    /** The next account to try: saved accounts in name order after the current one, then the default credential. */
+    /** Rotate sorted entries so the first one after `current` comes first. */
+    const afterAccount = <T extends { name: string }>(entries: T[], current: string | null): T[] => {
+      if (current === null) return entries;
+      const idx = entries.findIndex((e) => e.name.localeCompare(current) > 0);
+      return idx <= 0 ? entries : [...entries.slice(idx), ...entries.slice(0, idx)];
+    };
+
+    /** The next saved account to try, in name order after the current one. */
     const nextAccountName = async (): Promise<string | null> => {
-      const names = (await accountEntries()).filter((e) => e.key !== activeCred.sessionKey).map((e) => e.name);
+      const quarantine = await loadAccountQuarantine(paths);
+      const names = filterQuarantinedCandidates(await accountEntries(), quarantine)
+        .filter((e) => e.key !== activeCred.sessionKey)
+        .map((e) => e.name);
       const idx = activeAccountName === null ? -1 : names.findIndex((n) => n.localeCompare(activeAccountName as string) > 0);
       const rotated = idx <= 0 ? names : [...names.slice(idx), ...names.slice(0, idx)];
       const candidates = rotated.filter((n) => n !== activeAccountName);
-      if (activeAccountName !== null && resolveCookie(process.env, await loadConfig(paths)) !== null) candidates.push("default");
       return candidates[0] ?? null;
     };
 
@@ -1640,30 +1723,15 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
     const switchAccount = async (target: string, opts: { quiet?: boolean; quietSuccess?: boolean } = {}): Promise<boolean> => {
       const quiet = opts.quiet === true;
       const quietSuccess = quiet || opts.quietSuccess === true;
-      let cookie: string;
-      let key: string;
-      let name: string | null;
-      let source: ResolvedCredential["source"] = "login";
-      if (target.toLowerCase() === "default") {
-        const fresh = resolveCookie(process.env, await loadConfig(paths)) ?? startCred;
-        if (!fresh) {
-          if (!quiet) ui.printError("No default account configured.");
-          return false;
-        }
-        cookie = fresh.cookie;
-        key = fresh.sessionKey;
-        source = fresh.source;
-        name = null;
-      } else {
-        const entry = (await accountEntries()).find((e) => e.name.toLowerCase() === target.toLowerCase());
-        if (entry === undefined) {
-          if (!quiet) ui.printError('No saved account named "' + target + '". /account lists them.');
-          return false;
-        }
-        cookie = "sessionKey=" + entry.key;
-        key = entry.key;
-        name = entry.name;
+      const entry = (await accountEntries()).find((e) => e.name.toLowerCase() === target.toLowerCase());
+      if (entry === undefined) {
+        if (!quiet) ui.printError('No saved account named "' + target + '". /account lists them.');
+        return false;
       }
+      const cookie = "sessionKey=" + entry.key;
+      const key = entry.key;
+      const name = entry.name;
+      const source: ResolvedCredential["source"] = "login";
       if (name === activeAccountName) {
         if (!quiet) ui.printInfo("Already using that account.", { force: true });
         return false;
@@ -1673,6 +1741,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       const next = new ClaudeWebClient({
         cookie,
         ...(baseUrl ? { baseUrl } : {}),
+        ...installIdentity,
         onCookieChange: (header) => {
           if (armed) persistRotation(header);
         },
@@ -1682,9 +1751,13 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         await next.warmUp();
         nextAccount = await next.getAccount();
       } catch (err) {
+        if (err instanceof ClaudeWebError && err.kind === "auth") await quarantineAccount(paths, key);
         if (!quiet) ui.printError(describeWebError(err));
         return false;
       }
+      await clearAccountQuarantine(paths, key);
+      const nextLiveKey = sessionKeyOf(next.cookieHeader);
+      if (nextLiveKey.length > 0 && nextLiveKey !== key) await clearAccountQuarantine(paths, nextLiveKey);
 
       await saveChain;
       const handoff = buildAccountHandoff(exchanges);
@@ -1710,7 +1783,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       saveState();
       ui.updateChrome({ model: activeModel, contextPercent: contextPercent(), account: [account.email, account.plan].filter(Boolean).join(" · ") });
       bridge?.publishCatalog();
-      if (!quietSuccess) ui.printInfo("Switched to " + (name ?? "default") + " (" + account.email + " · " + account.plan + ").", { force: true });
+      if (!quietSuccess) ui.printInfo("Switched to " + name + " (" + account.email + " · " + account.plan + ").", { force: true });
       return true;
     };
 
@@ -1718,11 +1791,12 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       const [subRaw = "", nameArg = ""] = arg.split(/\s+/).filter((p) => p.length > 0);
       const sub = subRaw.toLowerCase();
       if (sub === "" && reader !== null && reader.canPick) {
-        const names = ["default", ...(await accountEntries()).map((e) => e.name)];
-        if (names.length > 1) {
-          const current = Math.max(0, names.indexOf(activeAccountName ?? "default"));
+        const entries = await accountEntries();
+        const names = entries.map((e) => e.name);
+        if (names.length > 0 && (names.length > 1 || names[0] !== activeAccountName)) {
+          const current = activeAccountName === null ? -1 : names.indexOf(activeAccountName);
           const labels = names.map((n, i) => n + (i === current ? "  (current · " + account.email + ")" : ""));
-          const choice = await reader.pick("Account", labels, current);
+          const choice = await reader.pick("Account", labels, Math.max(0, current));
           const chosen = choice === null || choice === current ? undefined : names[choice];
           if (chosen !== undefined) await switchAccount(chosen, { quietSuccess: quietLimits });
           return;
@@ -1730,20 +1804,24 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       }
       if (sub === "" || sub === "list") {
         const entries = await accountEntries();
-        ui.printInfo("Current: " + (activeAccountName ?? "default") + " · " + account.email + " · " + account.plan, { force: true });
+        const quarantine = await loadAccountQuarantine(paths);
+        ui.printInfo("Current: " + (activeAccountName ?? "not saved") + " · " + account.email + " · " + account.plan, { force: true });
         if (entries.length === 0) ui.printInfo("No saved accounts. Add one with /account login <name>.", { force: true });
-        for (const e of entries) ui.printInfo("  " + e.name + (e.name === activeAccountName ? "  (current)" : ""), { force: true });
-        ui.printInfo("/account use <name|default> · next · login <name> · add <name> · remove <name>", { force: true });
+        for (const e of entries) {
+          const flags = (e.name === activeAccountName ? "  (current)" : "") + (isAccountQuarantined(e.key, quarantine) ? "  (sign-in needed)" : "");
+          ui.printInfo("  " + e.name + flags, { force: true });
+        }
+        ui.printInfo("/account use <name> · next · login <name> · add <name> · remove <name>", { force: true });
       } else if (sub === "use" || sub === "switch") {
-        if (nameArg === "") ui.printError("Usage: /account use <name|default>");
+        if (nameArg === "") ui.printError("Usage: /account use <name>");
         else await switchAccount(nameArg, { quietSuccess: quietLimits });
       } else if (sub === "next") {
         const target = await nextAccountName();
         if (target === null) ui.printInfo("There is no other account to switch to. Add one with /account login <name>.", { force: true });
         else await switchAccount(target, { quietSuccess: quietLimits });
       } else if (sub === "add" || sub === "login") {
-        if (!ACCOUNT_NAME_RE.test(nameArg) || nameArg.toLowerCase() === "default") {
-          ui.printError('Usage: /account ' + sub + ' <name> (letters, digits, ".", "_" or "-", max 32 characters, not "default").');
+        if (!isValidAccountName(nameArg)) {
+          ui.printError('Usage: /account ' + sub + ' <name> (letters, digits, ".", "_" or "-", max 32 characters, starting with a letter or digit, not "default").');
           return;
         }
         if (reader === null) {
@@ -1764,10 +1842,13 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
           return;
         }
         try {
-          const probe = new ClaudeWebClient({ cookie: normalized, ...(baseUrl ? { baseUrl } : {}) });
+          const probe = new ClaudeWebClient({ cookie: normalized, ...(baseUrl ? { baseUrl } : {}), ...installIdentity });
           await probe.warmUp();
           const info = await probe.getAccount();
-          await saveAccount(paths, nameArg, normalized);
+          const liveKey = sessionKeyOf(probe.cookieHeader) || sessionKeyOf(normalized);
+          await saveAccount(paths, nameArg, "sessionKey=" + liveKey);
+          await clearAccountQuarantine(paths, sessionKeyOf(normalized));
+          if (liveKey !== sessionKeyOf(normalized)) await clearAccountQuarantine(paths, liveKey);
           ui.printInfo("Saved " + nameArg + " (" + info.email + " · " + info.plan + "). /account use " + nameArg + " switches to it.", { force: true });
         } catch (err) {
           ui.printError(describeWebError(err));
@@ -1787,7 +1868,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
           ui.printError("Could not update " + paths.file + ": " + errorText(err));
         }
       } else {
-        ui.printError("Usage: /account [list] · use <name|default> · next · login <name> · add <name> · remove <name>");
+        ui.printError("Usage: /account [list] · use <name> · next · login <name> · add <name> · remove <name>");
       }
     };
 
@@ -1991,11 +2072,9 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
 
         // Usage is reported with a completion. Try each credential at most once.
         await saveChain;
-        const fallback = resolveCookie(process.env, await loadConfig(paths)) ?? startCred;
         const candidates = await accountEntries();
-        if (fallback) candidates.push({ name: "default", key: fallback.sessionKey });
         const tried = new Set([activeCred.sessionKey, lastSavedKey]);
-        const original = activeAccountName ?? "default";
+        const original = activeAccountName;
         let target = original;
         let resetAt = limitResetAt(lastTurnError, lastUsage);
         if (resetAt !== null) await recordAccountCooldown(paths, activeCred.sessionKey, resetAt);
@@ -2005,7 +2084,9 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
           : handleMessage(text, attachmentPaths);
 
         const cooldowns = await loadAccountCooldowns(paths);
-        const remaining = candidates.filter((entry) => entry.name !== original && !tried.has(entry.key));
+        const remaining = afterAccount(candidates, original).filter(
+          (entry) => entry.name !== original && !tried.has(entry.key),
+        );
         const { ready, cooling } = partitionCooldownCandidates(remaining, cooldowns);
         for (const entry of cooling) {
           if (resetAt === null || entry.resetsAtMs < resetAt) {
@@ -2036,12 +2117,14 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
           if (bridge === null) return;
           const reqClient = client;
           const reqOrgId = account.orgId;
-          try {
-            const fetched = await reqClient.getUsage(reqOrgId, AbortSignal.timeout(5_000));
-            if (client === reqClient) lastUsage = fetched;
-          } catch {
-            if (client === reqClient) lastUsage = null;
-          }
+          const reqKey = sessionKeyOf(reqClient.cookieHeader) || activeCred.sessionKey;
+          const result = await fetchAccountUsage(
+            paths,
+            reqKey,
+            () => reqClient.getUsage(reqOrgId, AbortSignal.timeout(5_000)),
+            { now: Date.now() },
+          );
+          if (client === reqClient) lastUsage = result.usage;
           bridge.publishCatalog();
         };
         const reportPendingExec = () => {
@@ -2052,7 +2135,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
           if (quietLimits) ui.printError(`\n${describeWebError(lastTurnError, { models: account.models })}`);
           reportPendingExec();
         };
-        if (target !== (activeAccountName ?? "default") && !(await switchAccount(target, { quiet: quietLimits }))) {
+        if (target !== null && target !== activeAccountName && !(await switchAccount(target, { quiet: quietLimits }))) {
           await refreshUsageAfterLimit();
           reportLimit();
           return null;
@@ -2469,12 +2552,13 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         effort,
         thinking,
         sessionId: writer?.id ?? null,
-        account: activeAccountName ?? "default",
+        saved: sessionOnDisk,
+        account: activeAccountName ?? "",
         usagePercent: lastUsage?.percent ?? null,
         usage: lastUsage,
         models: account.models.map((m) => ({ id: m.id, name: m.name })),
         // Names only: the saved keys never leave this process.
-        accounts: ["default", ...(await accountEntries()).map((entry) => entry.name)],
+        accounts: (await accountEntries()).map((entry) => entry.name),
         workspace: workspaceRoot,
         sessions: sessions === null ? [] : await sessions.list(60, true),
         commands: [
@@ -2532,6 +2616,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
           const previous = conversationId;
           writer = sessions.create(activeModel);
           sessionOnDisk = false;
+          syncDraft();
           checkpoints = [];
           shellNotes = [];
           exchanges = [];
@@ -2548,32 +2633,37 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       },
       // Tagged with the account, so a late answer is never shown under another one.
       usage: async () => {
-        const name = activeAccountName ?? "default";
+        const name = activeAccountName ?? "";
         const reqClient = client;
         const reqOrgId = account.orgId;
-        const fetched = await reqClient.getUsage(reqOrgId, AbortSignal.timeout(15000));
-        if (client === reqClient && fetched !== null) lastUsage = fetched;
-        return { account: name, usage: fetched };
+        const reqKey = sessionKeyOf(reqClient.cookieHeader) || activeCred.sessionKey;
+        const result = await fetchAccountUsage(
+          paths,
+          reqKey,
+          () => reqClient.getUsage(reqOrgId, AbortSignal.timeout(15000)),
+          { now: Date.now() },
+        );
+        if (client === reqClient && result.usage !== null) lastUsage = result.usage;
+        return { account: name, usage: result.usage };
       },
       removeAccount: async (params) => {
         const name = String(params.name ?? "").trim();
-        if (name.length === 0 || name.toLowerCase() === "default") {
-          throw new Error("The default account cannot be removed here.");
+        if (!isValidAccountName(name)) {
+          throw new Error('Account names use letters, digits, ".", "_" or "-" (max 32 characters, and not "default").');
         }
         await saveChain;
         const removed = await removeAccount(paths, name);
         bridge?.publishCatalog();
-        return { removed, accounts: ["default", ...(await accountEntries()).map((entry) => entry.name)] };
+        return { removed, accounts: (await accountEntries()).map((entry) => entry.name) };
       },
-      exportAccounts: async (params) => {
+      exportAccounts: async () => {
         await saveChain;
-        return exportAccountsBundle(paths, { includeDefault: params.includeDefault === true });
+        return exportAccountsBundle(paths);
       },
       importAccounts: async (params) => {
         await saveChain;
         const result = await importAccountsBundle(paths, params.data, {
           overwrite: params.overwrite !== false,
-          includeDefault: params.includeDefault === true,
         });
         bridge?.publishCatalog();
         return result;
@@ -2582,23 +2672,26 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         await saveChain;
         const requested = typeof params.name === "string" ? params.name.trim() : "";
         const cfg = await loadConfig(paths);
-        const defaultCred = resolveCookie(process.env, cfg) ?? startCred;
-        const targets: Array<{ name: string; cookie: string | null; isDefault: boolean }> = [
-          { name: "default", cookie: defaultCred?.cookie ?? null, isDefault: true },
-          ...Object.entries(cfg?.accounts ?? {})
-            .sort(([a], [b]) => a.localeCompare(b))
-            .map(([name, key]) => ({ name, cookie: "sessionKey=" + key, isDefault: false })),
-        ].filter((entry) => requested.length === 0 || entry.name === requested);
-        const results = await Promise.all(
-          targets.map((entry) => checkAccountStatus(paths, entry.name, entry.cookie, { baseUrl, isDefault: entry.isDefault })),
-        );
+        const targets = Object.entries(cfg?.accounts ?? {})
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([name, key]) => ({ name, cookie: "sessionKey=" + key }))
+          .filter((entry) => requested.length === 0 || entry.name === requested);
+        const results: AccountCheckResult[] = [];
+        for (const entry of targets) {
+          if (results.length > 0) await new Promise((resolve) => setTimeout(resolve, 120));
+          results.push(
+            await checkAccountStatus(paths, entry.name, entry.cookie, {
+              baseUrl,
+              skipQuarantined: requested.length === 0,
+            }),
+          );
+        }
         return { results };
       },
       saveAccountKey: async (params) => {
         const name = String(params.name ?? "").trim();
-        const isDefault = name.toLowerCase() === "default";
-        if (!isDefault && !ACCOUNT_NAME_RE.test(name)) {
-          throw new Error('Account names use letters, digits, ".", "_" or "-" (max 32 characters).');
+        if (!isValidAccountName(name)) {
+          throw new Error('Account names use letters, digits, ".", "_" or "-" (max 32 characters, and not "default").');
         }
         const normalized = normalizeCookieInput(String(params.key ?? "").trim());
         const key = sessionKeyOf(normalized);
@@ -2606,16 +2699,21 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
           throw new Error("That does not look like a claude.ai sessionKey.");
         }
         await saveChain;
-        const checked = await checkAccountStatus(paths, isDefault ? "default" : name, normalized, { baseUrl, isDefault });
+        let liveKey = key;
+        const checked = await checkAccountStatus(paths, name, normalized, {
+          baseUrl,
+          onSessionKey: (nextKey) => {
+            liveKey = nextKey;
+          },
+        });
         if (checked.status !== "valid") {
           throw new Error(checked.error ?? "Could not verify that sessionKey.");
         }
-        if (isDefault) await saveConfigCookie(paths, normalized);
-        else await saveAccount(paths, name, normalized);
+        await saveAccount(paths, name, "sessionKey=" + liveKey);
         bridge?.publishCatalog();
         return {
           result: checked,
-          accounts: ["default", ...(await accountEntries()).map((entry) => entry.name)],
+          accounts: (await accountEntries()).map((entry) => entry.name),
         };
       },
       // Read a saved session's transcript without attaching to it (for viewing only).
@@ -2747,6 +2845,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       }
 
       if (interactive && reader) {
+        syncDraft();
         /** Read one message; a trailing backslash continues on the next line. */
         const readMultiline = async (): Promise<string | null> => {
           const first = await reader!.question(ui.prompt(), { kind: "main" });

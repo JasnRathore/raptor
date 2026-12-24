@@ -29,6 +29,7 @@ import {
 } from "@opentui/core";
 import type { PromptKind, PromptReader, QuestionOptions } from "./input.js";
 import { pickerStep } from "./picker.js";
+import { draftKey, type DraftChat, type DraftStore } from "./drafts.js";
 import { InputHistory, SPINNER_FRAMES, maskText, parseAnsi, stripAnsi, truncateText, type AnsiColor, type AnsiRun } from "./tui-core.js";
 import { Ui, formatPlanLabel, type BannerInfo, type SpinnerOptions, type UiChrome, type UiOptions } from "./ui.js";
 
@@ -547,7 +548,7 @@ export class TuiUi extends Ui {
       chunk("Context\n", { fg: THEME.text, bold: true }),
       chunk((pct ?? "–") + "% used\n" + (c.model ?? "…"), { fg: THEME.dim }),
       chunk("\n\nAccount\n", { fg: THEME.text, bold: true }),
-      chunk(c.account ?? "default", { fg: THEME.dim }),
+      chunk(c.account || "not saved", { fg: THEME.dim }),
       chunk("\n\nWorkspace\n", { fg: THEME.text, bold: true }),
       chunk(c.workspaceRoot ?? "", { fg: THEME.dim }),
       chunk("\n\nPermissions\n", { fg: THEME.text, bold: true }),
@@ -855,6 +856,7 @@ export class TuiReader implements PromptReader {
     this.modalEnterHandler = (value) => this.submitModal(value);
     this.contentChangeHandler = () => {
       this.ctx.syncComposerHeight();
+      this.saveDraft();
       this.suggest();
     };
 
@@ -926,6 +928,8 @@ export class TuiReader implements PromptReader {
     if (this.pendingMain !== null) {
       const pending = this.pendingMain;
       this.pendingMain = null;
+      // Cancelling the prompt is not the user discarding their text.
+      this.draftId = null;
       this.ctx.clearComposer();
       this.history.reset();
       pending.resolve(null);
@@ -1002,6 +1006,42 @@ export class TuiReader implements PromptReader {
     this.ctx.shutdown();
   }
 
+  private drafts: DraftStore | null = null;
+  private draftId: string | null = null;
+  /** History text shown by Up/Down; it is not a draft until edited. */
+  private recalled: string | null = null;
+
+  private draftChat: DraftChat | null = null;
+
+  /** Show and keep the unsent text of `chat`. */
+  useDraft(drafts: DraftStore, chat: DraftChat): void {
+    const key = draftKey(chat);
+    const before = this.draftChat;
+    this.draftChat = chat;
+    if (this.closed || key === this.draftId) return;
+    const previous = this.draftId;
+    this.drafts = drafts;
+    this.draftId = key;
+    const typed = this.ctx.composer.plainText;
+    // Text typed before the chat was named, or while this chat was first saved, moves with it.
+    const sameChat = before !== null && before.sessionId === chat.sessionId && !before.saved;
+    if (typed.length > 0 && (previous === null || sameChat)) {
+      if (previous !== null) drafts.set(previous, "");
+      drafts.set(key, typed);
+      return;
+    }
+    const saved = drafts.get(key);
+    if (saved.length > 0 || typed.length > 0) this.ctx.setComposerText(saved);
+  }
+
+  private saveDraft(): void {
+    if (this.draftId === null) return;
+    const text = this.ctx.composer.plainText;
+    if (text === this.recalled) return;
+    this.recalled = null;
+    this.drafts?.set(this.draftId, text);
+  }
+
   getHistory(): string[] {
     return this.history.all();
   }
@@ -1045,6 +1085,7 @@ export class TuiReader implements PromptReader {
   private submitComposer(): void {
     if (this.closed || this.modal || this.picking) return;
     const text = this.ctx.composer.plainText.replace(/\r/g, "");
+    this.recalled = null;
     this.setChoices([]);
     if (text.trim() === "/sidebar") {
       this.ctx.clearComposer();
@@ -1197,6 +1238,7 @@ export class TuiReader implements PromptReader {
     const current = this.ctx.composer.plainText;
     const next = direction === -1 ? this.history.prev(current) : this.history.next();
     if (next === null) return;
+    this.recalled = next;
     this.ctx.setComposerText(next);
   }
 

@@ -8,6 +8,7 @@ import { envVar } from "./env.js";
 import { BUILTIN_COMMAND_NAMES } from "./commands.js";
 import { createCompleter } from "./completion.js";
 import { getConfigPaths, saveHistory } from "./config.js";
+import { draftStore } from "./drafts.js";
 import {
   daemonAttach,
   daemonSendInput,
@@ -411,6 +412,7 @@ export async function runDaemonTui(options: DaemonTuiOptions): Promise<DaemonTui
       });
   };
 
+  const drafts = draftStore(getConfigPaths(env).home);
   let stream!: DaemonEventStream;
   let appDone = false;
   const closeApp = (): void => {
@@ -456,6 +458,11 @@ export async function runDaemonTui(options: DaemonTuiOptions): Promise<DaemonTui
             remoteCommands.splice(0, remoteCommands.length, ...names, "sidebar");
           }
           applyEvent(app, event, state);
+          reader.useDraft(drafts, {
+            sessionId: typeof event.sessionId === "string" ? event.sessionId : null,
+            saved: event.saved === true,
+            workspace: typeof event.workspace === "string" ? event.workspace : cwd,
+          });
           return;
         }
         case "exit": {

@@ -14,7 +14,7 @@ import {
   partitionCooldownCandidates,
   recordAccountCooldown,
 } from "../src/accounts.js";
-import { getConfigPaths, loadConfig, saveAccount, saveConfigCookie } from "../src/config.js";
+import { getConfigPaths, loadConfig, saveAccount, saveActiveAccount } from "../src/config.js";
 import { startFakeClaude } from "./fake-claude.js";
 
 const tmpDirs: string[] = [];
@@ -72,46 +72,68 @@ describe("account cooldown cache", () => {
     assert.equal(formatPendingExecNotice(3), "3 exec results kept - send any message or /continue to hand them back to Claude.");
   });
 
-  it("exports and imports accounts with overwrite/skip handling and validation", async () => {
+  it("exports and imports named accounts with overwrite/skip handling and validation", async () => {
     const src = await makePaths();
-    await saveConfigCookie(src, "sk-ant-sid01-default-src");
+    await saveAccount(src, "main", "sk-ant-sid01-main-src");
     await saveAccount(src, "alpha", "sk-ant-sid01-alpha-src");
     await saveAccount(src, "beta", "sk-ant-sid01-beta-src");
+    await saveActiveAccount(src, "alpha");
 
-    const bundle = await exportAccountsBundle(src, { includeDefault: true });
+    const bundle = await exportAccountsBundle(src);
     assert.equal(bundle.version, 1);
-    assert.equal(bundle.defaultSessionKey, "sk-ant-sid01-default-src");
+    assert.equal(bundle.activeAccount, "alpha");
+    assert.equal("defaultSessionKey" in bundle, false);
     assert.deepEqual(bundle.accounts, {
       alpha: "sk-ant-sid01-alpha-src",
       beta: "sk-ant-sid01-beta-src",
+      main: "sk-ant-sid01-main-src",
     });
-
-    const withoutDefault = await exportAccountsBundle(src, { includeDefault: false });
-    assert.equal(withoutDefault.defaultSessionKey, undefined);
 
     const dst = await makePaths();
     await saveAccount(dst, "alpha", "sk-ant-sid01-alpha-existing");
 
-    const skipped = await importAccountsBundle(dst, {
-      ...bundle,
-      accounts: { ...bundle.accounts, default: "sk-ant-sid01-bad", "bad name": "sk-ant-sid01-nope" },
-    }, { overwrite: false, includeDefault: true });
-    assert.equal(skipped.imported, 1);
+    const skipped = await importAccountsBundle(
+      dst,
+      {
+        ...bundle,
+        accounts: { ...bundle.accounts, default: "sk-ant-sid01-bad", "bad name": "sk-ant-sid01-nope" },
+      },
+      { overwrite: false },
+    );
+    assert.equal(skipped.imported, 2);
     assert.equal(skipped.updated, 0);
     assert.equal(skipped.skipped, 1);
-    assert.equal(skipped.importedDefault, true);
     assert.deepEqual(skipped.invalid.sort(), ["bad name", "default"]);
+    assert.deepEqual(skipped.accounts, ["alpha", "beta", "main"]);
 
     const afterSkip = await loadConfig(dst);
     assert.equal(afterSkip?.accounts?.alpha, "sk-ant-sid01-alpha-existing");
     assert.equal(afterSkip?.accounts?.beta, "sk-ant-sid01-beta-src");
-    assert.equal(afterSkip?.sessionKey, "sk-ant-sid01-default-src");
+    assert.equal(afterSkip?.accounts?.main, "sk-ant-sid01-main-src");
+    assert.equal(afterSkip?.accounts?.default, undefined);
 
-    const overwritten = await importAccountsBundle(dst, bundle, { overwrite: true, includeDefault: false });
+    const overwritten = await importAccountsBundle(dst, bundle, { overwrite: true });
     assert.equal(overwritten.imported, 0);
-    assert.equal(overwritten.updated, 2);
+    assert.equal(overwritten.updated, 3);
     assert.equal(overwritten.skipped, 0);
     assert.equal((await loadConfig(dst))?.accounts?.alpha, "sk-ant-sid01-alpha-src");
+  });
+
+  it("imports a legacy defaultSessionKey bundle as a named account", async () => {
+    const paths = await makePaths();
+    await saveAccount(paths, "work", "sk-ant-sid01-work");
+    const result = await importAccountsBundle(paths, {
+      version: 1,
+      defaultSessionKey: "sk-ant-sid01-legacy",
+      accounts: {},
+    });
+    assert.equal(result.imported, 1);
+    const cfg = await loadConfig(paths);
+    assert.deepEqual(cfg?.accounts, {
+      work: "sk-ant-sid01-work",
+      main: "sk-ant-sid01-legacy",
+    });
+    assert.equal("sessionKey" in (cfg ?? {}), false);
   });
 
   it("checks whether session keys are valid, invalid, or missing", async () => {

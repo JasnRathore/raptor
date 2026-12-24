@@ -10,10 +10,11 @@ import { Review } from "@/components/review";
 import { SettingsView } from "@/components/settings-view";
 import { Sidebar, type LiveInfo } from "@/components/sidebar";
 import { TimelineItem } from "@/components/timeline";
+import { usageSummary, readCachedUsage } from "@/components/usage-meter";
 import { WindowControls } from "@/components/title-bar";
 import { ResizeHandle } from "@/components/resize-handle";
 import { folderKey, folderName, tauri, type BridgeEvent, type DaemonSessionList, type Session, type Transcript } from "@/bridge";
-import { initial, initialStore, reduceStore } from "@/state";
+import { initial, initialStore, reduceStore, usageAccountKey } from "@/state";
 
 // A session with nothing but the startup pills has not been used yet.
 const unused = (items: { kind: string }[]) => items.every((item) => item.kind === "loaded");
@@ -270,9 +271,10 @@ export function App() {
   // Ask a live bridge on the displayed account for usage (including from Home,
   // previews, or while a session is busy) whenever the account changes, a background
   // session syncs or finishes a turn, and periodically while running.
-  const account = sidebarCatalog?.account;
+  const account = sidebarCatalog?.account ?? "";
+  const usageAccount = sidebarCatalog ? usageAccountKey(account) : null;
   const usageBridgeKey = (() => {
-    if (!account) return null;
+    if (usageAccount === null) return null;
     if (activeKey !== null && activeLive && !active?.attaching && active?.state.catalog?.account === account) return activeKey;
     const match = Object.values(store.sessions).find(
       (s) => s.live && !s.attaching && !s.state.ended && s.state.catalog?.account === account,
@@ -284,15 +286,16 @@ export function App() {
   })();
   const anyBusy = Object.values(store.sessions).some((s) => s.live && !s.state.ended && s.state.busy);
   useEffect(() => {
-    if (usageBridgeKey === null || !account) return;
+    if (usageBridgeKey === null || usageAccount === null) return;
     const ask = () => postTo(usageBridgeKey, { type: "request", id: 4, method: "usage" });
-    const initialTimer = setTimeout(ask, 250);
-    const timer = setInterval(ask, anyBusy ? 60000 : 180000);
+    // Debounce bursts of synced/idle events; the bridge also shares a per-account cache.
+    const initialTimer = setTimeout(ask, 1500);
+    const timer = setInterval(ask, anyBusy ? 120000 : 300000);
     return () => {
       clearTimeout(initialTimer);
       clearInterval(timer);
     };
-  }, [usageBridgeKey, account, anyBusy, store.usageEpoch]);
+  }, [usageBridgeKey, usageAccount, anyBusy, store.usageEpoch]);
 
   const renameSession = (id: string, title: string) => {
     const key = liveBridge();
@@ -483,7 +486,7 @@ export function App() {
   const title = !active ? "Home" :
     (selectedId ? sidebarCatalog?.sessions.find((s) => s.id === selectedId)?.title : "") ||
     (active?.savedId && active.savedId === selectedId ? "Untitled session" : "New session");
-  const usageEntry = account ? store.usageByAccount[account] : undefined;
+  const usageEntry = usageAccount ? store.usageByAccount[usageAccount] : undefined;
   const usage = usageEntry?.usage;
   const usageAt = usageEntry?.at;
   const live: LiveInfo[] = Object.values(store.sessions)
@@ -503,7 +506,7 @@ export function App() {
       <div className="relative flex h-full">
         <WindowControls />
         <motion.aside initial={false} animate={{ width: sidebar ? 256 : 56 }} transition={{ type: "spring", stiffness: 400, damping: 40 }} className="shrink-0 overflow-hidden">
-          <Sidebar renameSession={renameSession} deleteSession={deleteSession} deleteProject={deleteProject} usage={usage} usageAt={usageAt} state={sidebarState} selectedId={settingsOpen ? null : selectedId} cwd={sidebarCwd} mini={!sidebar} live={live} open={open} projects={projects.filter((p) => !hidden.has(folderKey(p)))} newSession={newSession} openFolder={openFolder} search={() => setPalette(true)} openSettings={() => setSettingsOpen((v) => !v)} settingsOpen={settingsOpen} command={command} />
+          <Sidebar renameSession={renameSession} deleteSession={deleteSession} deleteProject={deleteProject} usage={usage} usageAt={usageAt} usageByAccount={store.usageByAccount} state={sidebarState} selectedId={settingsOpen ? null : selectedId} cwd={sidebarCwd} mini={!sidebar} live={live} open={open} projects={projects.filter((p) => !hidden.has(folderKey(p)))} newSession={newSession} openFolder={openFolder} search={() => setPalette(true)} openSettings={() => setSettingsOpen((v) => !v)} settingsOpen={settingsOpen} command={command} />
         </motion.aside>
         <main className={"bg-background my-2 flex min-w-0 flex-1 flex-col overflow-hidden rounded-xl border shadow-sm" + (review && active && !settingsOpen ? "" : " mr-2")}>
           <header data-tauri-drag-region className={"flex h-11 shrink-0 items-center gap-2 border-b px-2" + (review && active && !settingsOpen ? "" : " pr-[118px]")}>
@@ -521,7 +524,7 @@ export function App() {
               <SettingsView
                 onClose={() => setSettingsOpen(false)}
                 accounts={sidebarCatalog?.accounts ?? []}
-                activeAccount={account ?? ""}
+                activeAccount={account}
                 busy={state.busy}
                 projects={projects}
                 hiddenProjects={hiddenProjects}
@@ -540,6 +543,7 @@ export function App() {
               />
             ) : !active ? (
               <motion.div initial={{ opacity: 0, scale: 0.97 }} animate={{ opacity: 1, scale: 1 }} className="text-muted-foreground flex h-full flex-col items-center justify-center gap-3 text-center">
+                <img src="/raptor.png" alt="raptor" className="mb-1 size-14 select-none" draggable={false} />
                 <h2 className="text-foreground text-2xl font-semibold tracking-tight">Welcome to raptor</h2>
                 <p>Open a folder to start, or pick a session from the sidebar.</p>
                 <Button variant="outline" className="text-foreground mt-2" onClick={() => void openFolder()}><FolderOpen />Open folder</Button>
@@ -572,7 +576,17 @@ export function App() {
             <AnimatePresence>
               {state.question && <PromptCard key={(activeKey ?? 0) + ":" + state.question.id} q={state.question} send={send} />}
             </AnimatePresence>
-            <Composer key={activeKey ?? 0} state={state} history={history} completion={completion} suggestions={active?.suggestions} send={send} command={command} />
+            <Composer
+              key={activeKey ?? 0}
+              state={state}
+              cwd={cwd}
+              savedId={state.catalog?.saved ? state.catalog.sessionId : (active?.savedId ?? null)}
+              history={history}
+              completion={completion}
+              suggestions={active?.suggestions}
+              send={send}
+              command={command}
+            />
           </div>}
           {settingsOpen && state.question && (
             <div className="mx-auto w-full max-w-3xl shrink-0 px-4 pb-4">
@@ -606,9 +620,19 @@ export function App() {
           <CommandGroup heading="Accounts">
             <CommandItem disabled={state.busy} onSelect={run(() => setAdding("login"))}><LogIn />Add account: sign in</CommandItem>
             <CommandItem disabled={state.busy} onSelect={run(() => setAdding("add"))}><KeyRound />Add account: use sessionKey</CommandItem>
-            {sidebarCatalog?.accounts.filter((a) => a !== account).map((a) => (
-              <CommandItem key={a} value={"account " + a} disabled={state.busy} onSelect={run(() => command("/account use " + a))}><User />Switch to {a}</CommandItem>
-            ))}
+            {sidebarCatalog?.accounts.filter((a) => a !== account).map((a) => {
+              const stats = usageSummary(store.usageByAccount[a]?.usage ?? readCachedUsage(a)?.usage);
+              return (
+                <CommandItem key={a} value={"account " + a} disabled={state.busy} onSelect={run(() => command("/account use " + a))}>
+                  <User />Switch to {a}
+                  {stats.length > 0 && (
+                    <span className="text-muted-foreground ml-auto flex shrink-0 items-center gap-1 text-[11px] tabular-nums">
+                      {stats.map((s) => <span key={s.short} className={s.percent >= 90 ? "text-destructive" : undefined}>{s.short} {s.percent}%</span>)}
+                    </span>
+                  )}
+                </CommandItem>
+              );
+            })}
           </CommandGroup>
           <CommandGroup heading="Model">
             {sidebarCatalog?.models.map((m) => (

@@ -2,11 +2,13 @@ import { Check } from "lucide-react";
 import { Popover } from "radix-ui";
 import { useState, type ReactNode } from "react";
 import { Stepper } from "@/components/stepper";
+import { usageSummary } from "@/components/usage-meter";
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList, CommandSeparator } from "@/components/ui/command";
+import type { Usage } from "@/bridge";
 import { cn } from "@/lib/utils";
 
 type Props = {
-  label: string; value: string; options: { id: string; name: string }[]; onChange: (id: string) => void;
+  label: string; value: string; options: { id: string; name: string; usage?: Usage | null }[]; onChange: (id: string) => void;
   disabled?: boolean; className?: string; wrapperClassName?: string; children: ReactNode;
   actions?: { label: string; icon: ReactNode; run: () => void }[];
 };
@@ -31,12 +33,22 @@ export function Combobox({ label, value, options, onChange, disabled, className,
             <CommandList>
               <CommandEmpty>Nothing found.</CommandEmpty>
               <CommandGroup>
-                {options.map((o) => (
-                  <CommandItem key={o.id} value={o.id} keywords={[o.name]} onSelect={pick(() => o.id !== value && onChange(o.id))}>
-                    <span className="truncate">{o.name}</span>
-                    {o.id === value && <Check className="ml-auto" />}
-                  </CommandItem>
-                ))}
+                {options.map((o) => {
+                  const stats = usageSummary(o.usage);
+                  return (
+                    <CommandItem key={o.id} value={o.id} keywords={[o.name]} onSelect={pick(() => o.id !== value && onChange(o.id))}>
+                      <span className="truncate">{o.name}</span>
+                      {stats.length > 0 && (
+                        <span className="text-muted-foreground ml-auto flex shrink-0 items-center gap-1 text-[11px] tabular-nums">
+                          {stats.map((s) => (
+                            <span key={s.short} className={cn(s.percent >= 90 && "text-destructive")}>{s.short} {s.percent}%</span>
+                          ))}
+                        </span>
+                      )}
+                      {o.id === value && <Check className={cn("size-4 shrink-0", stats.length === 0 && "ml-auto")} />}
+                    </CommandItem>
+                  );
+                })}
               </CommandGroup>
             </CommandList>
             {/* Outside the list, so a search never hides the actions. */}

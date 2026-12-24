@@ -19,7 +19,7 @@ const catalog = (account: string, usagePercent: number | null) => ({
         windows: [{ key: "five_hour", label: "5-hour limit", utilizationPercent: usagePercent, resetsAtMs: Date.parse("2026-12-24T00:00:00.000Z") }],
       },
   models: [],
-  accounts: ["default", "second"],
+  accounts: ["main", "second"],
   sessions: [],
   commands: [],
 });
@@ -28,9 +28,9 @@ describe("desktop store usage tracking", () => {
   it("shares live usage across sessions and ignores stale catalog snapshots", () => {
     let store: LiveStore = initialStore;
     store = reduceStore(store, { type: "start", key: 1, cwd: "/work" });
-    store = reduceStore(store, { type: "bridge", key: 1, event: catalog("default", 54) });
-    assert.equal(store.usageByAccount["default"]?.usage.percent, 54);
-    assert.equal(store.usageByAccount["default"]?.source, "catalog");
+    store = reduceStore(store, { type: "bridge", key: 1, event: catalog("main", 54) });
+    assert.equal(store.usageByAccount["main"]?.usage.percent, 54);
+    assert.equal(store.usageByAccount["main"]?.source, "catalog");
 
     // A live /usage response reports the account is actually exhausted.
     store = reduceStore(store, {
@@ -40,7 +40,7 @@ describe("desktop store usage tracking", () => {
         type: "response",
         id: 4,
         result: {
-          account: "default",
+          account: "main",
           usage: {
             percent: 100,
             resetsAt: "2026-12-24T00:00:00.000Z",
@@ -49,18 +49,18 @@ describe("desktop store usage tracking", () => {
         },
       },
     });
-    assert.equal(store.usageByAccount["default"]?.usage.percent, 100);
-    assert.equal(store.usageByAccount["default"]?.source, "live");
+    assert.equal(store.usageByAccount["main"]?.usage.percent, 100);
+    assert.equal(store.usageByAccount["main"]?.source, "live");
 
     // A second session (or daemon replay) emitting a stale 54% catalog must not overwrite live 100%.
     store = reduceStore(store, { type: "start", key: 2, cwd: "/work" });
-    store = reduceStore(store, { type: "bridge", key: 2, event: catalog("default", 54) });
-    assert.equal(store.usageByAccount["default"]?.usage.percent, 100);
-    assert.equal(store.usageByAccount["default"]?.source, "live");
+    store = reduceStore(store, { type: "bridge", key: 2, event: catalog("main", 54) });
+    assert.equal(store.usageByAccount["main"]?.usage.percent, 100);
+    assert.equal(store.usageByAccount["main"]?.source, "live");
 
     // Switching to another account keeps reports separated per account.
     store = reduceStore(store, { type: "bridge", key: 2, event: catalog("second", 20) });
-    assert.equal(store.usageByAccount["default"]?.usage.percent, 100);
+    assert.equal(store.usageByAccount["main"]?.usage.percent, 100);
     assert.equal(store.usageByAccount["second"]?.usage.percent, 20);
   });
 
@@ -72,7 +72,7 @@ describe("desktop store usage tracking", () => {
     store = reduceStore(store, { type: "bridge", key: 1, event: { type: "synced" } });
     assert.equal(store.usageEpoch, startEpoch + 1);
 
-    store = reduceStore(store, { type: "bridge", key: 1, event: catalog("default", 10) });
+    store = reduceStore(store, { type: "bridge", key: 1, event: catalog("main", 10) });
     assert.equal(store.usageEpoch, startEpoch + 2);
 
     store = reduceStore(store, { type: "bridge", key: 1, event: { type: "busy" } });
@@ -80,7 +80,7 @@ describe("desktop store usage tracking", () => {
     assert.equal(store.usageEpoch, startEpoch + 3);
 
     // Same account catalog without a turn change does not churn usageEpoch.
-    store = reduceStore(store, { type: "bridge", key: 1, event: catalog("default", 10) });
+    store = reduceStore(store, { type: "bridge", key: 1, event: catalog("main", 10) });
     assert.equal(store.usageEpoch, startEpoch + 3);
   });
 

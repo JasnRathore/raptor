@@ -40,7 +40,7 @@ function cleanEnv(extra: Record<string, string>): NodeJS.ProcessEnv {
     if (/^(ANTHROPIC_|CLAUDE|CODEMODE_|RAPTOR_)/i.test(key)) continue;
     env[key] = value;
   }
-  return { ...env, NO_COLOR: "1", ...extra };
+  return { ...env, NO_COLOR: "1", RAPTOR_TEST: "1", NODE_ENV: "test", ...extra };
 }
 
 function runCli(
@@ -379,7 +379,10 @@ text("files:", files.join(","), "|", shellResult);`;
       assert.equal(run1.stdout, "Signed in and ready.\n", "stdout carries only the answer");
 
       const configPath = path.join(home, "config.json");
-      assert.deepEqual(JSON.parse(await fsp.readFile(configPath, "utf8")), { sessionKey: "sk-ant-sid01-test" });
+      assert.deepEqual(JSON.parse(await fsp.readFile(configPath, "utf8")), {
+        accounts: { main: "sk-ant-sid01-test" },
+        activeAccount: "main",
+      });
       assert.equal(fake.completions().length, 1);
       assert.match(fake.completions()[0]!.body.prompt, /^<raptor_instructions>\n/);
       assert.ok(fake.completions()[0]!.body.prompt.endsWith("<user_message>\nhello there\n</user_message>"));
@@ -450,7 +453,10 @@ text("files:", files.join(","), "|", shellResult);`;
       });
       assert.equal(result.code, 0, `stderr:\n${result.stderr}\nstdout:\n${result.stdout}`);
       assert.match(result.stdout, /rotated ok/);
-      assert.deepEqual(JSON.parse(await fsp.readFile(configPath, "utf8")), { sessionKey: "sk-ant-sid01-new" });
+      assert.deepEqual(JSON.parse(await fsp.readFile(configPath, "utf8")), {
+        accounts: { main: "sk-ant-sid01-new" },
+        activeAccount: "main",
+      });
       const completion = fake.completions()[0]!;
       assert.ok(String(completion.headers.cookie).includes("sessionKey=sk-ant-sid01-new"));
     } finally {

@@ -9,6 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { fileName, tauri } from "@/bridge";
+import { desktopDraftKey, moveDesktopDraft, readDesktopDraft, writeDesktopDraft } from "@/drafts";
 import { cn } from "@/lib/utils";
 import type { State, Suggestions } from "@/state";
 
@@ -28,10 +29,21 @@ const PAUSE_MS = 250;
 
 const EFFORTS: [string, string][] = [["low", "Low"], ["medium", "Medium"], ["high", "High"]];
 
-type Props = { state: State; history: string[]; completion: { line: string } | null; suggestions?: Suggestions; send: (m: object) => void; command: (text: string) => void };
+type Props = {
+  state: State;
+  cwd: string;
+  savedId: string | null;
+  history: string[];
+  completion: { line: string } | null;
+  suggestions?: Suggestions;
+  send: (m: object) => void;
+  command: (text: string) => void;
+};
 
-export function Composer({ state, history, completion, suggestions, send, command }: Props) {
-  const [text, setText] = useState("");
+export function Composer({ state, cwd, savedId, history, completion, suggestions, send, command }: Props) {
+  const draftKey = desktopDraftKey({ sessionId: savedId, saved: Boolean(savedId), workspace: cwd });
+  const prevDraftKey = useRef(draftKey);
+  const [text, setText] = useState(() => readDesktopDraft(draftKey));
   const [index, setIndex] = useState(0);
   const [caret, setCaret] = useState(0);
   const [hidden, setHidden] = useState(false);
@@ -130,7 +142,25 @@ export function Composer({ state, history, completion, suggestions, send, comman
       reader.readAsDataURL(file);
     }
   };
-  const edit = (value: string, at = value.length) => { setText(value); setCaret(at); setIndex(0); setHidden(false); };
+  const edit = (value: string, at = value.length) => {
+    setText(value);
+    setCaret(at);
+    setIndex(0);
+    setHidden(false);
+    writeDesktopDraft(draftKey, value);
+  };
+  useEffect(() => {
+    const previous = prevDraftKey.current;
+    if (previous === draftKey) return;
+    prevDraftKey.current = draftKey;
+    // Move an unsaved folder draft to the newly assigned session id once it exists.
+    if (previous.startsWith("new:") && !draftKey.startsWith("new:")) {
+      moveDesktopDraft(previous, draftKey);
+      if (text.length > 0) writeDesktopDraft(draftKey, text);
+      return;
+    }
+    setText(readDesktopDraft(draftKey));
+  }, [draftKey]);
   const accept = (choice: { line: string; cursor: number }) => {
     edit(choice.line, choice.cursor);
     requestAnimationFrame(() => {

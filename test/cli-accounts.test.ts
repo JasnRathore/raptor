@@ -11,7 +11,8 @@ import {
   removeAccount,
   resolveCookie,
   saveAccount,
-  saveConfigCookie,
+  saveAccountIfCurrent,
+  saveActiveAccount,
 } from "../src/config.js";
 import { buildAccountHandoff } from "../src/prompt.js";
 import { startFakeClaude, type FakeClaude, type FakeTurn } from "./fake-claude.js";
@@ -36,14 +37,20 @@ function cleanEnv(extra: Record<string, string>): NodeJS.ProcessEnv {
     if (/^(ANTHROPIC_|CLAUDE|CODEMODE_|RAPTOR_)/i.test(key)) continue;
     env[key] = value;
   }
-  return { ...env, NO_COLOR: "1", ...extra };
+  return { ...env, NO_COLOR: "1", RAPTOR_TEST: "1", NODE_ENV: "test", ...extra };
 }
 
-function runCli(fake: FakeClaude, cwd: string, home: string, stdin: string): Promise<RunResult> {
+function runCli(fake: FakeClaude, cwd: string, home: string, stdin: string, envKey: string | null = DEFAULT_KEY): Promise<RunResult> {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [cliPath, "--interactive"], {
       cwd,
-      env: cleanEnv({ CLAUDE_SESSION_KEY: DEFAULT_KEY, CLAUDE_BASE_URL: fake.url, RAPTOR_HOME: home, HOME: home, USERPROFILE: home }),
+      env: cleanEnv({
+        CLAUDE_BASE_URL: fake.url,
+        RAPTOR_HOME: home,
+        HOME: home,
+        USERPROFILE: home,
+        ...(envKey !== null ? { CLAUDE_SESSION_KEY: envKey } : {}),
+      }),
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });
@@ -81,7 +88,12 @@ after(async () => {
   await fsp.rm(tmpRoot, { recursive: true, force: true });
 });
 
-async function setup(name: string, script: FakeTurn[], accounts: Record<string, string> = { second: SECOND_KEY }) {
+async function setup(
+  name: string,
+  script: FakeTurn[],
+  accounts: Record<string, string> = { second: SECOND_KEY },
+  activeAccount?: string,
+) {
   const fake = await startFakeClaude(script, { sessionKeys: [DEFAULT_KEY, SECOND_KEY, THIRD_KEY] });
   fakes.push(fake);
   const home = path.join(tmpRoot, name + "-home");
@@ -89,7 +101,11 @@ async function setup(name: string, script: FakeTurn[], accounts: Record<string, 
   await fsp.mkdir(home, { recursive: true });
   await fsp.mkdir(workspace, { recursive: true });
   if (Object.keys(accounts).length > 0) {
-    await fsp.writeFile(path.join(home, "config.json"), JSON.stringify({ accounts }), "utf8");
+    await fsp.writeFile(
+      path.join(home, "config.json"),
+      JSON.stringify({ accounts, ...(activeAccount !== undefined ? { activeAccount } : {}) }),
+      "utf8",
+    );
   }
   return { fake, home, workspace };
 }
@@ -97,43 +113,50 @@ async function setup(name: string, script: FakeTurn[], accounts: Record<string, 
 const cookieOf = (req: { headers: { cookie?: string | string[] } }): string => String(req.headers.cookie ?? "");
 
 describe("account config", () => {
-  it("keeps saved accounts when the default sessionKey is saved or rotated", async () => {
+  it("keeps saved accounts when a named account is saved or rotated", async () => {
     const paths = getConfigPaths({ RAPTOR_HOME: path.join(tmpRoot, "cfg-keep") });
     await saveAccount(paths, "second", "sessionKey=" + SECOND_KEY);
-    await saveConfigCookie(paths, "sessionKey=" + DEFAULT_KEY);
+    await saveAccount(paths, "main", "sessionKey=" + DEFAULT_KEY);
+    await saveActiveAccount(paths, "main");
     const cfg = await loadConfig(paths);
-    assert.equal(cfg?.sessionKey, DEFAULT_KEY);
-    assert.deepEqual(cfg?.accounts, { second: SECOND_KEY });
-    await saveConfigCookie(paths, "sessionKey=sk-ant-sid01-rotated");
-    assert.deepEqual((await loadConfig(paths))?.accounts, { second: SECOND_KEY });
+    assert.equal(cfg?.accounts?.main, DEFAULT_KEY);
+    assert.equal(cfg?.activeAccount, "main");
+    assert.deepEqual(cfg?.accounts, { second: SECOND_KEY, main: DEFAULT_KEY });
+    const rotated = await saveAccountIfCurrent(paths, "main", "sessionKey=sk-ant-sid01-rotated", DEFAULT_KEY);
+    assert.equal(rotated.saved, true);
+    assert.deepEqual((await loadConfig(paths))?.accounts, { second: SECOND_KEY, main: "sk-ant-sid01-rotated" });
   });
 
-  it("saveAccount never touches the default sessionKey and removeAccount only drops its own entry", async () => {
+  it("saveAccount never touches other accounts and removeAccount only drops its own entry", async () => {
     const paths = getConfigPaths({ RAPTOR_HOME: path.join(tmpRoot, "cfg-slots") });
-    await saveConfigCookie(paths, "sessionKey=" + DEFAULT_KEY);
+    await saveAccount(paths, "main", "sessionKey=" + DEFAULT_KEY);
+    await saveActiveAccount(paths, "main");
     await saveAccount(paths, "second", SECOND_KEY);
     await saveAccount(paths, "third", THIRD_KEY);
-    assert.equal((await loadConfig(paths))?.sessionKey, DEFAULT_KEY);
+    assert.equal((await loadConfig(paths))?.accounts?.main, DEFAULT_KEY);
     assert.equal(await removeAccount(paths, "second"), true);
     assert.equal(await removeAccount(paths, "second"), false);
     const cfg = await loadConfig(paths);
-    assert.equal(cfg?.sessionKey, DEFAULT_KEY);
-    assert.deepEqual(cfg?.accounts, { third: THIRD_KEY });
+    assert.equal(cfg?.accounts?.main, DEFAULT_KEY);
+    assert.equal(cfg?.activeAccount, "main");
+    assert.deepEqual(cfg?.accounts, { main: DEFAULT_KEY, third: THIRD_KEY });
     await removeAccount(paths, "third");
     const after = await loadConfig(paths);
-    assert.equal(after?.sessionKey, DEFAULT_KEY);
-    assert.equal(after?.accounts, undefined);
+    assert.equal(after?.accounts?.main, DEFAULT_KEY);
+    assert.deepEqual(after?.accounts, { main: DEFAULT_KEY });
   });
 
   it("rejects bad account names and empty keys", async () => {
     const paths = getConfigPaths({ RAPTOR_HOME: path.join(tmpRoot, "cfg-bad") });
     await assert.rejects(saveAccount(paths, "has space", SECOND_KEY));
     await assert.rejects(saveAccount(paths, "../evil", SECOND_KEY));
+    await assert.rejects(saveAccount(paths, "default", SECOND_KEY));
+    await assert.rejects(saveAccount(paths, "Default", SECOND_KEY));
     await assert.rejects(saveAccount(paths, "ok", ""));
     await assert.rejects(saveAccount(paths, "ok", "   "));
   });
 
-  it("an accounts-only config loads but does not count as a default credential", async () => {
+  it("an accounts-only config loads but has no active credential", async () => {
     const paths = getConfigPaths({ RAPTOR_HOME: path.join(tmpRoot, "cfg-only") });
     await saveAccount(paths, "second", SECOND_KEY);
     const cfg = await loadConfig(paths);
@@ -141,7 +164,7 @@ describe("account config", () => {
     assert.equal(resolveCookie({}, cfg), null);
   });
 
-  it("ignores malformed account entries", async () => {
+  it("ignores malformed account entries and migrates a legacy top-level key", async () => {
     const home = path.join(tmpRoot, "cfg-malformed");
     await fsp.mkdir(home, { recursive: true });
     await fsp.writeFile(
@@ -150,7 +173,8 @@ describe("account config", () => {
       "utf8",
     );
     const cfg = await loadConfig(getConfigPaths({ RAPTOR_HOME: home, HOME: home, USERPROFILE: home }));
-    assert.deepEqual(cfg?.accounts, { good: SECOND_KEY });
+    assert.deepEqual(cfg?.accounts, { good: SECOND_KEY, main: DEFAULT_KEY });
+    assert.equal(cfg?.activeAccount, "main");
   });
 });
 
@@ -188,7 +212,12 @@ describe("buildAccountHandoff", () => {
 
 describe("/account in a session", () => {
   it("adds, lists and switches accounts, carrying the thread over on the new account's cookie", async () => {
-    const { fake, home, workspace } = await setup("switch", [{ text: "First answer." }, { text: "Second answer." }, { text: "Third answer." }]);
+    const { fake, home, workspace } = await setup(
+      "switch",
+      [{ text: "First answer." }, { text: "Second answer." }, { text: "Third answer." }],
+      { main: DEFAULT_KEY, second: SECOND_KEY },
+      "main",
+    );
     const result = await runCli(
       fake,
       workspace,
@@ -197,21 +226,24 @@ describe("/account in a session", () => {
         "my first question",
         "/account use second",
         "my second question",
-        "/account use default",
+        "/account use main",
         "my third question",
         "/exit",
         "",
       ].join("\n"),
+      null,
     );
     assert.equal(result.code, 0, "stderr:\n" + result.stderr + "\nstdout:\n" + result.stdout);
     assert.match(result.stderr, /Switched to second \(/);
-    assert.match(result.stderr, /Switched to default \(/);
+    assert.match(result.stderr, /Switched to main \(/);
 
     const completions = fake.completions();
     assert.equal(completions.length, 3);
     assert.match(cookieOf(completions[0]!), new RegExp("sessionKey=" + DEFAULT_KEY));
     assert.match(cookieOf(completions[1]!), new RegExp("sessionKey=" + SECOND_KEY));
     assert.match(cookieOf(completions[2]!), new RegExp("sessionKey=" + DEFAULT_KEY));
+    const cfg = await loadConfig(getConfigPaths({ RAPTOR_HOME: home, HOME: home, USERPROFILE: home }));
+    assert.equal(cfg?.activeAccount, "main");
 
     const convOf = (u: string): string => u.split("/chat_conversations/")[1]!.split("/")[0]!;
     assert.notEqual(convOf(completions[0]!.url), convOf(completions[1]!.url), "a new conversation on the new account");
@@ -272,45 +304,63 @@ describe("/account in a session", () => {
     assert.ok(retry.endsWith("keep going\n</user_message>"), "the message that hit the limit is the one continued");
   });
 
-  it("selects the earliest reset across exhausted accounts and restores it on restart", async () => {
+  it("selects the earliest reset across exhausted accounts and remembers the selected account", async () => {
     const limited = (hours: number): FakeTurn => ({
       httpError: { status: 429, body: { resets_at: Math.floor(Date.now() / 1000) + hours * 3600 } },
     });
-    const { fake, home, workspace } = await setup("earliest", [
-      limited(10), limited(7), limited(9), { text: "Back." }, { text: "Default." },
-    ], { second: SECOND_KEY, third: THIRD_KEY });
-    const run = (message: string) => runCli(fake, workspace, home, message + "\n/exit\n");
+    const { fake, home, workspace } = await setup(
+      "earliest",
+      [limited(10), limited(7), limited(9), { text: "Second again." }, { text: "Back." }],
+      { main: DEFAULT_KEY, second: SECOND_KEY, third: THIRD_KEY },
+      "main",
+    );
+    const run = (message: string) => runCli(fake, workspace, home, message + "\n/exit\n", null);
     const result = await run("one");
     assert.equal(result.code, 0, result.stderr);
     assert.equal(fake.completions().length, 3, result.stderr);
-    await run("two\n/account use default");
-    await run("three");
+    let cfg = await loadConfig(getConfigPaths({ RAPTOR_HOME: home, HOME: home, USERPROFILE: home }));
+    assert.equal(cfg?.activeAccount, "second");
+    const second = await run("two");
+    assert.equal(second.code, 0, second.stderr);
+    assert.match(second.stdout, /Second again\./);
+    assert.equal(fake.completions().length, 4);
+    assert.match(cookieOf(fake.completions()[0]!), new RegExp(DEFAULT_KEY));
+    assert.match(cookieOf(fake.completions()[1]!), new RegExp(SECOND_KEY));
+    assert.match(cookieOf(fake.completions()[2]!), new RegExp(THIRD_KEY));
     assert.match(cookieOf(fake.completions()[3]!), new RegExp(SECOND_KEY));
-    assert.match(cookieOf(fake.completions()[4]!), new RegExp(DEFAULT_KEY));
+    cfg = await loadConfig(getConfigPaths({ RAPTOR_HOME: home, HOME: home, USERPROFILE: home }));
+    assert.equal(cfg?.activeAccount, "second");
   });
 
   it("remembers a manual switch and skips a limited account on retry", async () => {
     const limited: FakeTurn = { httpError: { status: 429, body: { resets_at: Math.floor(Date.now() / 1000) + 3600 } } };
-    const { fake, home, workspace } = await setup("manual", [limited, limited, { text: "Done." }],
-      { second: SECOND_KEY, third: THIRD_KEY });
-    await runCli(fake, workspace, home, "/account use second\n/exit\n");
-    const result = await runCli(fake, workspace, home, "hello\n/exit\n");
+    const { fake, home, workspace } = await setup(
+      "manual",
+      [limited, limited, { text: "Done." }],
+      { main: DEFAULT_KEY, second: SECOND_KEY, third: THIRD_KEY },
+      "main",
+    );
+    const switched = await runCli(fake, workspace, home, "/account use second\n/exit\n", null);
+    assert.equal(switched.code, 0, switched.stderr);
+    const result = await runCli(fake, workspace, home, "hello\n/exit\n", null);
     assert.match(result.stdout, /Done./, result.stderr);
     assert.match(cookieOf(fake.completions()[0]!), new RegExp(SECOND_KEY));
+    assert.match(cookieOf(fake.completions()[1]!), new RegExp(THIRD_KEY));
     assert.match(cookieOf(fake.completions()[2]!), new RegExp(DEFAULT_KEY));
   });
 
-  it("falls back to default if the remembered session expired", async () => {
-    const accounts = { expired: "sk-ant-sid01-nope" };
-    const { fake, home, workspace } = await setup("expired", [{ text: "Back." }], accounts);
-    await fsp.writeFile(path.join(home, "config.json"), JSON.stringify({ accounts, activeAccount: "expired" }));
-    const result = await runCli(fake, workspace, home, "hello\n/exit\n");
+  it("falls back to another saved account if the remembered session expired", async () => {
+    const accounts = { expired: "sk-ant-sid01-nope", main: DEFAULT_KEY };
+    const { fake, home, workspace } = await setup("expired", [{ text: "Back." }], accounts, "expired");
+    const result = await runCli(fake, workspace, home, "hello\n/exit\n", null);
     assert.equal(result.code, 0, result.stderr);
-    assert.match(result.stderr, /Trying default/);
+    assert.match(result.stderr, /Saved account "expired" could not sign in\. Trying "main"\./);
     assert.match(cookieOf(fake.completions()[0]!), new RegExp(DEFAULT_KEY));
+    const cfg = await loadConfig(getConfigPaths({ RAPTOR_HOME: home, HOME: home, USERPROFILE: home }));
+    assert.equal(cfg?.activeAccount, "main");
   });
 
-  it("falls back to another saved account at startup when active and default both fail auth", async () => {
+  it("falls back through saved accounts at startup when the active account fails auth", async () => {
     const accounts = { expired: "sk-ant-sid01-nope", second: SECOND_KEY };
     const fake = await startFakeClaude([{ text: "Recovered." }], { sessionKeys: [SECOND_KEY] });
     fakes.push(fake);
@@ -320,15 +370,16 @@ describe("/account in a session", () => {
     await fsp.mkdir(workspace, { recursive: true });
     await fsp.writeFile(
       path.join(home, "config.json"),
-      JSON.stringify({ sessionKey: "sk-ant-sid01-dead-default", accounts, activeAccount: "expired" }),
+      JSON.stringify({ sessionKey: "sk-ant-sid01-dead", accounts, activeAccount: "expired" }),
       "utf8",
     );
-    const result = await runCli(fake, workspace, home, "hello\n/exit\n");
+    const result = await runCli(fake, workspace, home, "hello\n/exit\n", null);
     assert.equal(result.code, 0, result.stderr);
     assert.match(result.stdout, /Recovered\./);
     assert.match(cookieOf(fake.completions()[0]!), new RegExp(SECOND_KEY));
     const cfg = await loadConfig(getConfigPaths({ RAPTOR_HOME: home, HOME: home, USERPROFILE: home }));
     assert.equal(cfg?.activeAccount, "second");
+    assert.equal(cfg?.accounts?.main, "sk-ant-sid01-dead", "legacy top-level key was migrated, not lost");
   });
 
   it("does not offer a switch when there is no other account", async () => {
@@ -380,24 +431,36 @@ describe("/account in a session", () => {
     const { fake, home, workspace } = await setup(
       "shared-cooldown",
       [limited(5), limited(6), { text: "Third ok." }, limited(5), { text: "Third again." }],
-      { second: SECOND_KEY, third: THIRD_KEY },
+      { main: DEFAULT_KEY, second: SECOND_KEY, third: THIRD_KEY },
+      "main",
     );
 
-    // First session discovers default and second are exhausted and succeeds on third.
-    const first = await runCli(fake, workspace, home, "first run\n/exit\n");
+    // First session discovers main and second are exhausted and succeeds on third.
+    const first = await runCli(fake, workspace, home, "first run\n/exit\n", null);
     assert.equal(first.code, 0, first.stderr);
     assert.match(first.stdout, /Third ok\./);
     assert.equal(fake.completions().length, 3);
 
-    // Switch back to default and run a second session: it should skip cooling `second`
+    // Switch back to main and run a second session: it should skip cooling `second`
     // and jump straight to `third` without wasting a 429 request on `second`.
-    const switchBack = await runCli(fake, workspace, home, "/account use default\n/exit\n");
+    const switchBack = await runCli(fake, workspace, home, "/account use main\n/exit\n", null);
     assert.equal(switchBack.code, 0, switchBack.stderr);
-    const second = await runCli(fake, workspace, home, "second run\n/exit\n");
+    const second = await runCli(fake, workspace, home, "second run\n/exit\n", null);
     assert.equal(second.code, 0, second.stderr);
     assert.match(second.stdout, /Third again\./);
-    assert.equal(fake.completions().length, 5, "should only hit default then jump straight to third");
+    assert.equal(fake.completions().length, 5, "should only hit main then jump straight to third");
     assert.match(cookieOf(fake.completions()[3]!), new RegExp(DEFAULT_KEY));
     assert.match(cookieOf(fake.completions()[4]!), new RegExp(THIRD_KEY));
+  });
+
+  it("treats an environment sessionKey as an unsaved startup credential, not a default account", async () => {
+    const { fake, home, workspace } = await setup("env-unsaved", [{ text: "Hi." }], { second: SECOND_KEY }, "second");
+    const result = await runCli(fake, workspace, home, "hello\n/account list\n/exit\n", DEFAULT_KEY);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stderr, /Current: not saved .* free@example\.com/);
+    assert.doesNotMatch(result.stderr, /^\s+default\b/m);
+    assert.match(cookieOf(fake.completions()[0]!), new RegExp(DEFAULT_KEY));
+    const cfg = await loadConfig(getConfigPaths({ RAPTOR_HOME: home, HOME: home, USERPROFILE: home }));
+    assert.deepEqual(cfg, { accounts: { second: SECOND_KEY }, activeAccount: "second" });
   });
 });

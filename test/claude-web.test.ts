@@ -690,3 +690,33 @@ describe("ClaudeWebClient against a fake claude.ai", () => {
     }
   });
 });
+
+describe("hermetic test guard", () => {
+  it("refuses live claude.ai hosts under RAPTOR_TEST while allowing loopback and explicit opt-out", () => {
+    assert.throws(
+      () => new ClaudeWebClient({ cookie: "sk-ant-sid01-test", baseUrl: "https://claude.ai", env: { RAPTOR_TEST: "1" } }),
+      (err: unknown) => {
+        assert.ok(err instanceof ClaudeWebError);
+        assert.equal(err.kind, "network");
+        assert.match(err.message, /Refusing to contact/);
+        return true;
+      },
+    );
+    assert.doesNotThrow(
+      () =>
+        new ClaudeWebClient({
+          cookie: "sk-ant-sid01-test",
+          baseUrl: "http://127.0.0.1:9",
+          env: { RAPTOR_TEST: "1" },
+        }),
+    );
+    assert.doesNotThrow(
+      () =>
+        new ClaudeWebClient({
+          cookie: "sk-ant-sid01-test",
+          baseUrl: "https://claude.ai",
+          env: { RAPTOR_TEST: "1", RAPTOR_ALLOW_LIVE: "1" },
+        }),
+    );
+  });
+});

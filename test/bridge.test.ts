@@ -33,7 +33,7 @@ async function startBridge(script: FakeTurn[], opts: BridgeOptions = {}) {
   const child = spawn(process.execPath, [cliPath, "--bridge", ...(opts.args ?? [])], {
     cwd,
     env: {
-      ...env, RAPTOR_HOME: home, RAPTOR_NOTIFY: "off", CLAUDE_BASE_URL: fake.url,
+      ...env, RAPTOR_HOME: home, RAPTOR_NOTIFY: "off", RAPTOR_TEST: "1", NODE_ENV: "test", CLAUDE_BASE_URL: fake.url,
       ...(sessionKey ? { CLAUDE_SESSION_KEY: sessionKey } : {}),
     },
     windowsHide: true,
@@ -86,7 +86,8 @@ describe("desktop bridge", () => {
       await bridge.next("idle");
       const catalog = await bridge.next("catalog");
       assert.ok(catalog.models.length > 0);
-      assert.deepEqual(catalog.accounts, ["default"]);
+      assert.deepEqual(catalog.accounts, []);
+      assert.equal(catalog.account, "");
       assert.ok(!JSON.stringify(bridge.events).includes("sk-ant-sid01-test"));
 
       bridge.send({ type: "complete", id: 7, line: "/comp" });
@@ -124,7 +125,8 @@ describe("desktop bridge", () => {
       assert.equal(save.kind, "confirm");
       bridge.send({ type: "answer", id: save.id, value: "n" });
       const catalog = await bridge.next("catalog");
-      assert.equal(catalog.account, "default");
+      assert.equal(catalog.account, "");
+      assert.deepEqual(catalog.accounts, []);
       assert.ok(catalog.models.length > 0);
     } finally {
       await bridge.stop();

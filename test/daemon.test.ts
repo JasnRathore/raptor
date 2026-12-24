@@ -52,6 +52,8 @@ async function harness(turns: FakeTurn[], options: { sessionKey?: string | null;
   const env: NodeJS.ProcessEnv = {
     ...baseEnv,
     RAPTOR_HOME: home,
+    RAPTOR_TEST: "1",
+    NODE_ENV: "test",
     RAPTOR_NOTIFY: "off",
     RAPTOR_DAEMON_IDLE_MS: "250",
     CLAUDE_BASE_URL: fake.url,

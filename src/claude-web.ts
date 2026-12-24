@@ -1,4 +1,5 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
+import { isHermeticTest, isLoopbackUrl } from "./env.js";
 import { defaultWebFetch } from "./node-fetch.js";
 
 export const CLAUDE_WEB_BASE_URL = "https://claude.ai";
@@ -173,6 +174,11 @@ export interface ClaudeWebClientOptions {
   fetch?: typeof fetch;
   userAgent?: string;
   timezone?: string;
+  /** Stable installation identity, persisted outside rotating session keys. */
+  anonymousId?: string;
+  deviceId?: string;
+  /** Environment used for the hermetic live-network guard. Defaults to process.env. */
+  env?: NodeJS.ProcessEnv;
   /** Called whenever the cookie jar changes (Set-Cookie from claude.ai). */
   onCookieChange?: (cookieHeader: string) => void;
 }
@@ -227,13 +233,11 @@ function getSetCookies(headers: Headers): string[] {
 // Parsing helpers
 // ---------------------------------------------------------------------------
 
-function uuidFromSeed(seed: string, namespace: string): string {
-  const bytes = createHash("sha256").update(namespace).update("\0").update(seed).digest();
-  bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x50;
-  bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80;
-  const hex = bytes.subarray(0, 16).toString("hex");
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
-}
+/** Used only when a caller did not pass the persisted installation identity. */
+const FALLBACK_INSTALL_IDENTITY = {
+  anonymousId: `claudeai.v1.${randomUUID()}`,
+  deviceId: randomUUID(),
+};
 
 function resolveTimezone(timezone?: string): string {
   if (timezone && timezone.trim().length > 0) return timezone.trim();
@@ -440,6 +444,12 @@ export class ClaudeWebClient {
 
   constructor(opts: ClaudeWebClientOptions) {
     this.baseUrl = (opts.baseUrl ?? CLAUDE_WEB_BASE_URL).replace(/\/+$/, "");
+    if (isHermeticTest(opts.env) && !isLoopbackUrl(this.baseUrl)) {
+      throw new ClaudeWebError(
+        "network",
+        `Refusing to contact ${this.baseUrl} while RAPTOR_TEST/NODE_ENV=test is set. Set RAPTOR_ALLOW_LIVE=1 to override.`,
+      );
+    }
     this.fetchImpl = opts.fetch ?? defaultWebFetch();
     this.userAgent = opts.userAgent ?? DEFAULT_USER_AGENT;
     this.timezone = resolveTimezone(opts.timezone);
@@ -447,9 +457,8 @@ export class ClaudeWebClient {
 
     const normalized = normalizeCookieInput(opts.cookie);
     for (const [name, value] of parseCookieHeader(normalized)) this.cookieJar.set(name, value);
-    const seed = this.cookieJar.get("sessionKey") ?? normalized;
-    this.anonId = `claudeai.v1.${uuidFromSeed(seed, "anonymous")}`;
-    this.deviceId = uuidFromSeed(seed, "device");
+    this.anonId = opts.anonymousId?.trim() || FALLBACK_INSTALL_IDENTITY.anonymousId;
+    this.deviceId = opts.deviceId?.trim() || FALLBACK_INSTALL_IDENTITY.deviceId;
   }
 
   /** Current cookie header, including any cookies claude.ai set on earlier responses. */

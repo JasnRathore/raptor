@@ -6,10 +6,10 @@ import { Button } from "@/components/ui/button";
 import { ProjectIcon } from "@/components/project-icon";
 import { SessionIcon } from "@/components/session-icon";
 import { SessionRow } from "@/components/session-row";
-import { UsageMeter } from "@/components/usage-meter";
+import { UsageMeter, readCachedUsage } from "@/components/usage-meter";
 import { cn } from "@/lib/utils";
 import { folderKey, folderName, type Session, type Usage } from "@/bridge";
-import type { State } from "@/state";
+import { usageAccountKey, type AccountUsage, type State } from "@/state";
 
 export type LiveInfo = { sessionId: string | null; busy: boolean; live: boolean; account?: string };
 
@@ -18,6 +18,7 @@ type Props = {
   deleteProject: (path: string) => void;
   usage: Usage | null | undefined;
   usageAt?: number;
+  usageByAccount: Record<string, AccountUsage>;
   state: State; selectedId?: string | null; cwd: string; mini: boolean; live: LiveInfo[];
   projects: string[]; newSession: (path: string) => void;
   openFolder: () => void; search: () => void; openSettings: () => void; settingsOpen?: boolean; command: (text: string) => void; open: (session: Session) => void;
@@ -47,7 +48,7 @@ const branch = [
 
 const initial = (text: string) => (text.match(/[\p{L}\p{N}]/u)?.[0] ?? "?").toUpperCase();
 
-export function Sidebar({ renameSession, deleteSession, deleteProject, usage, usageAt, state, selectedId, cwd, mini, live, projects: opened, newSession, openFolder, search, openSettings, settingsOpen, command, open }: Props) {
+export function Sidebar({ renameSession, deleteSession, deleteProject, usage, usageAt, usageByAccount, state, selectedId, cwd, mini, live, projects: opened, newSession, openFolder, search, openSettings, settingsOpen, command, open }: Props) {
   const { catalog, busy } = state;
   const selected = selectedId !== undefined ? selectedId : catalog?.sessionId;
   const accounts = catalog?.accounts ?? [];
@@ -60,7 +61,8 @@ export function Sidebar({ renameSession, deleteSession, deleteProject, usage, us
 
   const account = (trigger: string, label: React.ReactNode, wrapper?: string) => (
     <>
-      <Combobox label="Account" value={catalog?.account ?? ""} options={accounts.map((a) => ({ id: a, name: a }))}
+      <Combobox label="Account" value={catalog?.account ?? ""}
+        options={accounts.map((a) => ({ id: a, name: a, usage: usageByAccount[a]?.usage ?? readCachedUsage(a)?.usage ?? null }))}
         disabled={busy} onChange={useAccount} className={trigger} wrapperClassName={wrapper}
         actions={[
           { label: "Sign in with browser", icon: <LogIn />, run: () => setAdding("login") },
@@ -97,7 +99,7 @@ export function Sidebar({ renameSession, deleteSession, deleteProject, usage, us
             </div>
           ))}
         </nav>
-        {catalog && <UsageMeter account={catalog.account} usage={usage} fetchedAt={usageAt} mini />}
+        {catalog && <UsageMeter account={usageAccountKey(catalog.account)} usage={usage} fetchedAt={usageAt} mini />}
         {account("text-muted-foreground hover:text-foreground size-8 p-0", <UserRound className="size-4" />)}
       </div>
     );
@@ -151,8 +153,8 @@ export function Sidebar({ renameSession, deleteSession, deleteProject, usage, us
           </div>
         ))}
       </nav>
-      {catalog && <UsageMeter account={catalog.account} usage={usage} fetchedAt={usageAt} mini={false} />}
-      {account("w-full justify-between border", <><span className="truncate">{catalog?.account ?? "Account"}</span><ChevronsUpDown className="size-3.5 shrink-0 opacity-50" /></>)}
+      {catalog && <UsageMeter account={usageAccountKey(catalog.account)} usage={usage} fetchedAt={usageAt} mini={false} />}
+      {account("w-full justify-between border", <><span className="truncate">{catalog?.account || "Environment"}</span><ChevronsUpDown className="size-3.5 shrink-0 opacity-50" /></>)}
     </div>
   );
 }

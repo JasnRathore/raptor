@@ -694,6 +694,8 @@ test("remote TUI attaches to a daemon session, forwards input and modal answers,
   const env: NodeJS.ProcessEnv = {
     ...baseEnv,
     RAPTOR_HOME: home,
+    RAPTOR_TEST: "1",
+    NODE_ENV: "test",
     RAPTOR_NOTIFY: "off",
     RAPTOR_DAEMON_IDLE_MS: "400",
     CLAUDE_BASE_URL: fake.url,

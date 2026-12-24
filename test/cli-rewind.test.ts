@@ -15,7 +15,7 @@ async function run(script: FakeTurn[], stdin: string): Promise<{ fake: FakeClaud
   const root = await fsp.mkdtemp(path.join(os.tmpdir(), "raptor-rewind-"));
   const env: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(process.env)) if (!/^(ANTHROPIC_|CLAUDE|CODEMODE_|RAPTOR_)/i.test(k)) env[k] = v;
-  Object.assign(env, { NO_COLOR: "1", CLAUDE_SESSION_KEY: KEY, CLAUDE_BASE_URL: fake.url, RAPTOR_HOME: path.join(root, "home") });
+  Object.assign(env, { NO_COLOR: "1", RAPTOR_TEST: "1", NODE_ENV: "test", CLAUDE_SESSION_KEY: KEY, CLAUDE_BASE_URL: fake.url, RAPTOR_HOME: path.join(root, "home") });
   await fsp.mkdir(path.join(root, "ws"));
   let output = "";
   await new Promise<void>((resolve, reject) => {

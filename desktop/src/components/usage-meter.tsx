@@ -4,11 +4,11 @@ import { cn } from "@/lib/utils";
 import type { Usage } from "@/bridge";
 
 /** Keep the last report of each account (with its fetch time) to show while loading or if asking fails. */
-type CachedUsage = { usage: Usage; fetchedAt: number };
+export type CachedUsage = { usage: Usage; fetchedAt: number };
 
 const STALE_AFTER_MS = 10 * 60 * 1000;
 
-function readCachedUsage(account: string): CachedUsage | null {
+export function readCachedUsage(account: string): CachedUsage | null {
   try {
     const raw = JSON.parse(localStorage.getItem("usage:" + account) ?? "null") as unknown;
     if (raw === null || typeof raw !== "object") return null;
@@ -52,25 +52,7 @@ const resetText = (at: number, now: number) => {
   return "resets " + new Date(at).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
 };
 
-export function UsageMeter({
-  account,
-  usage,
-  fetchedAt,
-  mini,
-}: {
-  account: string;
-  usage: Usage | null | undefined;
-  fetchedAt?: number;
-  mini: boolean;
-}) {
-  const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 30000);
-    return () => clearInterval(timer);
-  }, []);
-  const entry = lastReport(account, usage, fetchedAt);
-  const report = entry?.usage ?? null;
-  const isStale = entry !== null && (entry.cached || (entry.fetchedAt > 0 && now - entry.fetchedAt >= STALE_AFTER_MS));
+function normalizeWindows(report: Usage | null | undefined, now: number) {
   const windows = (report?.windows ?? []).flatMap((w) => {
     if (w.utilizationPercent === undefined) return [];
     // A window that has reset since the report starts again from zero.
@@ -96,6 +78,41 @@ export function UsageMeter({
       utilizationPercent: report.percent,
     });
   }
+  return windows;
+}
+
+/** Compact 5-hour and 7-day figures for the account picker. */
+export function usageSummary(usage: Usage | null | undefined, now = Date.now()): { short: string; percent: number }[] {
+  if (!usage) return [];
+  const windows = normalizeWindows(usage, now);
+  const five = windows.find((w) => ["5h", "five_hour", "limit"].includes(w.key));
+  const week = windows.find((w) => ["7d", "seven_day"].includes(w.key));
+  return [
+    ...(five ? [{ short: "5h", percent: five.percent }] : []),
+    ...(week ? [{ short: "7d", percent: week.percent }] : []),
+  ];
+}
+
+export function UsageMeter({
+  account,
+  usage,
+  fetchedAt,
+  mini,
+}: {
+  account: string;
+  usage: Usage | null | undefined;
+  fetchedAt?: number;
+  mini: boolean;
+}) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 30000);
+    return () => clearInterval(timer);
+  }, []);
+  const entry = lastReport(account, usage, fetchedAt);
+  const report = entry?.usage ?? null;
+  const isStale = entry !== null && (entry.cached || (entry.fetchedAt > 0 && now - entry.fetchedAt >= STALE_AFTER_MS));
+  const windows = normalizeWindows(report, now);
   const color = (percent: number) => (percent >= 90 ? "bg-destructive" : "bg-brand");
   const describe = (w: (typeof windows)[number]) =>
     w.label + ": " + w.percent + "% used" + (w.resetsAtMs ? ", " + resetText(w.resetsAtMs, now) : "") + (isStale && entry ? " (" + ageText(entry.fetchedAt, now) + ")" : "");

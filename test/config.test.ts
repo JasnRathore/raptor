@@ -6,13 +6,16 @@ import { after, before, describe, it } from "node:test";
 import {
   clearConfig,
   getConfigPaths,
+  isValidAccountName,
   loadConfig,
   loadHistory,
+  loadOrCreateInstallIdentity,
   resolveCookie,
   saveAccount,
+  saveAccountIfCurrent,
   saveActiveAccount,
-  saveConfigCookie,
   saveHistory,
+  uniqueAccountName,
 } from "../src/config.js";
 
 describe("config paths", () => {
@@ -29,11 +32,28 @@ describe("config paths", () => {
   });
 });
 
+describe("account names", () => {
+  it("rejects the reserved old sentinel and picks unique real names", () => {
+    assert.equal(isValidAccountName("work"), true);
+    assert.equal(isValidAccountName("a.b_c-1"), true);
+    assert.equal(isValidAccountName("default"), false);
+    assert.equal(isValidAccountName("Default"), false);
+    assert.equal(isValidAccountName("bad name"), false);
+    assert.equal(isValidAccountName("-leading"), false);
+    assert.equal(isValidAccountName("x".repeat(33)), false);
+    assert.equal(uniqueAccountName({}), "main");
+    assert.equal(uniqueAccountName({ main: "x" }), "main-2");
+    assert.equal(uniqueAccountName({ main: "x", "main-2": "y" }), "main-3");
+  });
+});
+
 describe("resolveCookie", () => {
   it("returns null without any credential", () => {
     assert.equal(resolveCookie({}, null), null);
     assert.equal(resolveCookie({ CLAUDE_COOKIE: "cf_clearance=abc" }, null), null);
     assert.equal(resolveCookie({}, {}), null);
+    assert.equal(resolveCookie({}, { accounts: { main: "file-key" } }), null, "no implicit default account");
+    assert.equal(resolveCookie({}, { accounts: { main: "file-key" }, activeAccount: "missing" }), null);
   });
 
   it("accepts a bare sessionKey, sessionKey=..., and a full Cookie header", () => {
@@ -65,19 +85,18 @@ describe("resolveCookie", () => {
     assert.equal(cred?.cookie, "cf_clearance=cf1; sessionKey=abc");
   });
 
-  it("prefers environment variables over the saved config", () => {
-    const cred = resolveCookie({ CLAUDE_SESSION_KEY: "env-key" }, { sessionKey: "file-key" });
+  it("prefers environment variables over the saved active account", () => {
+    const cred = resolveCookie(
+      { CLAUDE_SESSION_KEY: "env-key" },
+      { accounts: { main: "file-key" }, activeAccount: "main" },
+    );
     assert.equal(cred?.source, "env:CLAUDE_SESSION_KEY");
     assert.equal(cred?.sessionKey, "env-key");
   });
 
-  it("falls back to the saved config (sessionKey or cookie field)", () => {
-    const a = resolveCookie({}, { sessionKey: "file-key" });
-    assert.deepEqual(a, { cookie: "sessionKey=file-key", source: "config", sessionKey: "file-key" });
-    const b = resolveCookie({}, { cookie: "sessionKey=sk-ant-sid01-x; __cf_bm=y" });
-    assert.equal(b?.sessionKey, "sk-ant-sid01-x");
-    assert.match(b?.cookie ?? "", /sessionKey=sk-ant-sid01-x/);
-    assert.match(b?.cookie ?? "", /__cf_bm=y/);
+  it("falls back to the saved active named account", () => {
+    const a = resolveCookie({}, { accounts: { main: "file-key", work: "other-key" }, activeAccount: "work" });
+    assert.deepEqual(a, { cookie: "sessionKey=other-key", source: "config", sessionKey: "other-key" });
   });
 });
 
@@ -102,29 +121,33 @@ describe("config file", () => {
     assert.equal(await loadConfig(getConfigPaths({ RAPTOR_HOME: badHome })), null);
   });
 
-  it("saves only the sessionKey value and loads it back", async () => {
+  it("saves only the sessionKey value under a named account and loads it back", async () => {
     const home = path.join(tmp, "roundtrip");
     const paths = getConfigPaths({ RAPTOR_HOME: home });
-    await saveConfigCookie(paths, "sessionKey=sk-ant-sid01-rotated; __cf_bm=zzz");
+    await saveAccount(paths, "main", "sessionKey=sk-ant-sid01-rotated; __cf_bm=zzz");
 
     const raw = JSON.parse(await fsp.readFile(paths.file, "utf8")) as Record<string, unknown>;
-    assert.deepEqual(raw, { sessionKey: "sk-ant-sid01-rotated" });
+    assert.deepEqual(raw, { accounts: { main: "sk-ant-sid01-rotated" } });
 
+    await saveActiveAccount(paths, "main");
     const stored = await loadConfig(paths);
-    assert.deepEqual(stored, { sessionKey: "sk-ant-sid01-rotated" });
+    assert.deepEqual(stored, { accounts: { main: "sk-ant-sid01-rotated" }, activeAccount: "main" });
     const cred = resolveCookie({}, stored);
     assert.equal(cred?.sessionKey, "sk-ant-sid01-rotated");
   });
 
-  it("refuses to save a cookie without a sessionKey", async () => {
-    const paths = getConfigPaths({ RAPTOR_HOME: path.join(tmp, "nokey") });
-    await assert.rejects(saveConfigCookie(paths, "cf_clearance=abc"), /no sessionKey/i);
+  it("rejects bad and reserved account names and empty keys", async () => {
+    const paths = getConfigPaths({ RAPTOR_HOME: path.join(tmp, "bad-names") });
+    await assert.rejects(saveAccount(paths, "default", "sk-ant-sid01-x"));
+    await assert.rejects(saveAccount(paths, "Default", "sk-ant-sid01-x"));
+    await assert.rejects(saveAccount(paths, "has space", "sk-ant-sid01-x"));
+    await assert.rejects(saveAccount(paths, "ok", "cf_clearance=abc"), /no sessionKey/i);
   });
 
-  it("clearConfig removes the saved session (and tolerates a missing file)", async () => {
+  it("clearConfig removes all saved accounts (and tolerates a missing file)", async () => {
     const paths = getConfigPaths({ RAPTOR_HOME: path.join(tmp, "logout") });
-    await saveConfigCookie(paths, "sessionKey=sk-ant-sid01-keep");
-    assert.deepEqual(await loadConfig(paths), { sessionKey: "sk-ant-sid01-keep" });
+    await saveAccount(paths, "main", "sessionKey=sk-ant-sid01-keep");
+    assert.deepEqual(await loadConfig(paths), { accounts: { main: "sk-ant-sid01-keep" } });
 
     assert.equal(await clearConfig(paths), true);
     assert.equal(await loadConfig(paths), null);
@@ -132,24 +155,141 @@ describe("config file", () => {
     assert.equal(await clearConfig(paths), false);
   });
 
-  it("serializes concurrent updates from parallel sessions without losing accounts or the default key", async () => {
+  it("serializes concurrent updates from parallel sessions without losing accounts", async () => {
     const paths = getConfigPaths({ RAPTOR_HOME: path.join(tmp, "parallel") });
-    await saveConfigCookie(paths, "sessionKey=sk-ant-sid01-default");
+    await saveAccount(paths, "main", "sk-ant-sid01-main-old");
     const names = Array.from({ length: 12 }, (_, i) => "acct" + i);
     await saveAccount(paths, "acct3", "sk-ant-sid01-key-3");
     await Promise.all([
       ...names.map((n, i) => saveAccount(paths, n, "sk-ant-sid01-key-" + i)),
       saveActiveAccount(paths, "acct3"),
-      saveConfigCookie(paths, "sessionKey=sk-ant-sid01-rotated"),
+      saveAccountIfCurrent(paths, "main", "sessionKey=sk-ant-sid01-main-rotated", "sk-ant-sid01-main-old"),
     ]);
 
     const stored = await loadConfig(paths);
-    assert.equal(stored?.sessionKey, "sk-ant-sid01-rotated");
+    assert.equal(stored?.accounts?.main, "sk-ant-sid01-main-rotated");
     assert.equal(stored?.activeAccount, "acct3");
     for (const [i, name] of names.entries()) {
       assert.equal(stored?.accounts?.[name], "sk-ant-sid01-key-" + i);
     }
     assert.equal(existsSync(paths.file + ".lock"), false, "the lock file is cleaned up");
+  });
+
+  it("only saves a rotated key when the slot still holds the key the rotation started from", async () => {
+    const paths = getConfigPaths({ RAPTOR_HOME: path.join(tmp, "cas") });
+    await saveAccount(paths, "main", "sk-ant-sid01-old");
+    const first = await saveAccountIfCurrent(paths, "main", "sessionKey=sk-ant-sid01-new-a", "sk-ant-sid01-old");
+    assert.deepEqual(first, { saved: true, currentKey: "sk-ant-sid01-new-a", conflict: false });
+    const stale = await saveAccountIfCurrent(paths, "main", "sessionKey=sk-ant-sid01-new-b", "sk-ant-sid01-old");
+    assert.deepEqual(stale, { saved: false, currentKey: "sk-ant-sid01-new-a", conflict: true });
+    assert.equal((await loadConfig(paths))?.accounts?.main, "sk-ant-sid01-new-a");
+    const repeat = await saveAccountIfCurrent(paths, "main", "sessionKey=sk-ant-sid01-new-a", "sk-ant-sid01-old");
+    assert.deepEqual(repeat, { saved: false, currentKey: "sk-ant-sid01-new-a", conflict: false });
+
+    await saveAccount(paths, "work", "sk-ant-sid01-work-old");
+    const acct = await saveAccountIfCurrent(paths, "work", "sessionKey=sk-ant-sid01-work-new", "sk-ant-sid01-work-old");
+    assert.deepEqual(acct, { saved: true, currentKey: "sk-ant-sid01-work-new", conflict: false });
+    const acctStale = await saveAccountIfCurrent(paths, "work", "sessionKey=sk-ant-sid01-work-other", "sk-ant-sid01-work-old");
+    assert.deepEqual(acctStale, { saved: false, currentKey: "sk-ant-sid01-work-new", conflict: true });
+    assert.equal((await loadConfig(paths))?.accounts?.work, "sk-ant-sid01-work-new");
+  });
+
+  it("migrates a legacy top-level sessionKey to the main named account and persists the new shape", async () => {
+    const home = path.join(tmp, "legacy-session");
+    const paths = getConfigPaths({ RAPTOR_HOME: home });
+    await fsp.mkdir(home, { recursive: true });
+    await fsp.writeFile(path.join(home, "config.json"), JSON.stringify({ sessionKey: "sk-ant-sid01-legacy" }), "utf8");
+
+    const stored = await loadConfig(paths);
+    assert.deepEqual(stored, { accounts: { main: "sk-ant-sid01-legacy" }, activeAccount: "main" });
+    const raw = JSON.parse(await fsp.readFile(paths.file, "utf8")) as Record<string, unknown>;
+    assert.deepEqual(raw, { accounts: { main: "sk-ant-sid01-legacy" }, activeAccount: "main" });
+    assert.equal(resolveCookie({}, stored)?.sessionKey, "sk-ant-sid01-legacy");
+  });
+
+  it("migrates a legacy top-level cookie field", async () => {
+    const home = path.join(tmp, "legacy-cookie");
+    const paths = getConfigPaths({ RAPTOR_HOME: home });
+    await fsp.mkdir(home, { recursive: true });
+    await fsp.writeFile(
+      path.join(home, "config.json"),
+      JSON.stringify({ cookie: "sessionKey=sk-ant-sid01-cookie; __cf_bm=zzz" }),
+      "utf8",
+    );
+    assert.deepEqual(await loadConfig(paths), {
+      accounts: { main: "sk-ant-sid01-cookie" },
+      activeAccount: "main",
+    });
+  });
+
+  it("renames an old accounts.default entry and points activeAccount at it", async () => {
+    const home = path.join(tmp, "legacy-default-slot");
+    const paths = getConfigPaths({ RAPTOR_HOME: home });
+    await fsp.mkdir(home, { recursive: true });
+    await fsp.writeFile(
+      path.join(home, "config.json"),
+      JSON.stringify({ accounts: { default: "sk-ant-sid01-def", work: "sk-ant-sid01-work" }, activeAccount: "default" }),
+      "utf8",
+    );
+    assert.deepEqual(await loadConfig(paths), {
+      accounts: { main: "sk-ant-sid01-def", work: "sk-ant-sid01-work" },
+      activeAccount: "main",
+    });
+  });
+
+  it("does not duplicate a legacy key shared by accounts.default and the top-level sessionKey", async () => {
+    const home = path.join(tmp, "legacy-same-key");
+    const paths = getConfigPaths({ RAPTOR_HOME: home });
+    await fsp.mkdir(home, { recursive: true });
+    await fsp.writeFile(
+      path.join(home, "config.json"),
+      JSON.stringify({
+        sessionKey: "sk-ant-sid01-shared",
+        accounts: { default: "sk-ant-sid01-shared" },
+        activeAccount: "default",
+      }),
+      "utf8",
+    );
+    assert.deepEqual(await loadConfig(paths), {
+      accounts: { main: "sk-ant-sid01-shared" },
+      activeAccount: "main",
+    });
+  });
+
+  it("preserves named accounts and activeAccount while migrating a top-level sessionKey", async () => {
+    const home = path.join(tmp, "legacy-mixed");
+    const paths = getConfigPaths({ RAPTOR_HOME: home });
+    await fsp.mkdir(home, { recursive: true });
+    await fsp.writeFile(
+      path.join(home, "config.json"),
+      JSON.stringify({
+        sessionKey: "sk-ant-sid01-top",
+        accounts: { main: "sk-ant-sid01-named-main", work: "sk-ant-sid01-work" },
+        activeAccount: "work",
+      }),
+      "utf8",
+    );
+    assert.deepEqual(await loadConfig(paths), {
+      accounts: {
+        main: "sk-ant-sid01-named-main",
+        work: "sk-ant-sid01-work",
+        "main-2": "sk-ant-sid01-top",
+      },
+      activeAccount: "work",
+    });
+  });
+
+  it("keeps one install identity across loads, independent of the session key", async () => {
+    const paths = getConfigPaths({ RAPTOR_HOME: path.join(tmp, "identity") });
+    const first = await loadOrCreateInstallIdentity(paths);
+    const second = await loadOrCreateInstallIdentity(paths);
+    assert.deepEqual(second, first);
+    assert.match(first.anonymousId, /^claudeai\.v1\.[0-9a-f-]{36}$/);
+    assert.match(first.deviceId, /^[0-9a-f-]{36}$/);
+    assert.equal(existsSync(paths.identityFile), true);
+
+    await saveAccount(paths, "main", "sessionKey=sk-ant-sid01-rotated");
+    assert.deepEqual(await loadOrCreateInstallIdentity(paths), first);
   });
 });
 
