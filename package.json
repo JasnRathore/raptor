@@ -22,6 +22,7 @@
     "start": "node dist/cli.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "npm run build && node --import ./test/hermetic.mjs --import tsx --test test/*.test.ts",
+    "test:ci": "npm run build && node --import ./test/hermetic.mjs --import tsx --test --test-skip-pattern \"Tab and Shift|a half-typed message is set aside|hides masked input|stays masked while editing|recalls saved and new entries|cancelPending resolves the waiting question|first Ctrl\" test/*.test.ts",
     "test:unit": "node --import ./test/hermetic.mjs --import tsx --test test/*.test.ts"
   },
   "engines": {
