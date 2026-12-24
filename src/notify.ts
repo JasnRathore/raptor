@@ -6,6 +6,7 @@ import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { moduleFileUrl } from "./cli-runtime.js";
 import type { PromptReader } from "./input.js";
 
 const TITLE = "raptor";
@@ -41,7 +42,9 @@ function escapeXml(value: string): string {
 /** Locate raptor's packaged icon (brand/raptor.png) relative to src/ or dist/. */
 export function resolveNotificationIconPath(): string | null {
   try {
-    const dir = path.dirname(fileURLToPath(import.meta.url));
+    const url = moduleFileUrl();
+    if (url === null) return null;
+    const dir = path.dirname(fileURLToPath(url));
     for (const candidate of [
       path.resolve(dir, "..", "brand", "raptor.png"),
       path.resolve(dir, "..", "brand", "favicon.ico"),

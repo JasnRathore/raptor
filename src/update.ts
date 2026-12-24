@@ -6,15 +6,16 @@
  * platform. The manifest URL comes from `RAPTOR_UPDATE_URL` or `config.json`'s
  * `updateUrl` field (saved by Settings or `raptor update --set-source`).
  */
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { promises as fsp } from "node:fs";
+import { existsSync, promises as fsp } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { getConfigPaths, loadConfig, saveUpdateUrl, type ConfigPaths } from "./config.js";
 import { envVar, isHermeticTest, isLoopbackUrl } from "./env.js";
 import { defaultWebFetch } from "./node-fetch.js";
 import { compareVersions, parseVersion } from "./tui-runtime.js";
+import { isStandaloneExecutable, sameExecutablePath } from "./cli-runtime.js";
 
 export const MAX_MANIFEST_BYTES = 256 * 1024;
 export const MAX_UPDATE_ASSET_BYTES = 256 * 1024 * 1024;
@@ -37,6 +38,8 @@ export interface UpdateManifest {
   notes: string | null;
   publishedAt: string | null;
   cli: UpdateAsset | null;
+  /** Standalone CLI executable for this platform (`cliExecutable.windows`, ...). */
+  cliExecutable: UpdateAsset | null;
   /** Asset for this platform, already selected from the manifest's desktop map. */
   desktop: UpdateAsset | null;
   /** Optional installer assets for this platform (for example `msi` and `nsis`). */
@@ -54,6 +57,7 @@ export interface UpdateCheckResult {
   publishedAt: string | null;
   platform: NodeJS.Platform;
   cliAsset: boolean;
+  cliExecutableAsset: boolean;
   desktopAsset: boolean;
   /** Names of installer assets listed for this platform, e.g. `["msi", "nsis"]`. */
   installers: string[];
@@ -184,10 +188,11 @@ export function parseUpdateManifest(
   const publishedAt =
     typeof obj["publishedAt"] === "string" && obj["publishedAt"].trim().length > 0 ? obj["publishedAt"].trim() : null;
   const cli = parseAsset(obj["cli"], manifestUrl);
+  const cliExecutable = parseDesktopAsset(obj["cliExecutable"], manifestUrl, platform);
   const desktop = parseDesktopAsset(obj["desktop"], manifestUrl, platform);
   const installers = parseInstallerAssets(obj["installers"], manifestUrl, platform);
   return {
-    manifest: { version, notes, publishedAt, cli, desktop, installers },
+    manifest: { version, notes, publishedAt, cli, cliExecutable, desktop, installers },
   };
 }
 
@@ -260,6 +265,7 @@ export async function loadUpdate(opts: UpdateCheckOptions): Promise<LoadedUpdate
     publishedAt: null,
     platform,
     cliAsset: false,
+    cliExecutableAsset: false,
     desktopAsset: false,
     installers: [],
   };
@@ -302,6 +308,7 @@ export async function loadUpdate(opts: UpdateCheckOptions): Promise<LoadedUpdate
       notes: manifest.notes,
       publishedAt: manifest.publishedAt,
       cliAsset: manifest.cli !== null,
+      cliExecutableAsset: manifest.cliExecutable !== null,
       desktopAsset: manifest.desktop !== null,
       installers: Object.keys(manifest.installers),
     },
@@ -313,7 +320,16 @@ export async function checkForUpdate(opts: UpdateCheckOptions): Promise<UpdateCh
   return (await loadUpdate(opts)).result;
 }
 
-async function replaceCliFile(target: string, bytes: Buffer): Promise<void> {
+async function replaceCliFile(
+  target: string,
+  bytes: Buffer,
+  opts: {
+    standalone: boolean;
+    platform: NodeJS.Platform;
+    waitPid: number;
+    runningExecutable: string;
+  },
+): Promise<boolean> {
   let resolvedTarget = target;
   try {
     resolvedTarget = await fsp.realpath(target);
@@ -330,9 +346,21 @@ async function replaceCliFile(target: string, bytes: Buffer): Promise<void> {
     throw new Error("Could not find the installed CLI at " + resolvedTarget + ".");
   }
   if (!stat.isFile()) throw new Error("The installed CLI path is not a file: " + resolvedTarget);
+  const mode = stat.mode & 0o777;
+  if (
+    opts.platform === "win32" &&
+    opts.standalone &&
+    sameExecutablePath(resolvedTarget, opts.runningExecutable, opts.platform)
+  ) {
+    // A running Windows executable cannot be replaced in place. Stage the new
+    // file beside it and let a detached helper swap it after this process exits.
+    const staged = `${resolvedTarget}.update-new`;
+    await fsp.writeFile(staged, bytes, { mode: mode || 0o755 });
+    await scheduleFileSwap(resolvedTarget, staged, opts.waitPid, false, opts.platform);
+    return true;
+  }
   const temp = `${resolvedTarget}.${process.pid}.${Date.now().toString(36)}.update`;
   const backup = `${resolvedTarget}.${process.pid}.old`;
-  const mode = stat.mode & 0o777;
   await fsp.writeFile(temp, bytes, { mode: mode || 0o755 });
   try {
     await fsp.chmod(temp, mode || 0o755);
@@ -352,6 +380,7 @@ async function replaceCliFile(target: string, bytes: Buffer): Promise<void> {
     await fsp.rm(temp, { force: true }).catch(() => {});
     throw new Error("Could not replace the CLI file: " + (err instanceof Error ? err.message : String(err)));
   }
+  return false;
 }
 
 function psQuote(value: string): string {
@@ -362,17 +391,23 @@ function shQuote(value: string): string {
   return "'" + value.replace(/'/g, "'\\''") + "'";
 }
 
-async function scheduleDesktopSwap(
+/** Full path to Windows PowerShell so the helper works even with a sparse PATH. */
+function windowsPowerShellPath(): string {
+  const root = process.env["SystemRoot"] ?? process.env["windir"] ?? "C:\\Windows";
+  const candidate = path.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  return existsSync(candidate) ? candidate : "powershell.exe";
+}
+
+async function scheduleFileSwap(
   target: string,
   newFile: string,
-  desktopPid: number | undefined,
+  waitPid: number | undefined,
   restart: boolean,
   platform: NodeJS.Platform,
 ): Promise<void> {
   const nonce = `${Date.now().toString(36)}-${process.pid}`;
   if (platform === "win32") {
-    const scriptPath = path.join(os.tmpdir(), `raptor-update-${nonce}.ps1`);
-    const pid = desktopPid ?? 0;
+    const pid = waitPid ?? 0;
     const script = [
       "$ErrorActionPreference = 'SilentlyContinue'",
       `$target = ${psQuote(target)}`,
@@ -390,19 +425,40 @@ async function scheduleDesktopSwap(
       "}",
       ...(restart ? ["Start-Process -FilePath $target"] : []),
       "Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue",
-      "Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue",
     ].join("\r\n");
-    await fsp.writeFile(scriptPath, script, "utf8");
-    const child = spawn(
-      "powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", scriptPath],
-      { detached: true, stdio: "ignore", windowsHide: true },
+    // A detached PowerShell process exits without running the script on
+    // Windows, so let a short-lived parent start the hidden helper with
+    // Start-Process and return; the helper outlives the updater.
+    const innerEncoded = Buffer.from(script, "utf16le").toString("base64");
+    const helperArgs = [
+      "-NoProfile",
+      "-NonInteractive",
+      "-ExecutionPolicy",
+      "Bypass",
+      "-WindowStyle",
+      "Hidden",
+      "-EncodedCommand",
+      innerEncoded,
+    ].join(" ");
+    const launcher = [
+      "Start-Process -FilePath (Get-Process -Id $PID).Path",
+      `-ArgumentList ${psQuote(helperArgs)}`,
+      "-WindowStyle Hidden",
+    ].join(" ");
+    const launcherEncoded = Buffer.from(launcher, "utf16le").toString("base64");
+    const started = spawnSync(
+      windowsPowerShellPath(),
+      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", launcherEncoded],
+      { stdio: "ignore", windowsHide: true, timeout: 15_000 },
     );
-    child.unref();
+    if (started.error !== undefined || started.status !== 0) {
+      const detail = started.error?.message ?? `exit code ${started.status ?? "unknown"}`;
+      throw new Error("Could not start the Windows update helper: " + detail);
+    }
     return;
   }
   const scriptPath = path.join(os.tmpdir(), `raptor-update-${nonce}.sh`);
-  const pid = desktopPid ?? 0;
+  const pid = waitPid ?? 0;
   const old = target + ".old";
   const script = [
     "#!/bin/sh",
@@ -424,6 +480,12 @@ export interface InstallUpdateOptions {
   previousVersion: string;
   manifest: UpdateManifest;
   cliTarget?: string;
+  /** Overrides standalone detection (defaults to the current process). */
+  standalone?: boolean;
+  /** Process to wait for before replacing the running executable (defaults to this process). */
+  cliPid?: number;
+  /** Overrides the running executable path used for Windows self-replacement detection. */
+  runningExecutable?: string;
   desktopExe?: string;
   desktopPid?: number;
   restart?: boolean;
@@ -436,6 +498,7 @@ export interface InstallUpdateResult {
   previousVersion: string;
   version: string;
   cliUpdated: boolean;
+  cliScheduled: boolean;
   desktopUpdated: boolean;
   desktopScheduled: boolean;
   restarting: boolean;
@@ -447,20 +510,28 @@ export async function installUpdate(opts: InstallUpdateOptions): Promise<Install
   const platform = opts.platform ?? process.platform;
   const fetchImpl = opts.fetchImpl ?? defaultWebFetch(env);
   const headers = { "user-agent": "raptor-update/" + opts.previousVersion };
+  const standalone = opts.standalone ?? isStandaloneExecutable();
   let cliUpdated = false;
+  let cliScheduled = false;
   let desktopUpdated = false;
   let desktopScheduled = false;
   const restarting = opts.restart === true;
 
-  if (opts.manifest.cli !== null) {
-    if (isHermeticTest(env) && !isLoopbackUrl(opts.manifest.cli.url)) {
+  const cliAsset = standalone ? opts.manifest.cliExecutable : opts.manifest.cli;
+  if (cliAsset !== null) {
+    if (isHermeticTest(env) && !isLoopbackUrl(cliAsset.url)) {
       throw new Error("Refusing to contact a non-loopback update URL while RAPTOR_TEST/NODE_ENV=test is set.");
     }
-    const bytes = await fetchBytes(fetchImpl, opts.manifest.cli.url, MAX_UPDATE_ASSET_BYTES, headers);
-    verifyAsset(opts.manifest.cli, bytes);
-    const cliTarget = opts.cliTarget ?? process.argv[1] ?? "";
+    const bytes = await fetchBytes(fetchImpl, cliAsset.url, MAX_UPDATE_ASSET_BYTES, headers);
+    verifyAsset(cliAsset, bytes);
+    const cliTarget = opts.cliTarget ?? (standalone ? process.execPath : process.argv[1] ?? "");
     if (cliTarget.length === 0) throw new Error("Could not determine the installed CLI path.");
-    await replaceCliFile(cliTarget, bytes);
+    cliScheduled = await replaceCliFile(cliTarget, bytes, {
+      standalone,
+      platform,
+      waitPid: opts.cliPid ?? process.pid,
+      runningExecutable: opts.runningExecutable ?? process.execPath,
+    });
     cliUpdated = true;
   }
 
@@ -478,12 +549,19 @@ export async function installUpdate(opts: InstallUpdateOptions): Promise<Install
     } catch {
       /* best effort (Windows) */
     }
-    await scheduleDesktopSwap(target, newFile, opts.desktopPid, restarting, platform);
+    await scheduleFileSwap(target, newFile, opts.desktopPid, restarting, platform);
     desktopUpdated = true;
     desktopScheduled = true;
   }
 
   if (!cliUpdated && !desktopUpdated) {
+    if (standalone) {
+      throw new Error(
+        opts.desktopExe !== undefined
+          ? "The update manifest has no standalone CLI executable or desktop asset for this platform."
+          : "The update manifest has no standalone CLI executable asset for this platform.",
+      );
+    }
     throw new Error(
       opts.desktopExe !== undefined
         ? "The update manifest has no CLI or desktop asset for this platform."
@@ -495,6 +573,7 @@ export async function installUpdate(opts: InstallUpdateOptions): Promise<Install
     previousVersion: opts.previousVersion,
     version: opts.manifest.version,
     cliUpdated,
+    cliScheduled,
     desktopUpdated,
     desktopScheduled,
     restarting: restarting && desktopScheduled,
@@ -521,6 +600,7 @@ export interface UpdateRuntime {
   fetchImpl?: typeof fetch;
   platform?: NodeJS.Platform;
   cliTarget?: string;
+  standalone?: boolean;
 }
 
 export async function runUpdateCommand(options: UpdateCommandOptions, runtime: UpdateRuntime): Promise<number> {
@@ -605,6 +685,7 @@ export async function runUpdateCommand(options: UpdateCommandOptions, runtime: U
       previousVersion: runtime.version,
       manifest,
       ...(runtime.cliTarget !== undefined ? { cliTarget: runtime.cliTarget } : {}),
+      ...(runtime.standalone !== undefined ? { standalone: runtime.standalone } : {}),
       ...(options.desktopExe !== undefined ? { desktopExe: options.desktopExe } : {}),
       ...(options.desktopPid !== undefined ? { desktopPid: options.desktopPid } : {}),
       restart: options.restart === true,
@@ -615,7 +696,13 @@ export async function runUpdateCommand(options: UpdateCommandOptions, runtime: U
     if (asJson) {
       print(JSON.stringify(installed));
     } else {
-      if (installed.cliUpdated) print(`Updated the raptor CLI to ${installed.version}.`);
+      if (installed.cliUpdated) {
+        print(
+          installed.cliScheduled
+            ? `Prepared the raptor CLI update to ${installed.version}; it will finish after this process exits.`
+            : `Updated the raptor CLI to ${installed.version}.`,
+        );
+      }
       if (installed.desktopUpdated) {
         print(
           installed.restarting

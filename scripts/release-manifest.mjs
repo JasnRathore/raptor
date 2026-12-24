@@ -35,6 +35,10 @@ if (cli === null) {
   process.exit(1);
 }
 
+const cliExecutable = {};
+const windowsCli = asset("raptor-windows-x64-cli.exe");
+if (windowsCli !== null) cliExecutable.windows = windowsCli;
+
 const desktop = {};
 const windows = asset("raptor-windows-x64.exe");
 if (windows !== null) desktop.windows = windows;
@@ -56,6 +60,7 @@ const manifest = {
   notes: (process.env.RELEASE_NOTES ?? `raptor ${version}`).trim(),
   publishedAt: new Date().toISOString(),
   cli,
+  ...(Object.keys(cliExecutable).length > 0 ? { cliExecutable } : {}),
   ...(Object.keys(desktop).length > 0 ? { desktop } : {}),
   ...(Object.keys(installers).length > 0 ? { installers } : {}),
 };

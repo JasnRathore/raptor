@@ -122,13 +122,15 @@ import {
 import { runDoctorCommand } from "./doctor.js";
 import { runPathsCommand } from "./paths.js";
 import { runUpdateCommand } from "./update.js";
+import { cliRuntime, moduleFileUrl } from "./cli-runtime.js";
 
-const require = createRequire(import.meta.url);
 declare const __RAPTOR_VERSION__: string | undefined;
 const pkg: { version: string } = (() => {
   if (typeof __RAPTOR_VERSION__ === "string" && __RAPTOR_VERSION__.length > 0) return { version: __RAPTOR_VERSION__ };
   try {
-    return require("../package.json") as { version: string };
+    const moduleUrl = moduleFileUrl();
+    if (moduleUrl === null) return { version: "0.0.0" };
+    return createRequire(moduleUrl)("../package.json") as { version: string };
   } catch {
     return { version: "0.0.0" };
   }
@@ -3832,9 +3834,10 @@ async function runEntry(argv: string[]): Promise<void> {
     const outcome = await runClientProxy(raw.slice(1));
     if (outcome === "done") return;
     const parsed = parseClientArgs(raw.slice(1));
+    const runtime = cliRuntime();
     const bridgeArgv = [
-      argv[0] ?? process.execPath,
-      argv[1] ?? "",
+      runtime.command,
+      runtime.entry,
       "--bridge",
       ...parsed.args,
       ...(parsed.resume !== undefined ? ["--resume", parsed.resume] : []),

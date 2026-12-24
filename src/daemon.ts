@@ -12,6 +12,13 @@ import http from "node:http";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { getConfigPaths, type ConfigPaths } from "./config.js";
+import {
+  cliExecArgs,
+  cliRuntimeFromEntry,
+  sameExecutablePath,
+  type CliRuntimeInfo,
+  type CliRuntimeMode,
+} from "./cli-runtime.js";
 import { promptNotificationMessage, sendNotification } from "./notify.js";
 
 export const DAEMON_PROTOCOL = 1;
@@ -31,6 +38,10 @@ export interface DaemonInfo {
   port: number;
   token: string;
   startedAt: string;
+  /** How this daemon runs workers; absent in daemon files from older CLIs. */
+  runtime?: CliRuntimeMode;
+  /** Script or executable the daemon was started from. */
+  entry?: string;
 }
 
 export interface DaemonSessionInfo {
@@ -201,7 +212,8 @@ export async function runDaemon(options: DaemonOptions = {}): Promise<void> {
 
   const token = randomBytes(32).toString("hex");
   const startedAt = nowIso();
-  const cliEntry = path.resolve(options.cliEntry ?? process.argv[1] ?? "");
+  const runtime = cliRuntimeFromEntry(options.cliEntry);
+  const cliEntry = runtime.entry;
   const idleExitMs =
     options.idleExitMs ?? (Number(envVar(env, "DAEMON_IDLE_MS")) > 0 ? Number(envVar(env, "DAEMON_IDLE_MS")) : DEFAULT_IDLE_EXIT_MS);
   const maxLogEvents =
@@ -537,12 +549,12 @@ export async function runDaemon(options: DaemonOptions = {}): Promise<void> {
   };
 
   const spawnWorker = (s: Session, args: string[], resume: string | null, continueSession: boolean): void => {
-    const workerArgs = [cliEntry, "--bridge", ...args];
+    const workerArgs = ["--bridge", ...args];
     if (resume !== null && resume.length > 0) workerArgs.push("--resume", resume);
     if (continueSession) workerArgs.push("--continue");
     let child: ChildProcess;
     try {
-      child = spawn(process.execPath, workerArgs, {
+      child = spawn(runtime.command, cliExecArgs(workerArgs, runtime), {
         cwd: s.cwd,
         env: { ...env },
         stdio: ["pipe", "pipe", "pipe"],
@@ -928,7 +940,15 @@ export async function runDaemon(options: DaemonOptions = {}): Promise<void> {
     await cleanupFiles();
     throw new Error("Could not determine the daemon port.");
   }
-  info = { protocol: DAEMON_PROTOCOL, pid: process.pid, port: address.port, token, startedAt };
+  info = {
+    protocol: DAEMON_PROTOCOL,
+    pid: process.pid,
+    port: address.port,
+    token,
+    startedAt,
+    runtime: runtime.mode,
+    entry: cliEntry,
+  };
   await writeDaemonInfo(files.info, info);
 
   const onSignal = (): void => {
@@ -963,12 +983,16 @@ export async function readDaemonInfo(env: NodeJS.ProcessEnv = process.env): Prom
     ) {
       return null;
     }
+    const runtime = obj.runtime === "node" || obj.runtime === "standalone" ? obj.runtime : undefined;
+    const entry = typeof obj.entry === "string" && obj.entry.length > 0 ? obj.entry : undefined;
     return {
       protocol: typeof obj.protocol === "number" ? obj.protocol : 1,
       pid: obj.pid,
       port: obj.port,
       token: obj.token,
       startedAt: obj.startedAt,
+      ...(runtime !== undefined ? { runtime } : {}),
+      ...(entry !== undefined ? { entry } : {}),
     };
   } catch {
     return null;
@@ -1078,6 +1102,18 @@ export function pingDaemon(info: DaemonInfo, timeoutMs = 1000): Promise<boolean>
   });
 }
 
+/** True when a live daemon was started by the same CLI mode and entry. */
+export function daemonMatches(
+  info: DaemonInfo,
+  runtime: Pick<CliRuntimeInfo, "mode" | "entry">,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (info.runtime === undefined || info.entry === undefined) return false;
+  if (info.runtime !== runtime.mode) return false;
+  if (runtime.entry.length === 0) return false;
+  return sameExecutablePath(info.entry, runtime.entry, platform);
+}
+
 /** The daemon at the saved address, if it is still answering. */
 export async function liveDaemon(env: NodeJS.ProcessEnv = process.env): Promise<DaemonInfo | null> {
   const info = await readDaemonInfo(env);
@@ -1087,16 +1123,17 @@ export async function liveDaemon(env: NodeJS.ProcessEnv = process.env): Promise<
 
 /**
  * Return the running daemon, starting a detached one if needed. Returns null
- * when `RAPTOR_NO_DAEMON=1` or the daemon could not be reached.
+ * when `RAPTOR_NO_DAEMON=1`, an incompatible older daemon is running, or the
+ * daemon could not be reached.
  */
 export async function ensureDaemon(env: NodeJS.ProcessEnv = process.env, cliEntry?: string): Promise<DaemonInfo | null> {
   if (envVar(env, "NO_DAEMON") === "1") return null;
+  const runtime = cliRuntimeFromEntry(cliEntry);
+  if (runtime.entry.length === 0) return null;
   const existing = await liveDaemon(env);
-  if (existing !== null) return existing;
-  const entry = cliEntry ?? process.argv[1] ?? "";
-  if (entry.length === 0) return null;
+  if (existing !== null) return daemonMatches(existing, runtime) ? existing : null;
   try {
-    const child = spawn(process.execPath, [path.resolve(entry), "--daemon"], {
+    const child = spawn(runtime.command, cliExecArgs(["--daemon"], runtime), {
       cwd: process.cwd(),
       env: { ...env },
       detached: true,
@@ -1111,7 +1148,7 @@ export async function ensureDaemon(env: NodeJS.ProcessEnv = process.env, cliEntr
   const deadline = Date.now() + 10_000;
   while (Date.now() < deadline) {
     const info = await liveDaemon(env);
-    if (info !== null) return info;
+    if (info !== null) return daemonMatches(info, runtime) ? info : null;
     await new Promise((resolve) => setTimeout(resolve, 60));
   }
   return null;

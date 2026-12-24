@@ -6,6 +6,7 @@ import {
   TUI_FALLBACK_HINT,
   TUI_FFI_FLAG,
   TUI_REEXEC_ENV,
+  TUI_STANDALONE_HINT,
   checkRuntimeSupport,
   compareVersions,
   detectRuntime,
@@ -210,6 +211,17 @@ describe("planTuiLaunch", () => {
     assert.equal(noEntry.kind, "fallback");
     if (noEntry.kind === "fallback") assert.match(noEntry.reason, /entry script is unknown/);
   });
+
+  it("falls back instead of relaunching a standalone executable", () => {
+    const plan = planTuiLaunch({
+      ...baseInput,
+      info: { runtime: "node", version: "26.4.0", ffi: true },
+      bun: "bun",
+      standalone: true,
+    });
+    assert.equal(plan.kind, "fallback");
+    if (plan.kind === "fallback") assert.match(plan.reason, /standalone/);
+  });
 });
 
 describe("ensureTuiRuntime", () => {
@@ -288,6 +300,23 @@ describe("ensureTuiRuntime", () => {
     });
     assert.equal(failed.kind, "fallback");
     if (failed.kind === "fallback") assert.match(failed.reason, /access denied/);
+  });
+
+  it("falls back with the standalone hint and does not probe Bun", () => {
+    const { spawn, calls } = fakeSpawn(() => ({ status: 0, stdout: "1.4.4", stderr: "", signal: null }));
+    const outcome = ensureTuiRuntime({
+      detect: { bunVersion: "", nodeVersion: "26.4.0", execArgv: ["--experimental-ffi"], env: {} },
+      env: {},
+      argv: ["--tui"],
+      standalone: true,
+      spawn,
+    });
+    assert.equal(outcome.kind, "fallback");
+    if (outcome.kind === "fallback") {
+      assert.match(outcome.reason, /standalone/);
+      assert.equal(outcome.hint, TUI_STANDALONE_HINT);
+    }
+    assert.equal(calls.length, 0);
   });
 
   it("does not relaunch when the re-exec marker is already set", () => {

@@ -117,6 +117,9 @@ describe("update manifests and checks", () => {
         notes: "Fixes and improvements.",
         publishedAt: "2026-12-24T00:00:00Z",
         cli: { url: "assets/raptor-cli.js", sha256: "A".repeat(64) },
+        cliExecutable: {
+          windows: { url: "assets/raptor-cli.exe", sha256: "C".repeat(64), size: 789 },
+        },
         desktop: {
           windows: { url: "assets/raptor.exe", size: 123 },
           macos: { url: "assets/raptor.dmg" },
@@ -138,6 +141,18 @@ describe("update manifests and checks", () => {
     assert.equal(parsed.manifest?.notes, "Fixes and improvements.");
     assert.equal(parsed.manifest?.cli?.url, "https://example.com/releases/assets/raptor-cli.js");
     assert.equal(parsed.manifest?.cli?.sha256, "a".repeat(64));
+    assert.equal(parsed.manifest?.cliExecutable?.url, "https://example.com/releases/assets/raptor-cli.exe");
+    assert.equal(parsed.manifest?.cliExecutable?.sha256, "c".repeat(64));
+    assert.equal(parsed.manifest?.cliExecutable?.size, 789);
+    assert.equal(
+      parseUpdateManifest(
+        { version: "1.0.0", cliExecutable: { windows: "raptor-cli.exe" } },
+        "https://example.com/latest.json",
+        "linux",
+      ).manifest?.cliExecutable,
+      null,
+      "Windows CLI executable is not selected on Linux",
+    );
     assert.equal(parsed.manifest?.desktop?.url, "https://example.com/releases/assets/raptor.exe");
     assert.equal(parsed.manifest?.desktop?.size, 123);
     assert.deepEqual(Object.keys(parsed.manifest?.installers ?? {}).sort(), ["msi", "nsis"]);
@@ -170,6 +185,7 @@ describe("update manifests and checks", () => {
       await fsp.mkdir(assets);
       const files: Record<string, Buffer> = {
         "raptor-cli.js": Buffer.from("// cli\n"),
+        "raptor-windows-x64-cli.exe": Buffer.from("standalone-cli-bytes"),
         "raptor-windows-x64.exe": Buffer.from("exe-bytes"),
         "raptor-windows-x64.msi": Buffer.from("msi-bytes"),
         "raptor-windows-x64-setup.exe": Buffer.from("nsis-bytes"),
@@ -191,6 +207,7 @@ describe("update manifests and checks", () => {
         version: string;
         notes: string;
         cli: { url: string; sha256: string; size: number; filename: string };
+        cliExecutable: { windows: { url: string; filename: string; sha256: string; size: number } };
         desktop: { windows: { url: string; filename: string; size: number } };
         installers: {
           windows: {
@@ -201,6 +218,10 @@ describe("update manifests and checks", () => {
       };
       assert.equal(manifest.version, "0.3.0");
       assert.equal(manifest.notes, "Installer release");
+      assert.equal(manifest.cliExecutable.windows.url.endsWith("/raptor-windows-x64-cli.exe"), true);
+      assert.equal(manifest.cliExecutable.windows.filename, "raptor-windows-x64-cli.exe");
+      assert.equal(manifest.cliExecutable.windows.size, files["raptor-windows-x64-cli.exe"]!.length);
+      assert.equal(manifest.cliExecutable.windows.sha256, sha256(files["raptor-windows-x64-cli.exe"]!));
       assert.equal(manifest.desktop.windows.url.endsWith("/raptor-windows-x64.exe"), true);
       assert.equal(manifest.installers.windows.msi.filename, "raptor-windows-x64.msi");
       assert.equal(manifest.installers.windows.msi.size, files["raptor-windows-x64.msi"]!.length);
@@ -223,6 +244,7 @@ describe("update manifests and checks", () => {
       notes: "New things",
       publishedAt: "2026-12-24T00:00:00Z",
       cli: { url: "cli.js" },
+      cliExecutable: { windows: { url: "raptor-cli.exe" } },
       desktop: { win32: { url: "raptor.exe" }, darwin: { url: "raptor.dmg" } },
       installers: { windows: { msi: "raptor.msi", nsis: "raptor-setup.exe" } },
     });
@@ -236,11 +258,13 @@ describe("update manifests and checks", () => {
       assert.equal(result.latestVersion, "0.2.0");
       assert.equal(result.notes, "New things");
       assert.equal(result.cliAsset, true);
+      assert.equal(result.cliExecutableAsset, true);
       assert.equal(result.desktopAsset, true);
       assert.deepEqual(result.installers, ["msi", "nsis"]);
       assert.equal(result.error, undefined);
       const linux = await checkForUpdate({ currentVersion: "0.1.0", paths, env: {}, platform: "linux" });
       assert.equal(linux.desktopAsset, false, "no Linux desktop asset in this manifest");
+      assert.equal(linux.cliExecutableAsset, false, "no Linux standalone CLI asset in this manifest");
       const current = await checkForUpdate({ currentVersion: "0.2.0", paths, env: {}, platform: "win32" });
       assert.equal(current.updateAvailable, false);
       const newer = await checkForUpdate({ currentVersion: "0.3.0", paths, env: {}, platform: "win32" });
@@ -317,6 +341,143 @@ describe("installing updates", () => {
       assert.equal(installed.desktopUpdated, false);
       assert.equal(installed.version, "0.2.0");
       assert.deepEqual(await fsp.readFile(target), newCli);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("selects cliExecutable for standalone installs and cli for JavaScript installs", async () => {
+    const jsCli = Buffer.from("#!/usr/bin/env node\n// new JavaScript CLI\n", "utf8");
+    const exeCli = Buffer.from("MZ-new-standalone-executable", "utf8");
+    const manifest = JSON.stringify({
+      version: "0.2.0",
+      cli: { url: "cli.js", sha256: sha256(jsCli), size: jsCli.length },
+      cliExecutable: {
+        windows: { url: "raptor-windows-x64-cli.exe", sha256: sha256(exeCli), size: exeCli.length },
+      },
+    });
+    const server = await startServer({
+      "/latest.json": { body: manifest },
+      "/cli.js": { body: jsCli },
+      "/raptor-windows-x64-cli.exe": { body: exeCli },
+    });
+    try {
+      const paths = getConfigPaths({ RAPTOR_HOME: path.join(root, "standalone-home") });
+      await saveUpdateUrl(paths, `${server.url}/latest.json`);
+      const loaded = await loadUpdate({ currentVersion: "0.1.0", paths, env: {}, platform: "win32" });
+      assert.ok(loaded.manifest);
+      assert.equal(loaded.result.cliExecutableAsset, true);
+
+      const exeTarget = path.join(root, "installed-raptor-cli.exe");
+      await fsp.writeFile(exeTarget, "old executable\n", "utf8");
+      const standalone = await installUpdate({
+        previousVersion: "0.1.0",
+        manifest: loaded.manifest,
+        standalone: true,
+        cliTarget: exeTarget,
+        platform: "win32",
+        env: {},
+      });
+      assert.equal(standalone.cliUpdated, true);
+      assert.equal(standalone.cliScheduled, false);
+      assert.deepEqual(await fsp.readFile(exeTarget), exeCli);
+
+      const jsTarget = path.join(root, "installed-raptor-cli.js");
+      await fsp.writeFile(jsTarget, "old JavaScript CLI\n", "utf8");
+      const jsInstall = await installUpdate({
+        previousVersion: "0.1.0",
+        manifest: loaded.manifest,
+        standalone: false,
+        cliTarget: jsTarget,
+        platform: "win32",
+        env: {},
+      });
+      assert.equal(jsInstall.cliUpdated, true);
+      assert.deepEqual(await fsp.readFile(jsTarget), jsCli);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("schedules a delayed Windows swap when replacing the running standalone executable", async () => {
+    if (process.platform !== "win32") return;
+    const exeCli = Buffer.from("MZ-swapped-running-executable", "utf8");
+    const manifest = JSON.stringify({
+      version: "0.2.0",
+      cliExecutable: {
+        windows: { url: "raptor-windows-x64-cli.exe", sha256: sha256(exeCli), size: exeCli.length },
+      },
+    });
+    const server = await startServer({
+      "/latest.json": { body: manifest },
+      "/raptor-windows-x64-cli.exe": { body: exeCli },
+    });
+    try {
+      const paths = getConfigPaths({ RAPTOR_HOME: path.join(root, "standalone-self-home") });
+      await saveUpdateUrl(paths, `${server.url}/latest.json`);
+      const loaded = await loadUpdate({ currentVersion: "0.1.0", paths, env: {}, platform: "win32" });
+      assert.ok(loaded.manifest);
+      const target = path.join(root, "running-raptor-cli.exe");
+      await fsp.writeFile(target, "old running executable\\n", "utf8");
+      const result = await installUpdate({
+        previousVersion: "0.1.0",
+        manifest: loaded.manifest,
+        standalone: true,
+        cliTarget: target,
+        runningExecutable: target,
+        cliPid: 0,
+        platform: "win32",
+        env: {},
+      });
+      assert.equal(result.cliUpdated, true);
+      assert.equal(result.cliScheduled, true);
+      const deadline = Date.now() + 20_000;
+      let swapped = false;
+      while (Date.now() < deadline) {
+        try {
+          const current = await fsp.readFile(target);
+          if (current.equals(exeCli)) {
+            swapped = true;
+            break;
+          }
+        } catch {
+          /* the helper briefly moves the old file away before placing the new one */
+        }
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      assert.equal(swapped, true, "delayed swap helper should replace the executable");
+      assert.deepEqual(await fsp.readFile(target), exeCli);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("refuses a standalone update when the manifest has no executable asset for this platform", async () => {
+    const jsCli = Buffer.from("new JavaScript CLI\n", "utf8");
+    const manifest = JSON.stringify({
+      version: "0.2.0",
+      cli: { url: "cli.js", sha256: sha256(jsCli) },
+    });
+    const server = await startServer({ "/latest.json": { body: manifest }, "/cli.js": { body: jsCli } });
+    try {
+      const paths = getConfigPaths({ RAPTOR_HOME: path.join(root, "standalone-missing-home") });
+      await saveUpdateUrl(paths, `${server.url}/latest.json`);
+      const loaded = await loadUpdate({ currentVersion: "0.1.0", paths, env: {}, platform: "win32" });
+      assert.ok(loaded.manifest);
+      const target = path.join(root, "missing-exe-update.exe");
+      await fsp.writeFile(target, "old executable\n", "utf8");
+      await assert.rejects(
+        installUpdate({
+          previousVersion: "0.1.0",
+          manifest: loaded.manifest,
+          standalone: true,
+          cliTarget: target,
+          platform: "win32",
+          env: {},
+        }),
+        /standalone CLI executable/i,
+      );
+      assert.equal(await fsp.readFile(target, "utf8"), "old executable\n");
     } finally {
       await server.close();
     }
@@ -427,6 +588,49 @@ describe("runUpdateCommand", () => {
       assert.equal(installed["cliUpdated"], true);
       assert.equal(installed["version"], "0.2.0");
       assert.deepEqual(await fsp.readFile(target), newCli);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("installs the standalone executable asset when running standalone", async () => {
+    const jsCli = Buffer.from("// js\n", "utf8");
+    const exeCli = Buffer.from("standalone-exe-from-command", "utf8");
+    const manifest = JSON.stringify({
+      version: "0.2.0",
+      cli: { url: "cli.js", sha256: sha256(jsCli) },
+      cliExecutable: { windows: { url: "raptor-windows-x64-cli.exe", sha256: sha256(exeCli) } },
+    });
+    const server = await startServer({
+      "/latest.json": { body: manifest },
+      "/cli.js": { body: jsCli },
+      "/raptor-windows-x64-cli.exe": { body: exeCli },
+    });
+    try {
+      const paths = getConfigPaths({ RAPTOR_HOME: path.join(root, "standalone-cmd-home") });
+      await saveUpdateUrl(paths, `${server.url}/latest.json`);
+      const target = path.join(root, "command-raptor-cli.exe");
+      await fsp.writeFile(target, "old\n", "utf8");
+      let stdout = "";
+      let stderr = "";
+      const code = await runUpdateCommand(
+        { json: true },
+        {
+          version: "0.1.0",
+          paths,
+          env: {},
+          platform: "win32",
+          standalone: true,
+          cliTarget: target,
+          stdout: (t) => (stdout += t),
+          stderr: (t) => (stderr += t),
+        },
+      );
+      assert.equal(code, 0, stderr);
+      const installed = JSON.parse(stdout.trim()) as Record<string, unknown>;
+      assert.equal(installed["cliUpdated"], true);
+      assert.equal(installed["cliScheduled"], false);
+      assert.deepEqual(await fsp.readFile(target), exeCli);
     } finally {
       await server.close();
     }

@@ -26,9 +26,9 @@ Fixed the `--` handling in parseArgs; all 12 tests pass.
 
 ## Requirements
 
-- Node.js 20 or newer (developed on Node 25)
-- npm
-- Optional, for the full-screen `--tui` interface: Bun >= 1.3.14 on PATH (or `RAPTOR_BUN`) or Node >= 26.4.0. On older Node the CLI relaunches itself under Bun when it can find it, and otherwise falls back to the line-based session
+- The Windows installer and standalone `raptor-cli.exe` need **no Node.js installation**. The same session engine, daemon and updater are embedded in the executable
+- Building from source needs Node.js 20 or newer (developed on Node 25) and npm
+- Optional, for the full-screen `--tui` interface with the JavaScript CLI: Bun >= 1.3.14 on PATH (or `RAPTOR_BUN`) or Node >= 26.4.0. On older Node the CLI relaunches itself under Bun when it can find it, and otherwise falls back to the line-based session. The standalone executable does not bundle OpenTUI's native renderer, so `--tui` falls back to the line-based session with a hint
 - A free or paid [claude.ai](https://claude.ai) account
 
 ## Install and build
@@ -42,14 +42,15 @@ npm link            # optional: puts `raptor` on your PATH
 
 Without `npm link`, use `node dist/cli.js …` or `npm run dev -- …` (runs `src/cli.ts` through `tsx`).
 
-To package the Windows desktop app, bundle the CLI first so it can be included as a resource, then run the Tauri build:
+To package the Windows desktop app, bundle both CLI forms first so they can be included as resources, then run the Tauri build:
 
 ```powershell
-npm run bundle:cli                              # writes dist-release/raptor-cli.js
+npm run bundle:cli                              # writes dist-release/raptor-cli.js (Node ESM)
+npm run bundle:standalone                       # writes dist-release/raptor-cli.exe (Node SEA, no Node needed)
 npm --prefix desktop run build                  # builds the app, MSI and NSIS installer
 ```
 
-The MSI and NSIS installers are written under `desktop/src-tauri/target/release/bundle/msi` and `.../bundle/nsis`.
+`bundle:standalone` uses Node's Single Executable Application format plus `postject`, so run it on Windows with a SEA-capable Node 20+ installation. It also produces the `raptor-windows-x64-cli.exe` release asset. The MSI and NSIS installers are written under `desktop/src-tauri/target/release/bundle/msi` and `.../bundle/nsis`.
 
 ## Updates
 
@@ -64,6 +65,9 @@ raptor has a self-updater driven by a JSON update manifest (usually named `lates
     "url": "assets/raptor-cli.js",
     "sha256": "optional 64-character SHA-256 of the file",
     "size": 12345
+  },
+  "cliExecutable": {
+    "windows": { "url": "assets/raptor-windows-x64-cli.exe", "sha256": "...", "size": 123456 }
   },
   "desktop": {
     "windows": { "url": "assets/raptor.exe", "sha256": "..." },
@@ -80,9 +84,9 @@ raptor has a self-updater driven by a JSON update manifest (usually named `lates
 ```
 
 - The default source is the latest GitHub release of this repository: `https://github.com/JasnRathore/raptor/releases/latest/download/latest.json`. Set `raptor update --set-source <url>` (stored in `config.json` as `updateUrl`) or `RAPTOR_UPDATE_URL` to override it; `RAPTOR_UPDATE_URL=off` disables update checks.
-- `raptor update --check` prints the current and latest versions; `raptor update` downloads and installs the CLI asset, replacing the built `dist/cli.js` (or installed binary) atomically. When `sha256`/`size` are present they are verified before replacing anything. Running from the TypeScript source with `tsx` is refused; build the CLI first.
+- `raptor update --check` prints the current and latest versions; `raptor update` downloads and installs the right CLI asset: a JavaScript install (`node dist/cli.js` or `raptor-cli.js`) uses `cli`, while the standalone `raptor-cli.exe` uses `cliExecutable.windows`. JavaScript files are replaced directly; a running Windows executable is staged beside itself and swapped by a delayed helper after the updater exits. When `sha256`/`size` are present they are verified before replacing anything. Running from the TypeScript source with `tsx` is refused; build the CLI first.
 - Desktop app: **Settings → Updates** checks the manifest, lets you edit the source URL, shows release notes, and installs both the CLI and desktop app. The desktop asset is staged beside the executable and a small helper replaces it after the app exits and relaunches it. If no desktop asset exists for the current platform, only the CLI is updated and the app restarts.
-- Releases are published by GitHub Actions (`.github/workflows/release.yml`) when a `v*` tag matching the package versions is pushed. The workflow runs the test suite, bundles `raptor-cli.js`, builds the Windows desktop app plus its MSI and NSIS installers, generates `latest.json` with checksums, and uploads all assets to the GitHub release: `raptor-cli.js`, `raptor-windows-x64.exe`, `raptor-windows-x64.msi`, `raptor-windows-x64-setup.exe` and `latest.json`. Manifest asset URLs may be relative or absolute; automated tests only use loopback servers.
+- Releases are published by GitHub Actions (`.github/workflows/release.yml`) when a `v*` tag matching the package versions is pushed. The workflow runs the test suite, bundles `raptor-cli.js`, builds the standalone `raptor-cli.exe` with Node SEA, builds the Windows desktop app plus its MSI and NSIS installers (both include the standalone executable), generates `latest.json` with checksums, and uploads all assets to the GitHub release: `raptor-cli.js`, `raptor-windows-x64-cli.exe`, `raptor-windows-x64.exe`, `raptor-windows-x64.msi`, `raptor-windows-x64-setup.exe` and `latest.json`. Manifest asset URLs may be relative or absolute; automated tests only use loopback servers.
 
 ## Custom data folder and executable paths
 
@@ -113,10 +117,10 @@ raptor paths --reset-node
 
 - **Precedence for the data folder:** `RAPTOR_HOME` / `CODEMODE_HOME` > `raptor paths --set-data` (or **Settings -> Paths** in the desktop app) > `~/.raptor` / legacy `~/.codemode`. While `RAPTOR_HOME`/`CODEMODE_HOME` is set, saving a custom folder is refused; unset it first. Automated tests (`RAPTOR_TEST=1` or `NODE_ENV=test`) always use a temporary folder and refuse saved-folder changes.
 - **Moving data:** when the destination does not exist or is empty, existing files are copied into it before the pointer is updated. If the destination already contains data, its files are kept and nothing is overwritten (only the pointer changes). Lock files and symlinks are skipped. Restart running sessions and the background daemon after moving the folder; the old folder is left in place as a backup.
-- **Desktop CLI resolution:** `RAPTOR_CLI` (or `CODEMODE_CLI`) > saved `cliPath` > bundled `raptor-cli.js` resource installed next to the desktop app > development `dist/cli.js`. A `.js`/`.mjs`/`.cjs` CLI runs through Node; any other file (for example `raptor.exe`) is executed directly.
-- **Desktop Node resolution:** `RAPTOR_NODE` (or `CODEMODE_NODE`) > saved `nodePath` > `node` on `PATH`. Node is only used when the active CLI is a JavaScript file; the bundled CLI still needs Node installed.
+- **Desktop CLI resolution:** `RAPTOR_CLI` (or `CODEMODE_CLI`) > saved `cliPath` > bundled `raptor-cli.exe` resource installed next to the desktop app > bundled `raptor-cli.js` fallback > development `dist/cli.js`. A `.js`/`.mjs`/`.cjs` CLI runs through Node; any other file (for example `raptor-cli.exe`) is executed directly.
+- **Desktop Node resolution:** `RAPTOR_NODE` (or `CODEMODE_NODE`) > saved `nodePath` > `node` on `PATH`. Node is only used when the active CLI is a JavaScript file; the bundled `raptor-cli.exe` does not need Node installed.
 - **Desktop app:** **Settings -> Paths** shows the active data folder, CLI, Node, bundled CLI and app executable paths with source badges (`default`, `custom`, `saved`, `bundled`, `development build`, `environment variable`), folder/file pickers, Save and Reset buttons. Saving the CLI/Node path validates that the file exists and is a file. Custom paths can be edited with the desktop app or with `raptor paths` from any terminal.
-- **Windows installers:** the release MSI and NSIS installers include the bundled CLI and let you choose the install directory. NSIS supports both per-user and per-machine installs (`installMode: both`). The app folder and data folder are independent, so reinstalling or updating the app does not move your accounts and sessions.
+- **Windows installers:** the release MSI and NSIS installers include the self-contained `raptor-cli.exe` (plus the JavaScript bundle as a fallback) and let you choose the install directory. NSIS supports both per-user and per-machine installs (`installMode: both`). The app folder and data folder are independent, so reinstalling or updating the app does not move your accounts and sessions.
 
 ## Signing in to claude.ai
 

@@ -412,15 +412,24 @@ fn simplify_path(path: PathBuf) -> PathBuf {
 }
 
 fn bundled_cli_path(app: &AppHandle) -> Option<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut dirs: Vec<PathBuf> = Vec::new();
     if let Ok(dir) = app.path().resource_dir() {
-        candidates.push(dir.join("raptor-cli.js"));
+        dirs.push(dir);
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("raptor-cli.js"));
-            candidates.push(dir.join("resources").join("raptor-cli.js"));
+            dirs.push(dir.to_path_buf());
+            dirs.push(dir.join("resources"));
         }
+    }
+    // Prefer the self-contained executable; keep the JavaScript bundle as a
+    // fallback for custom installs and development builds.
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for dir in &dirs {
+        candidates.push(dir.join("raptor-cli.exe"));
+    }
+    for dir in &dirs {
+        candidates.push(dir.join("raptor-cli.js"));
     }
     candidates
         .into_iter()
@@ -1183,8 +1192,15 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::simplify_path;
+    use super::{cli_kind, simplify_path};
     use std::path::PathBuf;
+
+    #[test]
+    fn classifies_script_and_executable_cli_paths() {
+        assert_eq!(cli_kind(&PathBuf::from(r"C:\Program Files\raptor\raptor-cli.js")), "js");
+        assert_eq!(cli_kind(&PathBuf::from(r"C:\Program Files\raptor\raptor-cli.exe")), "executable");
+        assert_eq!(cli_kind(&PathBuf::from(r"C:\tools\raptor.cmd")), "executable");
+    }
 
     #[test]
     fn strips_windows_verbatim_prefixes() {

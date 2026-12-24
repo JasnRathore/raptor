@@ -1237,7 +1237,7 @@ export function SettingsView({
                     </Badge>
                   </div>
                   <div className="text-muted-foreground text-xs">
-                    The desktop app runs this CLI for sessions and background helpers. A JavaScript CLI runs through the Node executable below; a native executable runs directly.
+                    The desktop app runs this CLI for sessions and background helpers. The bundled native executable runs directly and does not need Node.js; a JavaScript CLI runs through the Node executable below.
                   </div>
                 </div>
                 <div className="bg-muted/40 min-w-0 rounded-md border px-2.5 py-2 font-mono text-[11px] break-all">
@@ -1304,7 +1304,7 @@ export function SettingsView({
                     </Badge>
                   </div>
                   <div className="text-muted-foreground text-xs">
-                    Node.js is needed when the active CLI is a JavaScript file. Choose a custom <code>node.exe</code> if Node is not on PATH or you want a specific version.
+                    Node.js is optional: it is only needed when the active CLI is a JavaScript file. The bundled native CLI executable does not use it. Choose a custom <code>node.exe</code> if Node is not on PATH or you want a specific version.
                   </div>
                 </div>
                 <div className="bg-muted/40 min-w-0 rounded-md border px-2.5 py-2 font-mono text-[11px] break-all">

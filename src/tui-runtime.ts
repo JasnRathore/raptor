@@ -5,6 +5,7 @@
  */
 import { envVar } from "./env.js";
 import { spawnSync } from "node:child_process";
+import { isStandaloneExecutable } from "./cli-runtime.js";
 
 export const MIN_BUN_VERSION = "1.3.14";
 export const MIN_NODE_VERSION = "26.4.0";
@@ -20,6 +21,15 @@ export const TUI_FALLBACK_HINT =
   " with " +
   TUI_FFI_FLAG +
   "; using the line-based session instead.";
+
+export const TUI_STANDALONE_HINT =
+  "The standalone executable bundles the line-based CLI without OpenTUI's native renderer; run `raptor-cli.js` with Bun >= " +
+  MIN_BUN_VERSION +
+  " or Node >= " +
+  MIN_NODE_VERSION +
+  " with " +
+  TUI_FFI_FLAG +
+  " for --tui; using the line-based session instead.";
 
 export interface RuntimeInfo {
   runtime: "bun" | "node" | "unknown";
@@ -167,6 +177,8 @@ export interface LaunchInput {
   bun: string | null;
   /** True when RAPTOR_TUI_REEXEC is already set (do not relaunch again). */
   reexecAlready: boolean;
+  /** True when the CLI is the standalone single executable application. */
+  standalone?: boolean;
 }
 
 export type TuiLaunchPlan =
@@ -175,6 +187,12 @@ export type TuiLaunchPlan =
   | { kind: "fallback"; reason: string };
 
 export function planTuiLaunch(input: LaunchInput): TuiLaunchPlan {
+  if (input.standalone === true) {
+    return {
+      kind: "fallback",
+      reason: "the standalone raptor executable does not bundle OpenTUI's native renderer",
+    };
+  }
   const support = checkRuntimeSupport(input.info);
   if (support.supported) return { kind: "run" };
   if (input.reexecAlready) {
@@ -218,6 +236,8 @@ export interface EnsureTuiOptions {
   entry?: string;
   spawn?: SpawnLike;
   detect?: DetectRuntimeInput;
+  /** Overrides standalone detection (defaults to the current process). */
+  standalone?: boolean;
 }
 
 /**
@@ -229,13 +249,14 @@ export interface EnsureTuiOptions {
 export function ensureTuiRuntime(opts: EnsureTuiOptions = {}): TuiLaunchOutcome {
   const env = opts.env ?? process.env;
   const spawn = opts.spawn ?? realSpawn;
+  const standalone = opts.standalone ?? isStandaloneExecutable();
   const info = detectRuntime({ ...(opts.detect ?? {}), env });
   const support = checkRuntimeSupport(info);
-  if (support.supported) return { kind: "run" };
+  if (!standalone && support.supported) return { kind: "run" };
 
   const entry = opts.entry ?? process.argv[1] ?? "";
   const argv = opts.argv ?? process.argv.slice(2);
-  const bun = findBun(env, spawn);
+  const bun = standalone ? null : findBun(env, spawn);
   const plan = planTuiLaunch({
     info,
     execPath: opts.execPath ?? process.execPath,
@@ -244,9 +265,16 @@ export function ensureTuiRuntime(opts: EnsureTuiOptions = {}): TuiLaunchOutcome 
     env,
     bun: bun?.command ?? null,
     reexecAlready: env[TUI_REEXEC_ENV] === "1",
+    standalone,
   });
   if (plan.kind === "run") return { kind: "run" };
-  if (plan.kind === "fallback") return { kind: "fallback", reason: plan.reason, hint: TUI_FALLBACK_HINT };
+  if (plan.kind === "fallback") {
+    return {
+      kind: "fallback",
+      reason: plan.reason,
+      hint: standalone ? TUI_STANDALONE_HINT : TUI_FALLBACK_HINT,
+    };
+  }
 
   const result = spawn(plan.command, plan.args, { stdio: "inherit", env: plan.env, windowsHide: false });
   if (result.error !== undefined) {
