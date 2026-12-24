@@ -178,9 +178,9 @@ fn cli_path() -> String {
         .unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../../dist/cli.js").into())
 }
 
-fn run_cli_flag(flag: &str) -> Result<String, String> {
+fn run_cli_args(args: &[String]) -> Result<String, String> {
     let mut command = Command::new("node");
-    command.arg(cli_path()).arg(flag);
+    command.arg(cli_path()).args(args);
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
@@ -194,6 +194,54 @@ fn run_cli_flag(flag: &str) -> Result<String, String> {
         });
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+fn run_cli_flag(flag: &str) -> Result<String, String> {
+    run_cli_args(&[flag.to_string()])
+}
+
+/// Returns the update check result JSON from the configured manifest.
+#[tauri::command]
+fn update_check() -> Result<String, String> {
+    run_cli_args(&["update".into(), "--check".into(), "--json".into()])
+}
+
+/// Saves (or clears, with an empty string) the update manifest URL.
+#[tauri::command]
+fn update_set_source(url: String) -> Result<String, String> {
+    run_cli_args(&["update".into(), "--set-source".into(), url, "--json".into()])
+}
+
+/// Downloads and installs the update for both the CLI and this desktop app.
+#[tauri::command]
+fn update_install() -> Result<String, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("Could not find app path: {e}"))?;
+    let pid = std::process::id().to_string();
+    run_cli_args(&[
+        "update".into(),
+        "--json".into(),
+        "--desktop-exe".into(),
+        exe.display().to_string(),
+        "--desktop-pid".into(),
+        pid,
+        "--restart".into(),
+    ])
+}
+
+/// Exits the app, relaunching the current executable unless a scheduled
+/// desktop update helper will launch the new one after this process exits.
+#[tauri::command]
+fn restart_app(app: AppHandle, relaunch: bool) {
+    if relaunch {
+        if let Ok(exe) = std::env::current_exe() {
+            let mut command = Command::new(exe);
+            command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            #[cfg(windows)]
+            std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+            let _ = command.spawn();
+        }
+    }
+    app.exit(0);
 }
 
 /// Lists running background daemon sessions as JSON (never starts a daemon).
@@ -618,7 +666,11 @@ fn main() {
             set_launch_at_startup,
             hide_window,
             sign_in,
-            cancel_sign_in
+            cancel_sign_in,
+            update_check,
+            update_set_source,
+            update_install,
+            restart_app
         ])
         .run(tauri::generate_context!())
         .expect("failed to run raptor desktop");

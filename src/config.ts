@@ -11,6 +11,8 @@ export interface StoredConfig {
   accounts?: Record<string, string>;
   /** The account selected for the next run. */
   activeAccount?: string;
+  /** Optional URL of the update manifest (`latest.json`). */
+  updateUrl?: string;
 }
 
 export const ACCOUNT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$/;
@@ -142,7 +144,9 @@ function parseStored(raw: string): StoredConfig | null {
     if (accounts !== null) out.accounts = accounts;
     const active = normalized["activeAccount"];
     if (typeof active === "string" && accounts !== null && Object.hasOwn(accounts, active)) out.activeAccount = active;
-    return out.accounts !== undefined ? out : null;
+    const updateUrl = normalized["updateUrl"];
+    if (typeof updateUrl === "string" && updateUrl.trim().length > 0) out.updateUrl = updateUrl.trim();
+    return out.accounts !== undefined || out.updateUrl !== undefined ? out : null;
   } catch {
     return null;
   }
@@ -475,6 +479,17 @@ export async function removeAccount(paths: ConfigPaths, name: string): Promise<b
     else delete next.activeAccount;
     await writeRawConfig(paths, next);
     return true;
+  });
+}
+
+/** Save or clear the update manifest URL without disturbing accounts or rotated keys. */
+export async function saveUpdateUrl(paths: ConfigPaths, url: string | null): Promise<void> {
+  await withConfigLock(paths, async () => {
+    const raw = await readRawConfig(paths);
+    const next: Record<string, unknown> = { ...raw };
+    if (url === null || url.trim().length === 0) delete next.updateUrl;
+    else next.updateUrl = url.trim();
+    await writeRawConfig(paths, next);
   });
 }
 

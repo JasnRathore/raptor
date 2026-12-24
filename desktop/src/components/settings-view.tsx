@@ -23,7 +23,7 @@ import { Button } from "@/components/ui/button";
 import { folderKey, folderName, tauri, type DaemonSessionList, type Session } from "@/bridge";
 import { cn } from "@/lib/utils";
 
-type Tab = "startup" | "accounts" | "projects" | "transfer";
+type Tab = "startup" | "accounts" | "projects" | "transfer" | "update";
 
 type ExportBundle = {
   version: number;
@@ -58,6 +58,31 @@ type AccountCheckResult = {
   windows?: AccountCheckWindow[];
   error?: string;
   checkedAt: number;
+};
+
+type UpdateCheckResult = {
+  configured: boolean;
+  source: string | null;
+  sourceOrigin: "env" | "config" | null;
+  currentVersion: string;
+  latestVersion: string | null;
+  updateAvailable: boolean;
+  notes: string | null;
+  publishedAt: string | null;
+  platform: string;
+  cliAsset: boolean;
+  desktopAsset: boolean;
+  error?: string;
+};
+
+type UpdateInstallResult = {
+  previousVersion: string;
+  version: string;
+  cliUpdated: boolean;
+  desktopUpdated: boolean;
+  desktopScheduled: boolean;
+  restarting: boolean;
+  notes: string | null;
 };
 
 function formatWindowReset(at: number): string {
@@ -123,6 +148,7 @@ const TABS: { id: Tab; label: string; icon: React.ReactNode }[] = [
   { id: "accounts", label: "Accounts", icon: <User className="size-3.5" /> },
   { id: "projects", label: "Projects", icon: <FolderOpen className="size-3.5" /> },
   { id: "transfer", label: "Import / Export", icon: <ArrowLeftRight className="size-3.5" /> },
+  { id: "update", label: "Updates", icon: <RefreshCw className="size-3.5" /> },
 ];
 
 export function SettingsView({
@@ -162,6 +188,15 @@ export function SettingsView({
   const [daemonList, setDaemonList] = useState<DaemonSessionList | null>(null);
   const [daemonLoading, setDaemonLoading] = useState(false);
 
+  // Update state
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [updateChecked, setUpdateChecked] = useState(false);
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [updateInstalling, setUpdateInstalling] = useState(false);
+  const [updateNotice, setUpdateNotice] = useState<{ level: "ok" | "error" | "info"; text: string } | null>(null);
+  const [updateSource, setUpdateSource] = useState("");
+  const [updateSourceBusy, setUpdateSourceBusy] = useState(false);
+
   // Import / Export state
   const [overwriteImport, setOverwriteImport] = useState(true);
   const [importText, setImportText] = useState("");
@@ -189,6 +224,10 @@ export function SettingsView({
       .catch(() => setLaunchOnBoot(false));
     void loadDaemon();
   }, []);
+
+  useEffect(() => {
+    if (tab === "update" && !updateChecked) void checkForUpdates(false);
+  }, [tab, updateChecked]);
 
   // Accounts are checked only when the person asks (Check all or a row's check button).
 
@@ -433,6 +472,59 @@ export function SettingsView({
       setTransferNotice({ level: "error", text: err instanceof Error ? err.message : String(err) });
     } finally {
       setTransferBusy(false);
+    }
+  };
+
+  const checkForUpdates = async (force = true): Promise<UpdateCheckResult | null> => {
+    if (!force && updateChecked) return updateInfo;
+    setUpdateChecking(true);
+    setUpdateNotice(null);
+    try {
+      const raw = await tauri().core.invoke<string>("update_check");
+      const info = JSON.parse(raw) as UpdateCheckResult;
+      setUpdateInfo(info);
+      setUpdateSource(info.source ?? "");
+      setUpdateChecked(true);
+      return info;
+    } catch (err) {
+      setUpdateChecked(true);
+      setUpdateNotice({ level: "error", text: err instanceof Error ? err.message : String(err) });
+      return null;
+    } finally {
+      setUpdateChecking(false);
+    }
+  };
+
+  const saveUpdateSource = async () => {
+    setUpdateSourceBusy(true);
+    setUpdateNotice(null);
+    try {
+      await tauri().core.invoke<string>("update_set_source", { url: updateSource.trim() });
+      const info = await checkForUpdates(true);
+      if (info !== null && info.error === undefined) {
+        setUpdateNotice({ level: "ok", text: "Update source saved." });
+      }
+    } catch (err) {
+      setUpdateNotice({ level: "error", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setUpdateSourceBusy(false);
+    }
+  };
+
+  const installUpdate = async () => {
+    if (updateInfo === null || !updateInfo.updateAvailable) return;
+    setUpdateInstalling(true);
+    setUpdateNotice({ level: "info", text: "Downloading and installing update." });
+    try {
+      const raw = await tauri().core.invoke<string>("update_install");
+      const result = JSON.parse(raw) as UpdateInstallResult;
+      setUpdateNotice({ level: "ok", text: `Installed raptor ${result.version}. Restarting.` });
+      setTimeout(() => {
+        void tauri().core.invoke("restart_app", { relaunch: !result.desktopScheduled }).catch(() => {});
+      }, 350);
+    } catch (err) {
+      setUpdateInstalling(false);
+      setUpdateNotice({ level: "error", text: err instanceof Error ? err.message : String(err) });
     }
   };
 
@@ -890,6 +982,101 @@ export function SettingsView({
           {transferNotice && (
             <p className={cn("text-xs", transferNotice.level === "error" ? "text-destructive" : "text-muted-foreground")}>
               {transferNotice.text}
+            </p>
+          )}
+        </div>
+      )}
+
+      {tab === "update" && (
+        <div className="flex flex-col gap-3">
+          <div className="bg-card flex flex-col gap-3 rounded-lg border p-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <div className="text-sm font-medium">
+                  raptor {updateInfo?.currentVersion ?? "checking"}
+                </div>
+                <div className="text-muted-foreground text-xs">
+                  {updateChecking
+                    ? "Checking for updates."
+                    : updateInfo === null
+                      ? "Not checked yet."
+                      : updateInfo.error !== undefined
+                        ? "Could not check for updates."
+                        : !updateInfo.configured
+                          ? "Set an update source below to check for updates."
+                          : updateInfo.updateAvailable
+                            ? `Version ${updateInfo.latestVersion} is available.`
+                            : "raptor is up to date."}
+                </div>
+                {updateInfo?.publishedAt && updateInfo.updateAvailable && (
+                  <div className="text-muted-foreground mt-0.5 text-[11px]">
+                    Published {new Date(updateInfo.publishedAt).toLocaleString()}
+                  </div>
+                )}
+              </div>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={updateChecking || updateInstalling || updateSourceBusy}
+                onClick={() => void checkForUpdates(true)}
+              >
+                <RefreshCw className={cn("size-3.5", updateChecking && "animate-spin")} />
+                {updateChecking ? "Checking." : "Check for updates"}
+              </Button>
+            </div>
+            {updateInfo?.updateAvailable && (
+              <div className="flex flex-col gap-2 border-t pt-3">
+                {updateInfo.notes !== null && (
+                  <pre className="bg-muted/40 max-h-56 overflow-auto rounded-md p-2 font-sans text-xs whitespace-pre-wrap">
+                    {updateInfo.notes}
+                  </pre>
+                )}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-muted-foreground text-[11px]">
+                    Updates the CLI and desktop app together, then restarts raptor.
+                  </span>
+                  <Button size="sm" disabled={updateInstalling || updateChecking} onClick={() => void installUpdate()}>
+                    <Download className="size-3.5" />
+                    {updateInstalling ? "Installing." : "Install and restart"}
+                  </Button>
+                </div>
+              </div>
+            )}
+            {updateInfo?.error !== undefined && (
+              <p className="text-destructive text-xs">{updateInfo.error}</p>
+            )}
+          </div>
+
+          <div className="bg-card flex flex-col gap-2 rounded-lg border p-4">
+            <div>
+              <div className="text-sm font-medium">Update source</div>
+              <div className="text-muted-foreground text-xs">
+                HTTP(S) URL of the update manifest (latest.json). <code>RAPTOR_UPDATE_URL</code> overrides this setting.
+                {updateInfo?.sourceOrigin === "env" ? " Environment variable is currently in use." : ""}
+              </div>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <input
+                value={updateSource}
+                onChange={(e) => setUpdateSource(e.target.value)}
+                placeholder="https://example.com/raptor/latest.json"
+                aria-label="Update manifest URL"
+                className="bg-background border-input focus-visible:border-ring focus-visible:ring-ring/50 min-w-48 flex-1 rounded-md border px-2.5 py-1.5 font-mono text-xs outline-none focus-visible:ring-2"
+              />
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={updateSourceBusy || updateInstalling}
+                onClick={() => void saveUpdateSource()}
+              >
+                {updateSourceBusy ? "Saving." : "Save source"}
+              </Button>
+            </div>
+          </div>
+
+          {updateNotice && (
+            <p className={cn("text-xs", updateNotice.level === "error" ? "text-destructive" : "text-muted-foreground")}>
+              {updateNotice.text}
             </p>
           )}
         </div>

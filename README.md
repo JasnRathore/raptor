@@ -42,6 +42,33 @@ npm link            # optional: puts `raptor` on your PATH
 
 Without `npm link`, use `node dist/cli.js …` or `npm run dev -- …` (runs `src/cli.ts` through `tsx`).
 
+## Updates
+
+raptor has a self-updater driven by a JSON update manifest (usually named `latest.json`):
+
+```json
+{
+  "version": "0.2.0",
+  "notes": "What changed in this release.",
+  "publishedAt": "2026-12-24T00:00:00Z",
+  "cli": {
+    "url": "assets/raptor-cli.js",
+    "sha256": "optional 64-character SHA-256 of the file",
+    "size": 12345
+  },
+  "desktop": {
+    "windows": { "url": "assets/raptor.exe", "sha256": "..." },
+    "macos": { "url": "assets/raptor.dmg", "sha256": "..." },
+    "linux": { "url": "assets/raptor.AppImage", "sha256": "..." }
+  }
+}
+```
+
+- Set the manifest URL with `raptor update --set-source <url>` (stored in `config.json` as `updateUrl`), or set `RAPTOR_UPDATE_URL` (overrides the saved value).
+- `raptor update --check` prints the current and latest versions; `raptor update` downloads and installs the CLI asset, replacing the built `dist/cli.js` (or installed binary) atomically. When `sha256`/`size` are present they are verified before replacing anything. Running from the TypeScript source with `tsx` is refused; build the CLI first.
+- Desktop app: **Settings → Updates** checks the manifest, lets you edit the source URL, shows release notes, and installs both the CLI and desktop app. The desktop asset is staged beside the executable and a small helper replaces it after the app exits and relaunches it. If no desktop asset exists for the current platform, only the CLI is updated and the app restarts.
+- Manifest asset URLs may be relative to the manifest URL. Updates work against any HTTP(S) manifest server; automated tests only use loopback servers.
+
 ## Signing in to claude.ai
 
 raptor needs your claude.ai `sessionKey` cookie. Get it from your browser:
@@ -125,7 +152,7 @@ raptor -y "Fix the lint errors"         # auto-approve shell commands
 | `--no-color` | auto | Disable ANSI colors (also respects `NO_COLOR` / `FORCE_COLOR`) |
 | `--version`, `--help` | | Standard info flags (no credentials needed) |
 
-Subcommand: `raptor doctor [--ping]` checks the Node version, credentials, account lookup (email, plan, organization), and available models without sending a message. `--ping` also creates a throwaway chat, sends one short message, checks the stream (reply text, `end_turn`, message uuid, usage event, unknown event types) and deletes the chat. It exits 1 on failures (warnings alone do not fail). A rotated `sessionKey` is saved only when it came from the config file; an env-var key produces a warning instead.
+Subcommand: `raptor doctor [--ping]` checks the Node version, credentials, account lookup (email, plan, organization), and available models without sending a message. `--ping` also creates a throwaway chat, sends one short message, checks the stream (reply text, `end_turn`, message uuid, usage event, unknown event types) and deletes the chat. It exits 1 on failures (warnings alone do not fail). A rotated `sessionKey` is saved only when it came from the config file; an env-var key produces a warning instead. Subcommand: `raptor update [--check] [--set-source <url>]` checks or installs updates from the configured update manifest (see Updates).
 
 Hidden/test/proxy settings: `CLAUDE_BASE_URL` points the client at another origin (the tests use it for a fake claude.ai); `RAPTOR_HOME` moves the config, sessions and history directory. `RAPTOR_FETCH=node|native` forces which `fetch` the claude.ai client uses (default: a `node:https`-based fetch under Bun, the global `fetch` under Node; see "The claude.ai web API client"). `RAPTOR_NO_DAEMON=1` is the environment form of `--no-daemon`; `RAPTOR_NOTIFY=off` disables OS notifications; `RAPTOR_DAEMON_IDLE_MS` overrides how long an empty background daemon waits before exiting (default 30 s). `raptor --daemon-list` prints running background sessions as JSON without starting a daemon; `--daemon` and `--client` are internal entry points used by the daemon and desktop app.
 

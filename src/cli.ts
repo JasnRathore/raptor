@@ -120,6 +120,7 @@ import {
   type WebConversationRef,
 } from "./sessions.js";
 import { runDoctorCommand } from "./doctor.js";
+import { runUpdateCommand } from "./update.js";
 
 const require = createRequire(import.meta.url);
 const pkg = require("../package.json") as { version: string };
@@ -3710,6 +3711,40 @@ async function main(argv: string[]): Promise<void> {
       const code = await runDoctorCommand(options.ping);
       if (code !== 0) process.exitCode = code;
     });
+
+  program
+    .command("update")
+    .description("check for and install raptor updates from the configured update manifest")
+    .option("--check", "only check for an update, do not install it", false)
+    .option("--json", "print the result as JSON", false)
+    .option("--set-source <url>", "save (or clear, with an empty value) the update manifest URL")
+    .addOption(new Option("--desktop-exe <path>", "also replace this desktop executable").hideHelp())
+    .addOption(new Option("--desktop-pid <pid>", "wait for this desktop process to exit before replacing it").hideHelp())
+    .addOption(new Option("--restart", "restart the desktop app after installing its update").hideHelp())
+    .action(
+      async (options: {
+        check?: boolean;
+        json?: boolean;
+        setSource?: string;
+        desktopExe?: string;
+        desktopPid?: string;
+        restart?: boolean;
+      }) => {
+        const pid = options.desktopPid !== undefined ? Number(options.desktopPid) : undefined;
+        const code = await runUpdateCommand(
+          {
+            ...(options.check === true ? { check: true } : {}),
+            ...(options.json === true ? { json: true } : {}),
+            ...(options.setSource !== undefined ? { setSource: options.setSource } : {}),
+            ...(options.desktopExe !== undefined ? { desktopExe: options.desktopExe } : {}),
+            ...(pid !== undefined && Number.isFinite(pid) ? { desktopPid: pid } : {}),
+            ...(options.restart === true ? { restart: true } : {}),
+          },
+          { version: pkg.version, paths: getConfigPaths() },
+        );
+        if (code !== 0) process.exitCode = code;
+      },
+    );
 
   await program.parseAsync(argv);
 }
