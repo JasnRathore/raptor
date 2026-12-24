@@ -305,6 +305,10 @@ export function App() {
     const key = liveBridge();
     if (key !== null) postTo(key, { type: "request", id: 6, method: "deleteSession", params: { id } });
   };
+  const settleSession = (id: string, settled: boolean) => {
+    const key = liveBridge();
+    if (key !== null) postTo(key, { type: "request", id: 9, method: "settleSession", params: { id, settled } });
+  };
   const [reviewWidth, setReviewWidth] = useState(() => {
     try { return Number(localStorage.getItem("reviewWidth")) || window.innerWidth * 0.42; } catch { return window.innerWidth * 0.42; }
   });
@@ -506,7 +510,7 @@ export function App() {
       <div className="relative flex h-full">
         <WindowControls />
         <motion.aside initial={false} animate={{ width: sidebar ? 256 : 56 }} transition={{ type: "spring", stiffness: 400, damping: 40 }} className="shrink-0 overflow-hidden">
-          <Sidebar renameSession={renameSession} deleteSession={deleteSession} deleteProject={deleteProject} usage={usage} usageAt={usageAt} usageByAccount={store.usageByAccount} state={sidebarState} selectedId={settingsOpen ? null : selectedId} cwd={sidebarCwd} mini={!sidebar} live={live} open={open} projects={projects.filter((p) => !hidden.has(folderKey(p)))} newSession={newSession} openFolder={openFolder} search={() => setPalette(true)} openSettings={() => setSettingsOpen((v) => !v)} settingsOpen={settingsOpen} command={command} />
+          <Sidebar renameSession={renameSession} settleSession={settleSession} deleteSession={deleteSession} deleteProject={deleteProject} usage={usage} usageAt={usageAt} usageByAccount={store.usageByAccount} state={sidebarState} selectedId={settingsOpen ? null : selectedId} cwd={sidebarCwd} mini={!sidebar} live={live} open={open} projects={projects.filter((p) => !hidden.has(folderKey(p)))} newSession={newSession} openFolder={openFolder} search={() => setPalette(true)} openSettings={() => setSettingsOpen((v) => !v)} settingsOpen={settingsOpen} command={command} />
         </motion.aside>
         <main className={"bg-background my-2 flex min-w-0 flex-1 flex-col overflow-hidden rounded-xl border shadow-sm" + (review && active && !settingsOpen ? "" : " mr-2")}>
           <header data-tauri-drag-region className={"flex h-11 shrink-0 items-center gap-2 border-b px-2" + (review && active && !settingsOpen ? "" : " pr-[118px]")}>

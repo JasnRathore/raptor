@@ -111,6 +111,10 @@ export interface ParsedSession {
   title: string;
   userMessages: number;
   updatedAt: string;
+  /** True once the session has been settled (tucked away from the active list). */
+  settled: boolean;
+  /** When the session was last manually or automatically settled or unsettled. */
+  settledChangedAt: string | null;
 }
 
 export interface SessionSummary {
@@ -121,6 +125,24 @@ export interface SessionSummary {
   title: string;
   exchanges: number;
   userMessages: number;
+  settled: boolean;
+}
+
+/** A full saved session for the sessions-data export. */
+export interface ExportedSession {
+  id: string;
+  workspace: string;
+  createdAt: string;
+  updatedAt: string;
+  model: string;
+  title: string;
+  settled: boolean;
+  settledChangedAt: string | null;
+  userMessages: number;
+  exchanges: ConversationExchange[];
+  history: HistoryItem[];
+  permissions?: Grants & { mode: string };
+  state: SessionState | null;
 }
 
 export interface LoadedSession {
@@ -269,6 +291,8 @@ export function parseSession(text: string): ParsedSession {
   let permissions: ParsedSession["permissions"];
   let userMessages = 0;
   let updatedAt = "";
+  let settled = false;
+  let settledChangedAt: string | null = null;
   const history: HistoryItem[] = [];
   // Sessions saved before "assistant" events only have the reply on the exchange.
   let sawAssistant = false;
@@ -285,7 +309,7 @@ export function parseSession(text: string): ParsedSession {
     if (value === null || typeof value !== "object" || Array.isArray(value)) continue;
     const ev = value as Record<string, unknown>;
     const at = str(ev["at"]);
-    if (at !== null) updatedAt = at;
+    if (at !== null && ev["type"] !== "settle") updatedAt = at;
 
     switch (ev["type"]) {
       case "session": {
@@ -297,6 +321,8 @@ export function parseSession(text: string): ParsedSession {
         break;
       }
       case "user": {
+        // Continuing a settled session with a new message makes it active again.
+        settled = false;
         userMessages++;
         const t = str(ev["text"]);
         const attachments = Array.isArray(ev["attachments"])
@@ -359,6 +385,11 @@ export function parseSession(text: string): ParsedSession {
         // An account handoff starts a new claude.ai conversation behind the scenes,
         // but the local session stays one continuous thread (no visible break).
         break;
+      case "settle":
+        // Settling only changes where the session appears; it is not new activity.
+        settled = ev["settled"] !== false;
+        settledChangedAt = at;
+        break;
       case "new":
       case "compact":
         history.push({ kind: "break", reason: ev["type"] === "compact" ? "compact" : "new" });
@@ -380,7 +411,18 @@ export function parseSession(text: string): ParsedSession {
     }
   }
   if (updatedAt === "" && header !== null) updatedAt = header.createdAt;
-  return { header, history, exchanges, state, title: named || title, userMessages, updatedAt, ...(permissions ? { permissions } : {}) };
+  return {
+    header,
+    history,
+    exchanges,
+    state,
+    title: named || title,
+    userMessages,
+    updatedAt,
+    settled,
+    settledChangedAt,
+    ...(permissions ? { permissions } : {}),
+  };
 }
 
 /**
@@ -469,15 +511,61 @@ export class SessionStore {
     return new SessionWriter(this.fileOf(id), id, null);
   }
 
+  /** Append a metadata event without moving the session up the recency list. */
+  private async appendPreservingMtime(file: string, event: Record<string, unknown>): Promise<void> {
+    const { atime, mtime } = await fsp.stat(file);
+    // The leading newline keeps the event whole after a partly written last line.
+    await fsp.appendFile(file, "\n" + JSON.stringify(event) + "\n", "utf8");
+    await fsp.utimes(file, atime, mtime);
+  }
+
   /** Name a saved session without moving it up the recency list. False when there is no such session. */
   async rename(id: string, title: string): Promise<boolean> {
     if (!(await this.filesByRecency()).some((f) => f.id === id)) return false;
-    const file = this.fileOf(id);
-    const { atime, mtime } = await fsp.stat(file);
-    // The leading newline keeps the event whole after a partly written last line.
-    await fsp.appendFile(file, "\n" + JSON.stringify({ type: "title", title }) + "\n", "utf8");
-    await fsp.utimes(file, atime, mtime);
+    await this.appendPreservingMtime(this.fileOf(id), { type: "title", title });
     return true;
+  }
+
+  /** Settle or unsettle a saved session without changing its recency or updated time. */
+  async settle(id: string, settled: boolean): Promise<boolean> {
+    if (!(await this.filesByRecency()).some((f) => f.id === id)) return false;
+    await this.appendPreservingMtime(this.fileOf(id), {
+      type: "settle",
+      settled,
+      at: new Date().toISOString(),
+    });
+    return true;
+  }
+
+  /**
+   * Settle every active session whose last activity is at least maxAgeMs old.
+   * Explicitly unsettled sessions wait a full interval before settling again.
+   * Returns the ids that were newly settled.
+   */
+  async autoSettle(maxAgeMs: number, now: number = Date.now(), exceptIds: readonly string[] = []): Promise<string[]> {
+    if (!(maxAgeMs > 0)) return [];
+    const except = new Set(exceptIds);
+    const files = await this.filesByRecency();
+    const settledIds: string[] = [];
+    for (const file of files) {
+      if (except.has(file.id)) continue;
+      const parsed = await this.read(file.id);
+      if (parsed === null || parsed.header === null || parsed.settled) continue;
+      const updated = Date.parse(parsed.updatedAt);
+      const changed = parsed.settledChangedAt !== null ? Date.parse(parsed.settledChangedAt) : NaN;
+      const basis = Math.max(
+        Number.isNaN(updated) ? file.mtimeMs : updated,
+        Number.isNaN(changed) ? 0 : changed,
+      );
+      if (now - basis < maxAgeMs) continue;
+      await this.appendPreservingMtime(this.fileOf(file.id), {
+        type: "settle",
+        settled: true,
+        at: new Date(now).toISOString(),
+      });
+      settledIds.push(file.id);
+    }
+    return settledIds;
   }
 
   /** Delete a saved session's file. Only ids found in the sessions folder are accepted. */
@@ -533,6 +621,33 @@ export class SessionStore {
         title: parsed.title,
         exchanges: parsed.exchanges.length,
         userMessages: parsed.userMessages,
+        settled: parsed.settled,
+      });
+    }
+    return out;
+  }
+
+  /** Every saved session across all workspaces, with full transcript history, for export. */
+  async exportAll(): Promise<ExportedSession[]> {
+    const files = await this.filesByRecency();
+    const out: ExportedSession[] = [];
+    for (const file of files) {
+      const parsed = await this.read(file.id);
+      if (parsed === null || parsed.header === null) continue;
+      out.push({
+        id: file.id,
+        workspace: parsed.header.workspace,
+        createdAt: parsed.header.createdAt,
+        updatedAt: parsed.updatedAt,
+        model: parsed.header.model,
+        title: parsed.title,
+        settled: parsed.settled,
+        settledChangedAt: parsed.settledChangedAt,
+        userMessages: parsed.userMessages,
+        exchanges: parsed.exchanges,
+        history: parsed.history,
+        state: parsed.state,
+        ...(parsed.permissions ? { permissions: parsed.permissions } : {}),
       });
     }
     return out;
@@ -587,5 +702,6 @@ export function formatSessionLine(s: SessionSummary, n: number, now: number, cur
   const count = s.exchanges + (s.exchanges === 1 ? " exchange" : " exchanges");
   const title = s.title.length > 0 ? s.title : "(no messages)";
   const marker = currentId !== undefined && currentId === s.id ? "  (current)" : "";
-  return String(n).padStart(2) + ". " + s.id + "  " + age + "  " + count + "  " + title + marker;
+  const settled = s.settled ? "  (settled)" : "";
+  return String(n).padStart(2) + ". " + s.id + "  " + age + "  " + count + "  " + title + marker + settled;
 }

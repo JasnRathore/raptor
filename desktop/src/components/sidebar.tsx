@@ -1,4 +1,4 @@
-import { ChevronsUpDown, FolderPlus, KeyRound, LogIn, Plus, Search, Settings, Trash2, UserRound } from "lucide-react";
+import { ChevronRight, ChevronsUpDown, FolderPlus, KeyRound, LogIn, Plus, Search, Settings, Trash2, UserRound } from "lucide-react";
 import { useState } from "react";
 import { AddAccount, type AddMethod } from "@/components/add-account";
 import { Combobox } from "@/components/combobox";
@@ -14,7 +14,7 @@ import { usageAccountKey, type AccountUsage, type State } from "@/state";
 export type LiveInfo = { sessionId: string | null; busy: boolean; live: boolean; account?: string };
 
 type Props = {
-  renameSession: (id: string, title: string) => void; deleteSession: (id: string) => void;
+  renameSession: (id: string, title: string) => void; settleSession: (id: string, settled: boolean) => void; deleteSession: (id: string) => void;
   deleteProject: (path: string) => void;
   usage: Usage | null | undefined;
   usageAt?: number;
@@ -29,6 +29,7 @@ function byProject(sessions: Session[], cwd: string, opened: string[]) {
   const here = folderKey(cwd);
   const groups = new Map<string, { path: string; sessions: Session[] }>(cwd ? [[here, { path: cwd, sessions: [] }]] : []);
   for (const s of sessions) {
+    if (s.settled) continue;
     const key = folderKey(s.workspace);
     if (!groups.has(key)) groups.set(key, { path: s.workspace, sessions: [] });
     groups.get(key)!.sessions.push(s);
@@ -48,11 +49,13 @@ const branch = [
 
 const initial = (text: string) => (text.match(/[\p{L}\p{N}]/u)?.[0] ?? "?").toUpperCase();
 
-export function Sidebar({ renameSession, deleteSession, deleteProject, usage, usageAt, usageByAccount, state, selectedId, cwd, mini, live, projects: opened, newSession, openFolder, search, openSettings, settingsOpen, command, open }: Props) {
+export function Sidebar({ renameSession, settleSession, deleteSession, deleteProject, usage, usageAt, usageByAccount, state, selectedId, cwd, mini, live, projects: opened, newSession, openFolder, search, openSettings, settingsOpen, command, open }: Props) {
   const { catalog } = state;
   const selected = selectedId !== undefined ? selectedId : catalog?.sessionId;
   const accounts = catalog?.accounts ?? [];
-  const projects = byProject(catalog?.sessions ?? [], cwd, opened);
+  const allSessions = catalog?.sessions ?? [];
+  const projects = byProject(allSessions, cwd, opened);
+  const settledSessions = allSessions.filter((s) => s.settled);
   const liveOf = (id: string) => live.find((l) => l.sessionId === id && l.live);
   const useAccount = (a: string) => a !== catalog?.account && command("/account use " + a);
 
@@ -138,7 +141,7 @@ export function Sidebar({ renameSession, deleteSession, deleteProject, usage, us
                   return (
                     <div key={s.id} className={branch}>
                       <SessionRow session={s} active={s.id === selected} live={Boolean(info)} running={Boolean(info?.busy)} account={info?.account} showAccount={differs} open={() => open(s)}
-                        rename={(title) => renameSession(s.id, title)} remove={() => deleteSession(s.id)} />
+                        rename={(title) => renameSession(s.id, title)} remove={() => deleteSession(s.id)} settle={() => settleSession(s.id, true)} />
                     </div>
                   );
                 })}
@@ -152,6 +155,25 @@ export function Sidebar({ renameSession, deleteSession, deleteProject, usage, us
             </div>
           </div>
         ))}
+        {settledSessions.length > 0 && (
+          <details className="group mt-2">
+            <summary className="hover:bg-accent flex cursor-pointer list-none items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium text-muted-foreground [&::-webkit-details-marker]:hidden">
+              <ChevronRight className="size-3.5 shrink-0 transition-transform group-open:rotate-90" />
+              <span>Settled</span>
+              <span className="bg-muted ml-auto rounded px-1.5 py-0.5 text-[10px] font-normal">{settledSessions.length}</span>
+            </summary>
+            <div className="mt-0.5 flex flex-col">
+              {settledSessions.map((s) => {
+                const info = liveOf(s.id);
+                const differs = Boolean(info?.account && catalog?.account && info.account !== catalog.account);
+                return (
+                  <SessionRow key={s.id} session={s} active={s.id === selected} live={Boolean(info)} running={Boolean(info?.busy)} account={info?.account} showAccount={differs} settled project={folderName(s.workspace)} open={() => open(s)}
+                    rename={(title) => renameSession(s.id, title)} remove={() => deleteSession(s.id)} settle={() => settleSession(s.id, false)} />
+                );
+              })}
+            </div>
+          </details>
+        )}
       </nav>
       {catalog && <UsageMeter account={usageAccountKey(catalog.account)} usage={usage} fetchedAt={usageAt} mini={false} />}
       {account("w-full justify-between border", <><span className="truncate">{catalog?.account || "Environment"}</span><ChevronsUpDown className="size-3.5 shrink-0 opacity-50" /></>)}

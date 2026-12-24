@@ -717,6 +717,112 @@ describe("desktop bridge", () => {
     }
   });
 
+  it("settles sessions, saves settling settings, auto-settles old sessions and exports session data", async () => {
+    const oldId = "20260101-000000-abcd";
+    const recentId = "20261223-000000-recent";
+    const recentAt = new Date(Date.now() - 86_400_000).toISOString();
+    const bridge = await startBridge([{ text: "unused" }], {
+      setup: async (home, cwd) => {
+        const dir = path.join(home, "sessions");
+        await fsp.mkdir(dir, { recursive: true });
+        const write = async (id: string, at: string) => {
+          const lines = [
+            { type: "session", v: 1, id, workspace: cwd, createdAt: at, model: "claude-sonnet-5-5" },
+            { type: "user", text: "task " + id, at },
+            { type: "assistant", text: "answer " + id, at },
+            { type: "exchange", user: "task " + id, assistant: "answer " + id, at },
+          ];
+          const file = path.join(dir, id + ".jsonl");
+          await fsp.writeFile(file, lines.map((line) => JSON.stringify(line)).join("\n") + "\n", "utf8");
+          const t = new Date(at);
+          await fsp.utimes(file, t, t);
+        };
+        await write(oldId, "2026-01-01T00:00:00.000Z");
+        await write(recentId, recentAt);
+      },
+    });
+    try {
+      await bridge.next("idle");
+      const catalog = await bridge.next("catalog");
+      assert.equal(catalog.sessions.find((s: { id: string }) => s.id === oldId)?.settled, true, "old session auto-settled");
+      assert.equal(catalog.sessions.find((s: { id: string }) => s.id === recentId)?.settled, false);
+
+      bridge.send({ type: "request", id: 21, method: "settleSession", params: { id: recentId, settled: true } });
+      const settled = await bridge.next("response");
+      assert.equal(settled.id, 21);
+      assert.equal(settled.result.id, recentId);
+      assert.equal(settled.result.settled, true);
+      assert.equal(settled.result.sessions.find((s: { id: string }) => s.id === recentId)?.settled, true);
+
+      bridge.send({ type: "request", id: 22, method: "settleSession", params: { id: oldId, settled: false } });
+      const unsettled = await bridge.next("response");
+      assert.equal(unsettled.result.sessions.find((s: { id: string }) => s.id === oldId)?.settled, false);
+
+      bridge.send({ type: "request", id: 23, method: "settleSession", params: { id: "missing-session", settled: true } });
+      const missing = await bridge.next("response");
+      assert.equal(missing.id, 23);
+      assert.match(missing.error, /no longer exists/);
+
+      bridge.send({ type: "request", id: 24, method: "getSessionSettings" });
+      const defaults = await bridge.next("response");
+      assert.deepEqual(defaults.result, { autoSettleDays: 7 });
+
+      bridge.send({ type: "request", id: 25, method: "saveSessionSettings", params: { autoSettleDays: 30 } });
+      const saved = await bridge.next("response");
+      assert.equal(saved.id, 25);
+      assert.deepEqual(saved.result.settings, { autoSettleDays: 30 });
+      const cfg = JSON.parse(await fsp.readFile(path.join(bridge.home, "config.json"), "utf8")) as {
+        sessionSettings?: { autoSettleDays?: number };
+      };
+      assert.deepEqual(cfg.sessionSettings, { autoSettleDays: 30 });
+
+      bridge.send({ type: "request", id: 26, method: "exportSessions" });
+      const exported = await bridge.next("response");
+      assert.equal(exported.id, 26);
+      assert.equal(exported.result.version, 1);
+      assert.deepEqual(exported.result.settings, { autoSettleDays: 30 });
+      const oldExport = exported.result.sessions.find((s: { id: string }) => s.id === oldId);
+      assert.ok(oldExport);
+      assert.equal(oldExport.workspace, bridge.cwd);
+      assert.equal(oldExport.settled, false);
+      assert.deepEqual(oldExport.history, [
+        { kind: "user", text: "task " + oldId },
+        { kind: "assistant", text: "answer " + oldId },
+      ]);
+      assert.ok(!JSON.stringify(exported.result).includes("sk-ant-sid01-test"));
+    } finally {
+      await bridge.stop();
+    }
+  });
+
+  it("unsettles a settled session when it is resumed", async () => {
+    const id = "20260101-000000-abcd";
+    const bridge = await startBridge([{ text: "unused" }], {
+      args: ["--resume", id],
+      setup: async (home, cwd) => {
+        const dir = path.join(home, "sessions");
+        await fsp.mkdir(dir, { recursive: true });
+        const lines = [
+          { type: "session", v: 1, id, workspace: cwd, createdAt: "2026-01-01T00:00:00.000Z", model: "claude-sonnet-5-5" },
+          { type: "user", text: "old task", at: "2026-01-01T00:00:01.000Z" },
+          { type: "assistant", text: "old answer", at: "2026-01-01T00:00:02.000Z" },
+          { type: "exchange", user: "old task", assistant: "old answer", at: "2026-01-01T00:00:02.000Z" },
+          { type: "settle", settled: true, at: "2026-01-08T00:00:00.000Z" },
+        ];
+        await fsp.writeFile(path.join(dir, id + ".jsonl"), lines.map((line) => JSON.stringify(line)).join("\n") + "\n", "utf8");
+      },
+    });
+    try {
+      await bridge.next("idle");
+      const catalog = await bridge.next("catalog");
+      assert.equal(catalog.sessions.find((s: { id: string }) => s.id === id)?.settled, false);
+      const file = await fsp.readFile(path.join(bridge.home, "sessions", id + ".jsonl"), "utf8");
+      assert.match(file, /"type":"settle","settled":false/);
+    } finally {
+      await bridge.stop();
+    }
+  });
+
   it("rotates accounts silently on a usage limit without breaking the saved session", async () => {
     const limited: FakeTurn = {
       httpError: { status: 429, body: { error: { type: "rate_limit_error", message: "Limit reached" } } },

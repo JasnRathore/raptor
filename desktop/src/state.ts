@@ -327,7 +327,7 @@ export function reduceStore(store: LiveStore, action: StoreAction): LiveStore {
     };
     if (current.savedId && result.title && !catalog.sessions.some((s) => s.id === current.savedId)) {
       catalog.sessions = [
-        { id: current.savedId, title: result.title, updatedAt: result.updatedAt, workspace: result.workspace ?? current.cwd },
+        { id: current.savedId, title: result.title, updatedAt: result.updatedAt, workspace: result.workspace ?? current.cwd, settled: false },
         ...catalog.sessions,
       ];
     }
@@ -459,7 +459,7 @@ export function reduceStore(store: LiveStore, action: StoreAction): LiveStore {
       const usageByAccount = recordCatalogUsage(store.usageByAccount, catalog.account, catalog.usage);
       return { ...next, lastCatalog: catalog, usageByAccount };
     }
-    if (id === 5 || id === 6) {
+    if (id === 5 || id === 6 || id === 9) {
       const result = event.result;
       if (!result) return store;
       const sessionsList = Array.isArray(result.sessions) ? (result.sessions as Session[]) : null;

@@ -48,17 +48,20 @@ import {
 } from "./claude-web.js";
 import {
   clearConfig,
+  DEFAULT_AUTO_SETTLE_DAYS,
   getConfigPaths,
   isValidAccountName,
   loadConfig,
   loadHistory,
   loadOrCreateInstallIdentity,
+  loadSessionSettings,
   removeAccount,
   resolveCookie,
   saveAccount,
   saveAccountIfCurrent,
   saveActiveAccount,
   saveHistory,
+  saveSessionSettings,
   uniqueAccountName,
   type ConfigPaths,
   type InstallIdentity,
@@ -116,6 +119,7 @@ import {
   type ConversationEntry,
   type LoadedSession,
   type SessionEvent,
+  type SessionSummary,
   type SessionWriter,
   type WebConversationRef,
 } from "./sessions.js";
@@ -1282,6 +1286,22 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
     // ---- local session transcript (--continue, --resume, /sessions, /resume) ----
     const sessions = opts.session === false ? null : SessionStore.forHome(paths.home, workspaceRoot);
     let writer: SessionWriter | null = sessions !== null ? sessions.create(activeModel) : null;
+    const SESSION_DAY_MS = 86_400_000;
+    /** List saved sessions, first applying the configured auto-settle delay to inactive ones. */
+    const listSessions = async (limit = 60, everyWorkspace = true, autoSettle = true): Promise<SessionSummary[]> => {
+      if (sessions === null) return [];
+      if (autoSettle) {
+        const settings = await loadSessionSettings(paths).catch(() => ({ autoSettleDays: DEFAULT_AUTO_SETTLE_DAYS }));
+        if (settings.autoSettleDays > 0) {
+          await sessions.autoSettle(
+            settings.autoSettleDays * SESSION_DAY_MS,
+            Date.now(),
+            writer !== null ? [writer.id] : [],
+          );
+        }
+      }
+      return sessions.list(limit, everyWorkspace);
+    };
     /** Active local session title (explicit rename, else first user message); mirrors claude.ai chat names. */
     let localTitle = "";
     const sessionLog = (event: SessionEvent): void => {
@@ -1388,6 +1408,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       if (restoreModel && state !== null && state.model.length > 0 && account.models.some((m) => m.id === state.model)) {
         activeModel = state.model;
       }
+      if (sessions !== null && loaded.parsed.settled) await sessions.settle(loaded.id, false);
       writer = sessions !== null ? sessions.open(loaded.id) : null;
       sessionOnDisk = true;
       syncDraft();
@@ -2847,7 +2868,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         // Names only: the saved keys never leave this process.
         accounts: (await accountEntries()).map((entry) => entry.name),
         workspace: workspaceRoot,
-        sessions: sessions === null ? [] : await sessions.list(60, true),
+        sessions: await listSessions(60, true),
         commands: [
           ...BUILTIN_COMMAND_NAMES.map((name) => ({ name, description: "" })),
           ...[...customCommands.values()].map((c) => ({ name: c.name, description: c.description })),
@@ -2905,7 +2926,39 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
           }
         }
         if (remote !== null) await syncConversationTitle(remote.orgId, remote.conversationId, displayTitle);
-        return { sessions: await sessions.list(60, true), sessionId: writer?.id ?? null };
+        return { sessions: await listSessions(60, true, false), sessionId: writer?.id ?? null };
+      },
+      settleSession: async (params) => {
+        const id = String(params.id ?? "").trim();
+        const settled = params.settled !== false;
+        if (sessions === null) throw new Error("Sessions are turned off.");
+        if (id.length === 0) throw new Error("Missing session id.");
+        await writer?.flush();
+        if (!(await sessions.settle(id, settled))) throw new Error("That session no longer exists.");
+        return {
+          sessions: await listSessions(60, true, false),
+          sessionId: writer?.id ?? null,
+          id,
+          settled,
+        };
+      },
+      getSessionSettings: async () => loadSessionSettings(paths),
+      saveSessionSettings: async (params) => {
+        const raw = params.autoSettleDays;
+        const days = typeof raw === "number" ? raw : Number(raw);
+        const settings = await saveSessionSettings(paths, { autoSettleDays: days });
+        bridge?.publishCatalog();
+        return { settings, sessions: await listSessions(60, true, false) };
+      },
+      exportSessions: async () => {
+        if (sessions === null) throw new Error("Sessions are turned off.");
+        await writer?.flush();
+        return {
+          version: 1,
+          exportedAt: new Date().toISOString(),
+          settings: await loadSessionSettings(paths),
+          sessions: await sessions.exportAll(),
+        };
       },
       deleteSession: async (params) => {
         const id = String(params.id);
@@ -2970,7 +3023,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
           );
         }
         return {
-          sessions: await sessions.list(60, true),
+          sessions: await listSessions(60, true, false),
           sessionId: writer?.id ?? null,
           deletedConversations: remote.deleted,
           failedConversations: remote.failed,
@@ -3497,7 +3550,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
                   ui.printInfo("Session recording is off (--no-session).", { force: true });
                   break;
                 }
-                const list = await sessions.list();
+                const list = await listSessions(15, false);
                 if (list.length === 0) {
                   ui.printInfo("No earlier sessions for this workspace.", { force: true });
                 } else {
@@ -3514,7 +3567,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
                 }
                 let ref = arg;
                 if (ref.length === 0 && reader.canPick) {
-                  const list = await sessions.list();
+                  const list = await listSessions(15, false);
                   const now = Date.now();
                   const choice = await reader.pick("Resume which session?", list.map((s, i) => formatSessionLine(s, i + 1, now, writer?.id).trim()));
                   const picked = choice === null ? undefined : list[choice];

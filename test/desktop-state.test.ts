@@ -84,6 +84,28 @@ describe("desktop store usage tracking", () => {
     assert.equal(store.usageEpoch, startEpoch + 3);
   });
 
+  it("applies session settling responses to every live catalog and the shared list", () => {
+    let store: LiveStore = initialStore;
+    const initialSessions = [
+      { id: "a", title: "A", updatedAt: "2026-12-20T00:00:00.000Z", workspace: "/work", settled: false },
+      { id: "b", title: "B", updatedAt: "2026-12-21T00:00:00.000Z", workspace: "/work", settled: false },
+    ];
+    store = reduceStore(store, { type: "start", key: 1, cwd: "/work" });
+    store = reduceStore(store, { type: "bridge", key: 1, event: { ...catalog("main", null), sessions: initialSessions } });
+    store = reduceStore(store, { type: "start", key: 2, cwd: "/work" });
+    store = reduceStore(store, { type: "bridge", key: 2, event: catalog("main", null) });
+
+    const updated = initialSessions.map((s) => (s.id === "a" ? { ...s, settled: true } : s));
+    store = reduceStore(store, {
+      type: "bridge",
+      key: 1,
+      event: { type: "response", id: 9, result: { sessions: updated, sessionId: null, id: "a", settled: true } },
+    });
+    assert.equal(store.sessions[1]!.state.catalog!.sessions[0]!.settled, true);
+    assert.equal(store.sessions[2]!.state.catalog!.sessions[0]!.settled, true);
+    assert.equal(store.lastCatalog!.sessions[0]!.settled, true);
+  });
+
   it("ignores duplicate exit events for an already-ended session", () => {
     let store: LiveStore = initialStore;
     store = reduceStore(store, { type: "start", key: 1, cwd: "/work" });

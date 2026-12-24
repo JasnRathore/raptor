@@ -6,6 +6,15 @@ import os from "node:os";
 import path from "node:path";
 import { normalizeCookieInput, parseCookieHeader, sessionKeyOf } from "./claude-web.js";
 
+/** Session list settings shared by the CLI and desktop app. */
+export interface SessionSettings {
+  /** Days of inactivity before a session settles automatically. 0 turns auto-settling off. */
+  autoSettleDays: number;
+}
+
+export const DEFAULT_AUTO_SETTLE_DAYS = 7;
+export const MAX_AUTO_SETTLE_DAYS = 3650;
+
 export interface StoredConfig {
   /** Named accounts for /account switching: name to sessionKey. */
   accounts?: Record<string, string>;
@@ -13,6 +22,8 @@ export interface StoredConfig {
   activeAccount?: string;
   /** Optional URL of the update manifest (`latest.json`). */
   updateUrl?: string;
+  /** Settling and session list behavior. */
+  sessionSettings?: SessionSettings;
 }
 
 export const ACCOUNT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$/;
@@ -483,10 +494,40 @@ function parseStored(raw: string): StoredConfig | null {
     if (typeof active === "string" && accounts !== null && Object.hasOwn(accounts, active)) out.activeAccount = active;
     const updateUrl = normalized["updateUrl"];
     if (typeof updateUrl === "string" && updateUrl.trim().length > 0) out.updateUrl = updateUrl.trim();
-    return out.accounts !== undefined || out.updateUrl !== undefined ? out : null;
+    const sessionSettings = parseSessionSettings(normalized["sessionSettings"]);
+    if (sessionSettings !== null) out.sessionSettings = sessionSettings;
+    return out.accounts !== undefined || out.updateUrl !== undefined || out.sessionSettings !== undefined ? out : null;
   } catch {
     return null;
   }
+}
+
+function parseSessionSettings(raw: unknown): SessionSettings | null {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const value = (raw as Record<string, unknown>)["autoSettleDays"];
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return null;
+  return { autoSettleDays: Math.min(MAX_AUTO_SETTLE_DAYS, Math.floor(value)) };
+}
+
+/** Settling settings with defaults when the config file is missing or has no values yet. */
+export async function loadSessionSettings(paths: ConfigPaths): Promise<SessionSettings> {
+  const config = await loadConfig(paths);
+  return config?.sessionSettings ?? { autoSettleDays: DEFAULT_AUTO_SETTLE_DAYS };
+}
+
+/** Save settling settings without disturbing accounts, keys or other settings. */
+export async function saveSessionSettings(paths: ConfigPaths, settings: SessionSettings): Promise<SessionSettings> {
+  const days = settings.autoSettleDays;
+  if (typeof days !== "number" || !Number.isFinite(days) || days < 0 || days > MAX_AUTO_SETTLE_DAYS) {
+    throw new Error(`Auto-settle days must be a whole number from 0 to ${MAX_AUTO_SETTLE_DAYS} (0 turns it off).`);
+  }
+  const normalized: SessionSettings = { autoSettleDays: Math.floor(days) };
+  await withConfigLock(paths, async () => {
+    const raw = await readRawConfig(paths);
+    raw["sessionSettings"] = normalized;
+    await writeRawConfig(paths, raw);
+  });
+  return normalized;
 }
 
 /**

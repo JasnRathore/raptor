@@ -1,4 +1,5 @@
 import {
+  Archive,
   ArrowLeftRight,
   Check,
   Copy,
@@ -24,7 +25,7 @@ import { Button } from "@/components/ui/button";
 import { folderKey, folderName, tauri, type DaemonSessionList, type Session } from "@/bridge";
 import { cn } from "@/lib/utils";
 
-type Tab = "startup" | "accounts" | "projects" | "transfer" | "paths" | "update";
+type Tab = "startup" | "sessions" | "accounts" | "projects" | "transfer" | "paths" | "update";
 
 type ExportBundle = {
   version: number;
@@ -39,6 +40,17 @@ type ImportResult = {
   skipped: number;
   invalid: string[];
   accounts: string[];
+};
+
+type SessionSettings = {
+  autoSettleDays: number;
+};
+
+type SessionExportBundle = {
+  version: number;
+  exportedAt: string;
+  settings: SessionSettings;
+  sessions: unknown[];
 };
 
 type AccountCheckWindow = {
@@ -190,6 +202,7 @@ function ToggleRow({
 
 const TABS: { id: Tab; label: string; icon: React.ReactNode }[] = [
   { id: "startup", label: "Startup", icon: <Power className="size-3.5" /> },
+  { id: "sessions", label: "Sessions", icon: <Archive className="size-3.5" /> },
   { id: "accounts", label: "Accounts", icon: <User className="size-3.5" /> },
   { id: "projects", label: "Projects", icon: <FolderOpen className="size-3.5" /> },
   { id: "paths", label: "Paths", icon: <HardDrive className="size-3.5" /> },
@@ -261,6 +274,15 @@ export function SettingsView({
   const [copied, setCopied] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  // Sessions / settling state
+  const [autoSettleDaysInput, setAutoSettleDaysInput] = useState("7");
+  const [sessionSettingsLoaded, setSessionSettingsLoaded] = useState(false);
+  const [sessionSettingsBusy, setSessionSettingsBusy] = useState(false);
+  const [sessionSettingsNotice, setSessionSettingsNotice] = useState<{ level: "ok" | "error"; text: string } | null>(null);
+  const [sessionExportBusy, setSessionExportBusy] = useState(false);
+  const [sessionExportNotice, setSessionExportNotice] = useState<{ level: "ok" | "error"; text: string } | null>(null);
+  const [sessionsCopied, setSessionsCopied] = useState(false);
+
   const loadDaemon = async () => {
     setDaemonLoading(true);
     try {
@@ -284,6 +306,10 @@ export function SettingsView({
   useEffect(() => {
     if (tab === "update" && !updateChecked) void checkForUpdates(false);
   }, [tab, updateChecked]);
+
+  useEffect(() => {
+    if (tab === "sessions" && !sessionSettingsLoaded) void loadSessionSettings();
+  }, [tab, sessionSettingsLoaded]);
 
   useEffect(() => {
     if (tab === "paths" && !pathsLoaded) void loadPaths();
@@ -433,6 +459,8 @@ export function SettingsView({
     path: sessionCounts.get(key)?.path ?? key,
     count: sessionCounts.get(key)?.count ?? 0,
   }));
+  const activeSessionCount = sessions.filter((s) => !s.settled).length;
+  const settledSessionCount = sessions.filter((s) => s.settled).length;
 
   const buildExport = async (): Promise<ExportBundle> => request<ExportBundle>("exportAccounts");
 
@@ -532,6 +560,85 @@ export function SettingsView({
       setTransferNotice({ level: "error", text: err instanceof Error ? err.message : String(err) });
     } finally {
       setTransferBusy(false);
+    }
+  };
+
+  const loadSessionSettings = async () => {
+    try {
+      const settings = await request<SessionSettings>("getSessionSettings");
+      setAutoSettleDaysInput(String(settings.autoSettleDays));
+    } catch (err) {
+      setSessionSettingsNotice({ level: "error", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setSessionSettingsLoaded(true);
+    }
+  };
+
+  const saveAutoSettle = async () => {
+    const raw = autoSettleDaysInput.trim();
+    const days = Number(raw);
+    if (raw === "" || !Number.isFinite(days) || !Number.isInteger(days) || days < 0 || days > 3650) {
+      setSessionSettingsNotice({ level: "error", text: "Enter a whole number of days from 0 to 3650 (0 turns auto-settling off)." });
+      return;
+    }
+    setSessionSettingsBusy(true);
+    setSessionSettingsNotice(null);
+    try {
+      const res = await request<{ settings: SessionSettings }>("saveSessionSettings", { autoSettleDays: days });
+      setAutoSettleDaysInput(String(res.settings.autoSettleDays));
+      setSessionSettingsNotice({
+        level: "ok",
+        text:
+          res.settings.autoSettleDays === 0
+            ? "Auto-settling is off."
+            : `Sessions with no activity for ${res.settings.autoSettleDays} ${res.settings.autoSettleDays === 1 ? "day" : "days"} will settle automatically.`,
+      });
+    } catch (err) {
+      setSessionSettingsNotice({ level: "error", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setSessionSettingsBusy(false);
+    }
+  };
+
+  const buildSessionsExport = async (): Promise<SessionExportBundle> => request<SessionExportBundle>("exportSessions");
+
+  const handleDownloadSessionsExport = async () => {
+    setSessionExportBusy(true);
+    setSessionExportNotice(null);
+    try {
+      const bundle = await buildSessionsExport();
+      const count = Array.isArray(bundle.sessions) ? bundle.sessions.length : 0;
+      const blob = new Blob([JSON.stringify(bundle, null, 2) + "\n"], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "raptor-sessions.json";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      setSessionExportNotice({ level: "ok", text: `Exported ${count} ${count === 1 ? "session" : "sessions"} to raptor-sessions.json.` });
+    } catch (err) {
+      setSessionExportNotice({ level: "error", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setSessionExportBusy(false);
+    }
+  };
+
+  const handleCopySessionsExport = async () => {
+    setSessionExportBusy(true);
+    setSessionExportNotice(null);
+    try {
+      const bundle = await buildSessionsExport();
+      await navigator.clipboard.writeText(JSON.stringify(bundle, null, 2));
+      setSessionsCopied(true);
+      setTimeout(() => setSessionsCopied(false), 1800);
+      const count = Array.isArray(bundle.sessions) ? bundle.sessions.length : 0;
+      setSessionExportNotice({ level: "ok", text: `Copied ${count} ${count === 1 ? "session" : "sessions"} as JSON.` });
+    } catch (err) {
+      setSessionExportNotice({ level: "error", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setSessionExportBusy(false);
     }
   };
 
@@ -836,6 +943,78 @@ export function SettingsView({
                   </div>
                 ))}
               </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {tab === "sessions" && (
+        <div className="flex flex-col gap-4">
+          <div className="bg-card flex flex-col gap-3 rounded-lg border p-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <div className="text-sm font-medium">Settling threads</div>
+                <div className="text-muted-foreground text-xs">
+                  Settle a thread from the sidebar to tuck it into the Settled section. Threads can also settle automatically after a period of inactivity.
+                </div>
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <Badge variant="secondary" className="text-[10px]">{activeSessionCount} active</Badge>
+                <Badge variant="secondary" className="text-[10px]">{settledSessionCount} settled</Badge>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-end gap-2">
+              <label className="flex flex-col gap-1 text-xs">
+                <span className="text-muted-foreground">Auto-settle after inactivity (days)</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={3650}
+                  step={1}
+                  value={autoSettleDaysInput}
+                  disabled={!sessionSettingsLoaded || sessionSettingsBusy}
+                  onChange={(e) => {
+                    setAutoSettleDaysInput(e.target.value);
+                    setSessionSettingsNotice(null);
+                  }}
+                  aria-label="Auto-settle after days of inactivity"
+                  className="bg-background border-input focus-visible:border-ring focus-visible:ring-ring/50 w-28 rounded-md border px-2.5 py-1.5 text-xs outline-none focus-visible:ring-2 disabled:opacity-60"
+                />
+              </label>
+              <Button size="sm" disabled={!sessionSettingsLoaded || sessionSettingsBusy} onClick={() => void saveAutoSettle()}>
+                {sessionSettingsBusy ? "Saving." : "Save"}
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={!sessionSettingsLoaded || sessionSettingsBusy}
+                onClick={() => {
+                  setAutoSettleDaysInput("7");
+                  setSessionSettingsNotice(null);
+                }}
+              >
+                Default (7 days)
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={!sessionSettingsLoaded || sessionSettingsBusy}
+                onClick={() => {
+                  setAutoSettleDaysInput("0");
+                  setSessionSettingsNotice(null);
+                }}
+              >
+                Off (0)
+              </Button>
+            </div>
+            <p className="text-muted-foreground text-[11px]">
+              The default is 7 days. Set 0 to turn auto-settling off. Use the archive button on a thread in the sidebar to settle it manually. Opening a
+              settled thread to continue it unsettles it automatically.
+            </p>
+            {sessionSettingsNotice && (
+              <p className={cn("text-xs", sessionSettingsNotice.level === "error" ? "text-destructive" : "text-muted-foreground")}>
+                {sessionSettingsNotice.text}
+              </p>
             )}
           </div>
         </div>
@@ -1398,6 +1577,31 @@ export function SettingsView({
                 {copied ? "Copied" : "Copy JSON"}
               </Button>
             </div>
+          </div>
+
+          <div className="bg-card flex flex-col gap-3 rounded-lg border p-4">
+            <div>
+              <div className="text-sm font-medium">Export sessions data</div>
+              <div className="text-muted-foreground text-xs">
+                Save every saved session from all workspaces, including transcripts, titles, timestamps and settling state, to a JSON file. It never
+                includes account session keys.
+              </div>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <Button variant="outline" size="sm" disabled={sessionExportBusy} onClick={() => void handleDownloadSessionsExport()}>
+                <Download className="size-3.5" />
+                {sessionExportBusy ? "Exporting." : "Download JSON"}
+              </Button>
+              <Button variant="outline" size="sm" disabled={sessionExportBusy} onClick={() => void handleCopySessionsExport()}>
+                {sessionsCopied ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
+                {sessionsCopied ? "Copied" : "Copy JSON"}
+              </Button>
+            </div>
+            {sessionExportNotice && (
+              <p className={cn("text-xs", sessionExportNotice.level === "error" ? "text-destructive" : "text-muted-foreground")}>
+                {sessionExportNotice.text}
+              </p>
+            )}
           </div>
 
           <div className="bg-card flex flex-col gap-3 rounded-lg border p-4">

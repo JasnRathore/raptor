@@ -5,11 +5,13 @@ import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import {
   clearConfig,
+  DEFAULT_AUTO_SETTLE_DAYS,
   getConfigPaths,
   isValidAccountName,
   loadConfig,
   loadHistory,
   loadOrCreateInstallIdentity,
+  loadSessionSettings,
   locationFilePath,
   readLocationSettings,
   resetDataHome,
@@ -19,6 +21,7 @@ import {
   saveActiveAccount,
   saveHistory,
   saveLocationPaths,
+  saveSessionSettings,
   setDataHome,
   uniqueAccountName,
 } from "../src/config.js";
@@ -147,6 +150,33 @@ describe("config file", () => {
     await assert.rejects(saveAccount(paths, "Default", "sk-ant-sid01-x"));
     await assert.rejects(saveAccount(paths, "has space", "sk-ant-sid01-x"));
     await assert.rejects(saveAccount(paths, "ok", "cf_clearance=abc"), /no sessionKey/i);
+  });
+
+  it("loads default settling settings and saves custom values without disturbing accounts", async () => {
+    const home = path.join(tmp, "settling");
+    const paths = getConfigPaths({ RAPTOR_HOME: home });
+    assert.deepEqual(await loadSessionSettings(paths), { autoSettleDays: DEFAULT_AUTO_SETTLE_DAYS });
+    assert.equal(DEFAULT_AUTO_SETTLE_DAYS, 7);
+
+    await saveAccount(paths, "main", "sessionKey=sk-ant-sid01-settings");
+    assert.deepEqual(await saveSessionSettings(paths, { autoSettleDays: 14 }), { autoSettleDays: 14 });
+    assert.deepEqual(await loadSessionSettings(paths), { autoSettleDays: 14 });
+    assert.deepEqual(await loadConfig(paths), {
+      accounts: { main: "sk-ant-sid01-settings" },
+      sessionSettings: { autoSettleDays: 14 },
+    });
+
+    await saveSessionSettings(paths, { autoSettleDays: 0 });
+    assert.deepEqual(await loadSessionSettings(paths), { autoSettleDays: 0 });
+    await assert.rejects(saveSessionSettings(paths, { autoSettleDays: -1 }), /Auto-settle days/);
+    await assert.rejects(saveSessionSettings(paths, { autoSettleDays: 5000 }), /Auto-settle days/);
+    await assert.rejects(saveSessionSettings(paths, { autoSettleDays: Number.NaN }), /Auto-settle days/);
+
+    const badHome = path.join(tmp, "settling-bad");
+    const badPaths = getConfigPaths({ RAPTOR_HOME: badHome });
+    await fsp.mkdir(badHome, { recursive: true });
+    await fsp.writeFile(badPaths.file, JSON.stringify({ sessionSettings: { autoSettleDays: "week" } }), "utf8");
+    assert.deepEqual(await loadSessionSettings(badPaths), { autoSettleDays: DEFAULT_AUTO_SETTLE_DAYS });
   });
 
   it("clearConfig removes all saved accounts (and tolerates a missing file)", async () => {

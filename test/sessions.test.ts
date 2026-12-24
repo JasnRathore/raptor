@@ -48,9 +48,11 @@ describe("session ids and helpers", () => {
       title: "fix parser",
       exchanges: 2,
       userMessages: 2,
+      settled: false,
     };
     assert.equal(formatSessionLine(s, 1, now), " 1. 20261221-090000-abcd  3 h ago  2 exchanges  fix parser");
     assert.match(formatSessionLine({ ...s, exchanges: 1, title: "" }, 12, now, s.id), /^12\. .* 1 exchange  \(no messages\)  \(current\)$/);
+    assert.match(formatSessionLine({ ...s, settled: true }, 3, now), /  \(settled\)$/);
   });
 });
 
@@ -142,6 +144,29 @@ describe("parseSession", () => {
       { orgId: "o1", accountName: "first", conversationId: "c1", kind: "main" },
       { orgId: "o2", accountName: "second", conversationId: "sub-1", kind: "subagent" },
     ]);
+  });
+
+  it("tracks settle and unsettle events without changing the last activity time", () => {
+    const text =
+      row({ type: "session", v: 1, id: "s1", workspace: "/w", createdAt: "2026-12-21T10:00:00Z", model: "m" }) +
+      row({ type: "user", text: "hello", at: "2026-12-21T10:00:01Z" }) +
+      row({ type: "settle", settled: true, at: "2026-12-24T10:00:00Z" });
+    const settled = parseSession(text);
+    assert.equal(settled.settled, true);
+    assert.equal(settled.settledChangedAt, "2026-12-24T10:00:00Z");
+    assert.equal(settled.updatedAt, "2026-12-21T10:00:01Z", "settling is not new activity");
+
+    const active = parseSession(text + row({ type: "settle", settled: false, at: "2026-12-24T11:00:00Z" }));
+    assert.equal(active.settled, false);
+    assert.equal(active.settledChangedAt, "2026-12-24T11:00:00Z");
+    assert.equal(active.updatedAt, "2026-12-21T10:00:01Z");
+
+    const reopened = parseSession(
+      text + row({ type: "user", text: "one more thing", at: "2026-12-25T10:00:00Z" }),
+    );
+    assert.equal(reopened.settled, false, "new user activity reopens a settled session");
+    assert.equal(reopened.updatedAt, "2026-12-25T10:00:00Z");
+    assert.equal(reopened.settledChangedAt, "2026-12-24T10:00:00Z");
   });
 
   it("returns an empty session for empty or unrelated text", () => {
@@ -270,5 +295,107 @@ describe("SessionWriter and SessionStore", () => {
     assert.deepEqual(await store.list(), []);
     const found = await store.find("");
     assert.ok("error" in found);
+  });
+
+  it("settles and unsettles sessions without moving them in the recency list", async () => {
+    const d = path.join(base, "settle");
+    const store = new SessionStore(d, WS);
+    const w = store.create("m", new Date("2026-12-01T10:00:00Z"));
+    w.append({ type: "user", text: "hello" });
+    w.append({ type: "exchange", user: "hello", assistant: "hi" });
+    await w.flush();
+    const file = path.join(d, w.id + ".jsonl");
+    const t = new Date("2026-12-01T10:00:05Z");
+    await fsp.utimes(file, t, t);
+
+    const before = await store.load(w.id);
+    assert.equal(await store.settle(w.id, true), true);
+    const after = await store.load(w.id);
+    assert.equal(after?.parsed.settled, true);
+    assert.notEqual(after?.parsed.settledChangedAt, null);
+    assert.equal(after?.parsed.updatedAt, before?.parsed.updatedAt);
+    const st = await fsp.stat(file);
+    assert.ok(Math.abs(st.mtimeMs - t.getTime()) < 100, "settling preserves file recency");
+    const listed = await store.list();
+    assert.equal(listed[0]?.settled, true);
+    assert.equal(await store.settle("missing", true), false);
+
+    assert.equal(await store.settle(w.id, false), true);
+    const off = await store.load(w.id);
+    assert.equal(off?.parsed.settled, false);
+    assert.ok(Date.parse(off!.parsed.settledChangedAt!) >= Date.parse(after!.parsed.settledChangedAt!));
+    assert.equal((await store.list())[0]?.settled, false);
+  });
+
+  it("auto-settles inactive sessions, respects the exclusion list and unsettle grace period", async () => {
+    const d = path.join(base, "auto");
+    const store = new SessionStore(d, WS);
+    const DAY = 86_400_000;
+    const now = Date.parse("2026-12-24T12:00:00Z");
+    const write = async (id: string, at: string, extra: Record<string, unknown>[] = []): Promise<void> => {
+      const lines = [{ type: "session", v: 1, id, workspace: WS, createdAt: at, model: "m" }, { type: "user", text: id, at }, ...extra];
+      await fsp.mkdir(d, { recursive: true });
+      await fsp.writeFile(path.join(d, id + ".jsonl"), lines.map((line) => JSON.stringify(line)).join("\n") + "\n", "utf8");
+      const t = new Date(at);
+      await fsp.utimes(path.join(d, id + ".jsonl"), t, t);
+    };
+    await write("20261210-000000-old1", "2026-12-10T00:00:00Z");
+    await write("20261220-000000-new1", "2026-12-20T00:00:00Z");
+    await write("20261101-000000-done", "2026-11-01T00:00:00Z", [
+      { type: "settle", settled: true, at: "2026-11-02T00:00:00Z" },
+    ]);
+    await write("20261101-000000-back", "2026-11-01T00:00:00Z", [
+      { type: "settle", settled: false, at: "2026-12-20T00:00:00Z" },
+    ]);
+    await write("20261101-000000-wait", "2026-11-01T00:00:00Z", [
+      { type: "settle", settled: false, at: "2026-12-01T00:00:00Z" },
+    ]);
+
+    const settled = await store.autoSettle(7 * DAY, now, ["20261210-000000-old1"]);
+    assert.deepEqual(settled, ["20261101-000000-wait"]);
+
+    const list = await store.list(10, true);
+    const byId = new Map(list.map((s) => [s.id, s]));
+    assert.equal(byId.get("20261210-000000-old1")?.settled, false, "excluded id waits");
+    assert.equal(byId.get("20261220-000000-new1")?.settled, false, "recent session stays active");
+    assert.equal(byId.get("20261101-000000-done")?.settled, true, "already settled stays settled");
+    assert.equal(byId.get("20261101-000000-back")?.settled, false, "freshly unsettled session gets a grace period");
+    assert.equal(byId.get("20261101-000000-wait")?.settled, true, "unsettled long ago can settle again");
+
+    assert.deepEqual(await store.autoSettle(7 * DAY, now), ["20261210-000000-old1"]);
+    assert.deepEqual(await store.autoSettle(7 * DAY, now), []);
+    assert.deepEqual(await store.autoSettle(0, now), [], "zero days disables auto-settling");
+  });
+
+  it("exports every saved session with transcript history and settling state", async () => {
+    const d = path.join(base, "export");
+    const store = new SessionStore(d, WS);
+    const other = new SessionStore(d, OTHER);
+    const a = store.create("m", new Date("2026-12-01T10:00:00Z"));
+    a.append({ type: "user", text: "first task" });
+    a.append({ type: "assistant", text: "first answer" });
+    a.append({ type: "exchange", user: "first task", assistant: "first answer" });
+    await a.flush();
+    await store.settle(a.id, true);
+    const b = other.create("m", new Date("2026-12-02T10:00:00Z"));
+    b.append({ type: "user", text: "other task" });
+    await b.flush();
+
+    const exported = await store.exportAll();
+    assert.equal(exported.length, 2);
+    const rowA = exported.find((s) => s.id === a.id);
+    assert.ok(rowA);
+    assert.equal(rowA.workspace, WS);
+    assert.equal(rowA.title, "first task");
+    assert.equal(rowA.settled, true);
+    assert.equal(rowA.model, "m");
+    assert.deepEqual(rowA.exchanges, [{ user: "first task", assistant: "first answer" }]);
+    assert.deepEqual(rowA.history, [
+      { kind: "user", text: "first task" },
+      { kind: "assistant", text: "first answer" },
+    ]);
+    const rowB = exported.find((s) => s.id === b.id);
+    assert.equal(rowB?.workspace, OTHER);
+    assert.equal(rowB?.settled, false);
   });
 });

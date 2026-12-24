@@ -15,7 +15,7 @@ type Tauri = {
 };
 export const tauri = () => (window as unknown as { __TAURI__: Tauri }).__TAURI__;
 export type BridgeEvent = { type: string } & Record<string, any>;
-export type Session = { id: string; title: string; updatedAt: string; workspace: string };
+export type Session = { id: string; title: string; updatedAt: string; workspace: string; settled?: boolean };
 /** A running background session reported by `raptor --daemon-list`. */
 export type DaemonSessionInfo = {
   id: string; cwd: string; savedId: string | null; title: string; model: string | null; mode: string | null;
