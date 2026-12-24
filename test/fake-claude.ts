@@ -411,9 +411,34 @@ export async function startFakeClaude(script: FakeTurn[], options: FakeClaudeOpt
       return;
     }
 
+    const updateMatch = /^\/api\/organizations\/([^/]+)\/chat_conversations\/([^/]+)$/.exec(url);
+    if (method === "PUT" && updateMatch) {
+      const key = sessionKeyFromCookie(req.headers.cookie);
+      if (!acceptedKeys.has(key)) return unauthorized(res);
+      const convId = updateMatch[2] ?? "";
+      const conv = conversations.get(convId);
+      if (!conv) {
+        res.writeHead(404, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { type: "not_found_error", message: "conversation not found" } }));
+        return;
+      }
+      const b = (body ?? {}) as Record<string, unknown>;
+      if (typeof b["name"] === "string") conv.name = b["name"];
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(conv));
+      return;
+    }
+
     const deleteMatch = /^\/api\/organizations\/([^/]+)\/chat_conversations\/([^/]+)$/.exec(url);
     if (method === "DELETE" && deleteMatch) {
+      const key = sessionKeyFromCookie(req.headers.cookie);
+      if (!acceptedKeys.has(key)) return unauthorized(res);
       const convId = deleteMatch[2] ?? "";
+      if (!conversations.has(convId)) {
+        res.writeHead(404, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { type: "not_found_error", message: "conversation not found" } }));
+        return;
+      }
       conversations.delete(convId);
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ uuid: convId }));

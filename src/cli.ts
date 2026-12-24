@@ -90,6 +90,7 @@ import { openBridge, type Bridge, type BridgeHost } from "./bridge.js";
 import { draftStore } from "./drafts.js";
 import {
   DEFAULT_MODEL,
+  buildAccountCatchUp,
   buildAccountHandoff,
   buildCarryOverSummary,
   buildChatInstructions,
@@ -111,9 +112,12 @@ import {
   EXEC_OUTPUT_CLIP,
   formatSessionLine,
   sameWorkspace,
+  sessionTitle,
+  type ConversationEntry,
   type LoadedSession,
   type SessionEvent,
   type SessionWriter,
+  type WebConversationRef,
 } from "./sessions.js";
 import { runDoctorCommand } from "./doctor.js";
 
@@ -908,6 +912,15 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
           if (subConversationId === null) {
             subConversationId = await client.createConversation(account.orgId, activeModel, sig);
             runConversationIds.add(subConversationId);
+            trackWebConversation(account.orgId, subConversationId, "subagent");
+            sessionLog({
+              type: "conversation",
+              conversationId: subConversationId,
+              orgId: account.orgId,
+              model: activeModel,
+              ...(activeAccountName !== null ? { accountName: activeAccountName } : {}),
+              kind: "subagent",
+            });
           }
           const rec = recorder !== null ? recorder.begin() : null;
           return client
@@ -1144,9 +1157,21 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
     };
 
     // ---- conversation state ------------------------------------------------
+    /** Reusable conversation per saved account for the current thread generation. */
+    const conversations = new Map<string, ConversationEntry>();
+    /** Every conversation associated with this session, for deletion on the web. */
+    const webConversations = new Map<string, WebConversationRef>();
     let conversationId: string | null = null;
     /** uuid of the latest assistant message; the next prompt in this conversation replies to it. */
     let lastMessageUuid: string | null = null;
+    /** True from a /rewind until the next reply: the saved parent message wins over claude.ai's newest one. */
+    let rewound = false;
+    /** Characters sent and received in the current conversation; the basis of the context estimate. */
+    let contextChars = 0;
+    /** Local exchange sequence this active conversation has seen (native or catch-up). */
+    let conversationSyncedSeq = 0;
+    /** Monotonic sequence for local exchanges in this session. */
+    let threadSeq = 0;
     let lastUsage: WebUsage | null = null;
     let lastUsageWarning: string | null = null;
     let createdThisTurn = false;
@@ -1157,12 +1182,67 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
     let lastTurnError: unknown = null;
     /** Exchanges of the current conversation (for the /new carry-over summary). */
     let exchanges: ConversationExchange[] = [];
-    /** Summary of the previous conversation, prepended to the next /new message. */
+    /** Summary/catch-up waiting to be prepended to the next user message. */
     let carryOver: string | null = null;
+    /** Summary shared by every fresh chat in the current generation (after /compact or /new). */
+    let generationSeed: string | null = null;
     let currentReply = "";
     let currentUserText = "";
     /** claude.ai conversations created by this run (never conversations resumed from an earlier session). */
     const runConversationIds = new Set<string>();
+
+    const accountConversationKey = (accountName: string | null, orgId: string): string =>
+      accountName !== null ? "account:" + accountName : "org:" + orgId;
+    const webConversationKey = (orgId: string, id: string): string => orgId + "\u0000" + id;
+
+    const trackWebConversation = (orgId: string, id: string, kind: "main" | "subagent" = "main"): void => {
+      const key = webConversationKey(orgId, id);
+      const existing = webConversations.get(key);
+      if (existing === undefined) {
+        webConversations.set(key, {
+          orgId,
+          conversationId: id,
+          ...(activeAccountName !== null ? { accountName: activeAccountName } : {}),
+          kind,
+        });
+      } else if (existing.accountName === undefined && activeAccountName !== null) {
+        existing.accountName = activeAccountName;
+      }
+    };
+
+    const untrackWebConversation = (orgId: string, id: string): void => {
+      webConversations.delete(webConversationKey(orgId, id));
+    };
+
+    /** Save the active conversation's reusable state into the per-account map. */
+    const captureActiveEntry = (): void => {
+      if (conversationId === null) return;
+      const entry: ConversationEntry = {
+        orgId: account.orgId,
+        ...(activeAccountName !== null ? { accountName: activeAccountName } : {}),
+        conversationId,
+        lastMessageUuid,
+        syncedThroughSeq: conversationSyncedSeq,
+        contextChars,
+        ...(rewound ? { rewound: true } : {}),
+      };
+      conversations.set(accountConversationKey(activeAccountName, account.orgId), entry);
+      trackWebConversation(account.orgId, conversationId, "main");
+    };
+
+    const snapshotConversations = (): ConversationEntry[] =>
+      [...conversations.values()].map((entry) => ({ ...entry }));
+
+    const restoreConversations = (entries: readonly ConversationEntry[]): void => {
+      conversations.clear();
+      for (const entry of entries) {
+        conversations.set(accountConversationKey(entry.accountName ?? null, entry.orgId), { ...entry });
+        trackWebConversation(entry.orgId, entry.conversationId, "main");
+      }
+    };
+
+    const loadConversationEntry = (accountName: string | null, orgId: string): ConversationEntry | undefined =>
+      conversations.get(accountConversationKey(accountName, orgId));
 
     /**
      * Delete a claude.ai conversation created by this run once it is finished
@@ -1174,22 +1254,22 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       if (opts.deleteConversations !== true || id === null || !runConversationIds.delete(id)) return;
       try {
         await client.deleteConversation(account.orgId, id);
+        untrackWebConversation(account.orgId, id);
         ui.printInfo("Deleted the " + what + " claude.ai conversation.");
       } catch (err) {
-        if (err instanceof ClaudeWebError && err.status === 404) return;
+        if (err instanceof ClaudeWebError && err.status === 404) {
+          untrackWebConversation(account.orgId, id);
+          return;
+        }
         ui.printWarning("Could not delete the " + what + " claude.ai conversation: " + errorText(err));
       }
     };
 
-    /** True from a /rewind until the next reply: the saved parent message wins over claude.ai's newest one. */
-    let rewound = false;
-
-    /** Characters sent and received in the current conversation; the basis of the context estimate. */
-    let contextChars = 0;
-
     // ---- local session transcript (--continue, --resume, /sessions, /resume) ----
     const sessions = opts.session === false ? null : SessionStore.forHome(paths.home, workspaceRoot);
     let writer: SessionWriter | null = sessions !== null ? sessions.create(activeModel) : null;
+    /** Active local session title (explicit rename, else first user message); mirrors claude.ai chat names. */
+    let localTitle = "";
     const sessionLog = (event: SessionEvent): void => {
       writer?.append(event);
     };
@@ -1208,6 +1288,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       sessionLog({ type: "permissions", mode, ...grants, prefixes: [...grants.prefixes] });
     };
     const saveState = (): void => {
+      captureActiveEntry();
       sessionOnDisk = true;
       syncDraft();
       if (mode !== startMode || grants.allShell || grants.allWrites || grants.prefixes.length > 0) savePermissions();
@@ -1219,10 +1300,14 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         model: activeModel,
         pending: pendingExec,
         carryOver,
+        ...(generationSeed !== null ? { generationSeed } : {}),
         mode: toldMode,
         effort: toldEffort,
         project: toldProject,
         contextChars,
+        conversations: snapshotConversations(),
+        webConversations: [...webConversations.values()].map((ref) => ({ ...ref })),
+        threadSeq,
         ...(rewound ? { rewound: true } : {}),
       });
     };
@@ -1231,37 +1316,61 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       const leavingId = conversationId;
       checkpoints = [];
       const state = loaded.parsed.state;
+      localTitle = loaded.parsed.title;
       shellNotes = [];
-      exchanges = loaded.parsed.exchanges.slice(-20);
+      const rawExchanges = loaded.parsed.exchanges.slice(-20);
+      let maxSeq = 0;
+      exchanges = rawExchanges.map((e, i) => {
+        const seq = typeof e.seq === "number" && Number.isFinite(e.seq) && e.seq >= 0 ? e.seq : i + 1;
+        if (seq > maxSeq) maxSeq = seq;
+        return { user: e.user, assistant: e.assistant, seq };
+      });
+      threadSeq = Math.max(state?.threadSeq ?? 0, maxSeq);
       pendingExec = state !== null ? [...state.pending] : [];
       carryOver = state !== null ? state.carryOver : null;
+      generationSeed = state?.generationSeed ?? null;
       conversationId = null;
       lastMessageUuid = null;
-      if (leavingId !== null && leavingId !== (state !== null && state.orgId === account.orgId ? state.conversationId : null)) {
-        await deleteRunConversation(leavingId, "previous");
+      conversationSyncedSeq = 0;
+      rewound = false;
+      contextChars = 0;
+      const loadedEntries = state?.conversations ?? [];
+      const sameAsLeaving = loadedEntries.some((entry) => entry.orgId === account.orgId && entry.conversationId === leavingId);
+      if (leavingId !== null && !sameAsLeaving) await deleteRunConversation(leavingId, "previous");
+      conversations.clear();
+      webConversations.clear();
+      restoreConversations(loadedEntries);
+      for (const ref of state?.webConversations ?? []) {
+        webConversations.set(webConversationKey(ref.orgId, ref.conversationId), { ...ref });
       }
       store.clear();
+      const entry = loadConversationEntry(activeAccountName, account.orgId);
       let reattached = false;
+      let hadSavedConversation = false;
       let why = "";
-      if (state !== null && state.conversationId !== null) {
-        if (state.orgId !== account.orgId) {
-          why = "it belongs to a different claude.ai organization";
-        } else {
-          try {
-            const uuid = await client.latestAssistantMessageUuid(account.orgId, state.conversationId);
-            conversationId = state.conversationId;
-            rewound = state.rewound === true;
-            lastMessageUuid = rewound ? state.lastMessageUuid : (uuid ?? state.lastMessageUuid);
-            reattached = true;
-          } catch (err) {
-            why = errorText(err);
+      if (entry !== undefined) {
+        hadSavedConversation = true;
+        try {
+          const uuid = await client.latestAssistantMessageUuid(account.orgId, entry.conversationId);
+          conversationId = entry.conversationId;
+          rewound = entry.rewound === true;
+          lastMessageUuid = rewound ? entry.lastMessageUuid : (uuid ?? entry.lastMessageUuid);
+          conversationSyncedSeq = entry.syncedThroughSeq;
+          contextChars = entry.contextChars;
+          trackWebConversation(account.orgId, entry.conversationId, "main");
+          reattached = true;
+        } catch (err) {
+          why = errorText(err);
+          if (err instanceof ClaudeWebError && err.status === 404) {
+            conversations.delete(accountConversationKey(activeAccountName, account.orgId));
+            untrackWebConversation(account.orgId, entry.conversationId);
           }
         }
+      } else if (state !== null && state.conversationId !== null && state.conversations === undefined) {
+        hadSavedConversation = true;
+        why = "it was saved in an older session format without tracked conversations";
       }
       if (!reattached && carryOver === null) carryOver = buildCarryOverSummary(exchanges);
-      contextChars = reattached
-        ? (state?.contextChars ?? exchanges.reduce((n, e) => n + e.user.length + e.assistant.length, 0))
-        : 0;
       if (restoreModel && state !== null && state.model.length > 0 && account.models.some((m) => m.id === state.model)) {
         activeModel = state.model;
       }
@@ -1290,7 +1399,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         toldProject = state?.project ?? "";
       }
       if (bridge === null) ui.printInfo("Session resumed.", { force: true });
-      if (!reattached && state !== null && state.conversationId !== null && bridge === null) {
+      if (!reattached && hadSavedConversation && bridge === null) {
         ui.printWarning(
           "Could not reattach to the claude.ai conversation (" + why + "). Continuing in a new conversation with a summary of the earlier exchanges.",
         );
@@ -1395,6 +1504,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
           ? { attachments: preparedAttachments.included.map((item) => item.path) }
           : {}),
       });
+      if (localTitle === "") localTitle = sessionTitle(text);
       if (writer !== null) {
         sessionOnDisk = true;
         syncDraft();
@@ -1405,7 +1515,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         bridge.publishCatalog();
       }
       const firstMessage = conversationId === null;
-      const usedCarryOver = firstMessage && carryOver !== null;
+      const usedCarryOver = carryOver !== null;
       const notices: string[] = [];
       if (!firstMessage) {
         if (mode !== toldMode) notices.push(modeNotice(mode));
@@ -1422,11 +1532,20 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
 
         const attemptOnce = async (): Promise<CompletionResult> => {
           if (conversationId === null) {
-            const id = await client.createConversation(account.orgId, activeModel, signal);
+            const id = await client.createConversation(account.orgId, activeModel, signal, localTitle);
             conversationId = id;
+            conversationSyncedSeq = threadSeq;
             runConversationIds.add(id);
             createdThisTurn = true;
-            sessionLog({ type: "conversation", conversationId: id, orgId: account.orgId, model: activeModel });
+            trackWebConversation(account.orgId, id, "main");
+            sessionLog({
+              type: "conversation",
+              conversationId: id,
+              orgId: account.orgId,
+              model: activeModel,
+              ...(activeAccountName !== null ? { accountName: activeAccountName } : {}),
+              kind: "main",
+            });
           }
           const rec = recorder !== null ? recorder.begin() : null;
           return client.streamCompletion({
@@ -1539,8 +1658,10 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         const reply = currentReply.trim();
         if (reply.length > 0) {
           const asked = [text, ...steered].join("\n\n");
-          exchanges.push({ user: asked, assistant: reply });
-          sessionLog({ type: "exchange", user: asked, assistant: reply });
+          threadSeq += 1;
+          exchanges.push({ user: asked, assistant: reply, seq: threadSeq });
+          conversationSyncedSeq = threadSeq;
+          sessionLog({ type: "exchange", user: asked, assistant: reply, seq: threadSeq });
           if (exchanges.length > 20) exchanges = exchanges.slice(-20);
         }
         const warning = usageWarning(summary.usage);
@@ -1565,6 +1686,10 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
           const unused = conversationId;
           conversationId = null;
           lastMessageUuid = null;
+          if (unused !== null) {
+            const key = accountConversationKey(activeAccountName, account.orgId);
+            if (conversations.get(key)?.conversationId === unused) conversations.delete(key);
+          }
           await deleteRunConversation(unused, "unused");
         }
         if (usedCarryOver && anyCompletedThisTurn) carryOver = null;
@@ -1716,9 +1841,10 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
     };
 
     /**
-     * Move the session to another claude.ai account. The old chat lives under the
-     * old account and cannot be opened from the new one, so the recent exchanges
-     * are carried over as a transcript that seeds a fresh conversation.
+     * Move the session to another claude.ai account. Each account keeps its own
+     * tracked conversation, so switching back reuses that chat with a catch-up
+     * transcript of exchanges that happened on other accounts; an account used
+     * for the first time starts a fresh conversation seeded with a handoff.
      */
     const switchAccount = async (target: string, opts: { quiet?: boolean; quietSuccess?: boolean } = {}): Promise<boolean> => {
       const quiet = opts.quiet === true;
@@ -1760,8 +1886,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       if (nextLiveKey.length > 0 && nextLiveKey !== key) await clearAccountQuarantine(paths, nextLiveKey);
 
       await saveChain;
-      const handoff = buildAccountHandoff(exchanges);
-      await deleteRunConversation(conversationId, "replaced");
+      captureActiveEntry();
       client = next;
       account = nextAccount;
       activeCred = { cookie, source, sessionKey: key };
@@ -1771,14 +1896,34 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       persistRotation(next.cookieHeader);
       await rememberAccount();
       if (!account.models.some((m) => m.id === activeModel)) activeModel = pickDefaultModel(account.models) ?? DEFAULT_MODEL;
-      carryOver = handoff ?? carryOver;
       checkpoints = [];
-      conversationId = null;
-      lastMessageUuid = null;
-      contextChars = 0;
+      rewound = false;
+      const reused = loadConversationEntry(activeAccountName, account.orgId);
+      if (reused !== undefined) {
+        conversationId = reused.conversationId;
+        lastMessageUuid = reused.lastMessageUuid;
+        contextChars = reused.contextChars;
+        rewound = reused.rewound === true;
+        conversationSyncedSeq = reused.syncedThroughSeq;
+        const missed = exchanges.filter((e) => typeof e.seq === "number" && e.seq > conversationSyncedSeq);
+        const catchUp = buildAccountCatchUp(missed);
+        if (catchUp !== null) carryOver = catchUp;
+        trackWebConversation(account.orgId, conversationId, "main");
+      } else {
+        const handoff = buildAccountHandoff(exchanges);
+        if (handoff !== null && generationSeed !== null) {
+          carryOver = `${generationSeed}\n\n${handoff}`;
+        } else {
+          carryOver = handoff ?? carryOver ?? generationSeed;
+        }
+        conversationId = null;
+        lastMessageUuid = null;
+        contextChars = 0;
+        conversationSyncedSeq = threadSeq;
+      }
       lastUsage = null;
       lastUsageWarning = null;
-      // A new claude.ai conversation for the account change, but the same visible session.
+      // The account changed, but the local session stays one continuous thread.
       sessionLog({ type: "account" });
       saveState();
       ui.updateChrome({ model: activeModel, contextPercent: contextPercent(), account: [account.email, account.plan].filter(Boolean).join(" · ") });
@@ -1927,10 +2072,14 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       const before = contextPercent();
       const previousConversation = conversationId;
       carryOver = summary;
+      generationSeed = summary;
       exchanges = [];
       conversationId = null;
       lastMessageUuid = null;
+      rewound = false;
       contextChars = 0;
+      conversationSyncedSeq = threadSeq;
+      conversations.clear();
       sessionLog({ type: "compact", summaryChars: summary.length });
       saveState();
       ui.printInfo(
@@ -1955,6 +2104,8 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       text: string;
       conversationId: string | null;
       lastMessageUuid: string | null;
+      conversationSyncedSeq: number;
+      conversations: ConversationEntry[];
       exchanges: ConversationExchange[];
       pendingExec: ExecOutcome[];
       carryOver: string | null;
@@ -1993,8 +2144,10 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       }
       const dropped = Math.max(0, exchanges.length - target.exchanges.length);
       const abandoned = target.conversationId === null ? conversationId : null;
+      restoreConversations(target.conversations);
       conversationId = target.conversationId;
       lastMessageUuid = target.lastMessageUuid;
+      conversationSyncedSeq = target.conversationSyncedSeq;
       exchanges = [...target.exchanges];
       pendingExec = [...target.pendingExec];
       carryOver = target.carryOver;
@@ -2003,6 +2156,19 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       shellNotes = [];
       checkpoints = checkpoints.slice(0, checkpoints.indexOf(target));
       rewound = true;
+      if (conversationId !== null) {
+        const entry = loadConversationEntry(activeAccountName, account.orgId);
+        if (entry !== undefined && entry.conversationId === conversationId) {
+          entry.lastMessageUuid = lastMessageUuid;
+          entry.rewound = true;
+          entry.contextChars = contextChars;
+          entry.syncedThroughSeq = conversationSyncedSeq;
+        } else {
+          captureActiveEntry();
+          const fresh = loadConversationEntry(activeAccountName, account.orgId);
+          if (fresh !== undefined) fresh.rewound = true;
+        }
+      }
       sessionLog({ type: "rewind", dropped });
       saveState();
       ui.updateChrome({ contextPercent: contextPercent() });
@@ -2050,10 +2216,13 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       try {
         await autoCompactIfNeeded();
         if (interactive) {
+          captureActiveEntry();
           checkpoints.push({
             text,
             conversationId,
             lastMessageUuid,
+            conversationSyncedSeq,
+            conversations: snapshotConversations(),
             exchanges: [...exchanges],
             pendingExec: [...pendingExec],
             carryOver,
@@ -2544,6 +2713,98 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       }
     };
 
+    /** Best-effort sync of a claude.ai chat's name with an explicit local session rename. */
+    const syncConversationTitle = async (orgId: string, id: string, title: string): Promise<void> => {
+      if (title.length === 0) return;
+      const reqClient = client;
+      try {
+        await reqClient.renameConversation(orgId, id, title, AbortSignal.timeout(10_000));
+      } catch (err) {
+        // A conversation deleted on the web is already out of sync; don't fail the local rename.
+        if (err instanceof ClaudeWebError && err.status === 404) return;
+        ui.printWarning("Could not rename the claude.ai conversation: " + errorText(err));
+      }
+    };
+
+    /**
+     * Delete every tracked claude.ai conversation for a deleted session, using
+     * the live client for the active account and each other saved account's key
+     * for its own chats. Best effort: one failure never stops the rest.
+     */
+    const deleteTrackedConversations = async (
+      refs: readonly WebConversationRef[],
+    ): Promise<{ deleted: number; failed: number; errors: string[] }> => {
+      let deleted = 0;
+      const errors: string[] = [];
+      const cfg = await loadConfig(paths).catch(() => null);
+      const tempClients = new Map<string, ClaudeWebClient>();
+      const tempClientFor = async (name: string, key: string): Promise<ClaudeWebClient> => {
+        const existing = tempClients.get(name);
+        if (existing !== undefined) return existing;
+        let liveKey = key;
+        const temp = new ClaudeWebClient({
+          cookie: "sessionKey=" + key,
+          ...(baseUrl ? { baseUrl } : {}),
+          ...installIdentity,
+          onCookieChange: (header) => {
+            const nextKey = sessionKeyOf(header);
+            if (nextKey.length === 0 || nextKey === liveKey) return;
+            const expected = liveKey;
+            liveKey = nextKey;
+            saveChain = saveChain
+              .then(async () => {
+                try {
+                  await saveAccountIfCurrent(paths, name, header, expected);
+                } catch {
+                  /* best effort */
+                }
+              })
+              .catch(() => {});
+          },
+        });
+        try {
+          await temp.warmUp();
+        } catch {
+          /* best effort */
+        }
+        tempClients.set(name, temp);
+        return temp;
+      };
+
+      for (const ref of refs) {
+        const savedName = ref.accountName;
+        const isActive =
+          ref.orgId === account.orgId && (savedName === undefined || savedName === activeAccountName);
+        let reqClient: ClaudeWebClient | null = null;
+        if (isActive) {
+          reqClient = client;
+        } else if (savedName !== undefined) {
+          const savedKey = cfg?.accounts?.[savedName];
+          if (typeof savedKey === "string" && savedKey.trim().length > 0) {
+            reqClient = await tempClientFor(savedName, savedKey.trim());
+          }
+        }
+        if (reqClient === null) {
+          errors.push(
+            "could not find the saved account for " +
+              (savedName !== undefined ? '"' + savedName + '"' : "an unsaved credential"),
+          );
+          continue;
+        }
+        try {
+          await reqClient.deleteConversation(ref.orgId, ref.conversationId, AbortSignal.timeout(10_000));
+          deleted++;
+        } catch (err) {
+          if (err instanceof ClaudeWebError && err.status === 404) {
+            deleted++;
+            continue;
+          }
+          errors.push(errorText(err));
+        }
+      }
+      return { deleted, failed: errors.length, errors };
+    };
+
     /** What the desktop app lists and queries; `changes` and `setMode` also work while a task runs. */
     const bridgeHost: BridgeHost = {
       catalog: async () => ({
@@ -2598,10 +2859,26 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       },
       changes: () => readWorkspaceChanges(workspaceRoot),
       renameSession: async (params) => {
+        const id = String(params.id);
         const title = String(params.title ?? "").trim();
         if (sessions === null || title === "") throw new Error("A session name cannot be empty.");
         await writer?.flush();
-        if (!(await sessions.rename(String(params.id), title))) throw new Error("That session no longer exists.");
+        if (!(await sessions.rename(id, title))) throw new Error("That session no longer exists.");
+        const displayTitle = sessionTitle(title);
+        const current = id === writer?.id;
+        let remote: { orgId: string; conversationId: string } | null = null;
+        if (current) {
+          localTitle = displayTitle;
+          if (conversationId !== null) remote = { orgId: account.orgId, conversationId };
+        } else {
+          // A saved session opened earlier: its claude.ai chat is reachable when it belongs to this account.
+          const loaded = await sessions.load(id);
+          const state = loaded?.parsed.state;
+          if (state !== null && state !== undefined && state.conversationId !== null && state.orgId === account.orgId) {
+            remote = { orgId: state.orgId, conversationId: state.conversationId };
+          }
+        }
+        if (remote !== null) await syncConversationTitle(remote.orgId, remote.conversationId, displayTitle);
         return { sessions: await sessions.list(60, true), sessionId: writer?.id ?? null };
       },
       deleteSession: async (params) => {
@@ -2610,11 +2887,31 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         const current = id === writer?.id;
         if (current && controller !== null) throw new Error("Stop the running task before deleting its session.");
         await writer?.flush();
+        const loaded = await sessions.load(id);
+        if (loaded === null) throw new Error("That session no longer exists.");
+        const refs = new Map<string, WebConversationRef>();
+        const addRef = (ref: WebConversationRef): void => {
+          const key = webConversationKey(ref.orgId, ref.conversationId);
+          if (!refs.has(key)) refs.set(key, { ...ref });
+        };
+        for (const ref of loaded.parsed.state?.webConversations ?? []) addRef(ref);
+        if (current) {
+          // State is saved after each turn; merge in-memory refs in case the session is still fresh.
+          for (const ref of webConversations.values()) addRef(ref);
+          if (conversationId !== null) {
+            addRef({
+              orgId: account.orgId,
+              conversationId,
+              ...(activeAccountName !== null ? { accountName: activeAccountName } : {}),
+              kind: "main",
+            });
+          }
+        }
         if (!(await sessions.remove(id))) throw new Error("That session no longer exists.");
         if (current) {
           // Start clean, so nothing from the deleted session is written back or carried over.
-          const previous = conversationId;
           writer = sessions.create(activeModel);
+          localTitle = "";
           sessionOnDisk = false;
           syncDraft();
           checkpoints = [];
@@ -2622,14 +2919,36 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
           exchanges = [];
           pendingExec = [];
           carryOver = null;
+          generationSeed = null;
           conversationId = null;
           lastMessageUuid = null;
+          conversationSyncedSeq = 0;
+          rewound = false;
           contextChars = 0;
+          threadSeq = 0;
+          conversations.clear();
+          webConversations.clear();
           store.clear();
           bridge?.ui.clear();
-          await deleteRunConversation(previous, "replaced");
         }
-        return { sessions: await sessions.list(60, true), sessionId: writer?.id ?? null };
+        for (const ref of refs.values()) runConversationIds.delete(ref.conversationId);
+        const remote = await deleteTrackedConversations([...refs.values()]);
+        if (remote.failed > 0) {
+          ui.printWarning(
+            "Deleted the local session, but could not delete " +
+              remote.failed +
+              " claude.ai conversation" +
+              (remote.failed === 1 ? "" : "s") +
+              ": " +
+              (remote.errors[0] ?? "unknown error"),
+          );
+        }
+        return {
+          sessions: await sessions.list(60, true),
+          sessionId: writer?.id ?? null,
+          deletedConversations: remote.deleted,
+          failedConversations: remote.failed,
+        };
       },
       // Tagged with the account, so a late answer is never shown under another one.
       usage: async () => {
@@ -2900,10 +3219,14 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
                 shellNotes = [];
                 const summary = buildCarryOverSummary(exchanges);
                 carryOver = summary;
+                generationSeed = summary;
                 exchanges = [];
                 pendingExec = [];
                 conversationId = null;
                 lastMessageUuid = null;
+                rewound = false;
+                conversationSyncedSeq = threadSeq;
+                conversations.clear();
                 store.clear();
                 contextChars = 0;
                 sessionLog({ type: "new" });

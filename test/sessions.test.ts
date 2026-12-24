@@ -92,6 +92,58 @@ describe("parseSession", () => {
     assert.equal(p.updatedAt, "t0");
   });
 
+  it("restores per-account conversation maps, the web ledger and thread sequence", () => {
+    const p = parseSession(
+      row({ type: "session", id: "s", workspace: "/w", createdAt: "t0" }) +
+        row({ type: "exchange", user: "a", assistant: "A", seq: 4 }) +
+        row({
+          type: "state",
+          conversationId: "c1",
+          lastMessageUuid: "m1",
+          orgId: "o1",
+          model: "m",
+          pending: [],
+          carryOver: null,
+          threadSeq: 4,
+          conversations: [
+            {
+              orgId: "o1",
+              accountName: "first",
+              conversationId: "c1",
+              lastMessageUuid: "m1",
+              syncedThroughSeq: 4,
+              contextChars: 12,
+              rewound: true,
+            },
+            { orgId: "o2", conversationId: "", lastMessageUuid: "bad", syncedThroughSeq: -1 },
+            "bad",
+          ],
+          webConversations: [
+            { orgId: "o1", accountName: "first", conversationId: "c1", kind: "main" },
+            { orgId: "o2", accountName: "second", conversationId: "sub-1", kind: "subagent" },
+            { orgId: "o2", conversationId: "" },
+          ],
+        }),
+    );
+    assert.deepEqual(p.exchanges, [{ user: "a", assistant: "A", seq: 4 }]);
+    assert.equal(p.state?.threadSeq, 4);
+    assert.deepEqual(p.state?.conversations, [
+      {
+        orgId: "o1",
+        accountName: "first",
+        conversationId: "c1",
+        lastMessageUuid: "m1",
+        syncedThroughSeq: 4,
+        contextChars: 12,
+        rewound: true,
+      },
+    ]);
+    assert.deepEqual(p.state?.webConversations, [
+      { orgId: "o1", accountName: "first", conversationId: "c1", kind: "main" },
+      { orgId: "o2", accountName: "second", conversationId: "sub-1", kind: "subagent" },
+    ]);
+  });
+
   it("returns an empty session for empty or unrelated text", () => {
     const p = parseSession("\n\n[1,2]\n42\n");
     assert.equal(p.header, null);

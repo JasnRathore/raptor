@@ -31,10 +31,10 @@ export function SessionRow({ session, active, live, running, account, showAccoun
 
   if (mode === "delete") {
     return (
-      <div role="group" aria-label={"Delete " + title + "?"} className="bg-accent flex items-center gap-1 rounded-md py-1 pr-1 pl-10"
+      <div role="group" aria-label={"Delete " + title + " and its claude.ai chats?"} className="bg-accent flex items-center gap-1 rounded-md py-1 pr-1 pl-10"
         onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); setMode(""); } }}
         onBlur={(e) => { if (!e.currentTarget.contains(e.relatedTarget)) setMode(""); }}>
-        <span className="min-w-0 flex-1 truncate" title={title}>Delete?</span>
+        <span className="min-w-0 flex-1 truncate" title={title}>Delete session and chats?</span>
         <button autoFocus className="hover:bg-background rounded px-2 py-0.5 text-xs" onClick={() => setMode("")}>Keep</button>
         <button className="bg-destructive rounded px-2 py-0.5 text-xs text-white" onClick={() => { setMode(""); remove(); }}>Delete</button>
       </div>

@@ -16,16 +16,29 @@ interface BridgeOptions {
   sessionKeys?: string[];
   sessionKey?: string | null;
   accounts?: Record<string, string>;
+  activeAccount?: string;
   args?: string[];
   setup?: (home: string, cwd: string) => Promise<void>;
 }
+
+const convIdFromUrl = (url: string): string | null => {
+  const m = /\/chat_conversations\/([^/]+)(?:\/completion)?$/.exec(url);
+  return m !== null && m[1] !== undefined ? decodeURIComponent(m[1]) : null;
+};
 
 async function startBridge(script: FakeTurn[], opts: BridgeOptions = {}) {
   const fake = await startFakeClaude(script, opts.sessionKeys ? { sessionKeys: opts.sessionKeys } : {});
   const home = await fsp.mkdtemp(path.join(os.tmpdir(), "bridge-home-"));
   const cwd = await fsp.mkdtemp(path.join(os.tmpdir(), "bridge-work-"));
   if (opts.accounts !== undefined) {
-    await fsp.writeFile(path.join(home, "config.json"), JSON.stringify({ accounts: opts.accounts }), "utf8");
+    await fsp.writeFile(
+      path.join(home, "config.json"),
+      JSON.stringify({
+        accounts: opts.accounts,
+        ...(opts.activeAccount !== undefined ? { activeAccount: opts.activeAccount } : {}),
+      }),
+      "utf8",
+    );
   }
   await opts.setup?.(home, cwd);
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(ANTHROPIC_|CLAUDE|CODEMODE_|RAPTOR_)/i.test(k)));
@@ -128,6 +141,455 @@ describe("desktop bridge", () => {
       assert.equal(catalog.account, "");
       assert.deepEqual(catalog.accounts, []);
       assert.ok(catalog.models.length > 0);
+    } finally {
+      await bridge.stop();
+    }
+  });
+
+  it("names claude.ai chats after the local session and renames them with the session", async () => {
+    const bridge = await startBridge([{ text: "First answer." }, { text: "Second answer." }]);
+    try {
+      await bridge.next("idle");
+      await bridge.next("catalog");
+      bridge.send({ type: "submit", text: "Fix the parser" });
+      assert.equal((await bridge.next("delta")).text, "First answer.");
+      await bridge.next("idle");
+
+      const creates = bridge.fake.requests.filter((r) => r.method === "POST" && r.url.endsWith("/chat_conversations"));
+      assert.equal(creates.length, 1);
+      assert.equal(creates[0]!.body.name, "Fix the parser");
+      const convId = String(creates[0]!.body.uuid);
+      const catalog = [...bridge.events].reverse().find((event) => event.type === "catalog" && typeof event.sessionId === "string");
+      const sessionId = String(catalog!.sessionId);
+
+      bridge.send({ type: "request", id: 21, method: "renameSession", params: { id: sessionId, title: "Better name" } });
+      const renamed = await bridge.next("response");
+      assert.equal(renamed.id, 21);
+      assert.equal(renamed.result.sessions[0].title, "Better name");
+      assert.equal(renamed.result.sessionId, sessionId);
+      const puts = bridge.fake.requests.filter((r) => r.method === "PUT");
+      assert.equal(puts.length, 1);
+      assert.equal(puts[0]!.url, `/api/organizations/org-free-1/chat_conversations/${convId}`);
+      assert.equal(puts[0]!.headers.referer, `${bridge.fake.url}/chat/${convId}`);
+      assert.deepEqual(puts[0]!.body, { name: "Better name" });
+
+      bridge.send({ type: "submit", text: "/new", silent: true });
+      await bridge.next("idle");
+      bridge.send({ type: "submit", text: "next task" });
+      assert.equal((await bridge.next("delta")).text, "Second answer.");
+      await bridge.next("idle");
+      const after = bridge.fake.requests.filter((r) => r.method === "POST" && r.url.endsWith("/chat_conversations"));
+      assert.equal(after.length, 2);
+      assert.equal(after[1]!.body.name, "Better name", "a /new conversation keeps the local session title");
+    } finally {
+      await bridge.stop();
+    }
+  });
+
+  it("reuses each account's existing chat with catch-up instead of creating one per switch", async () => {
+    const bridge = await startBridge(
+      [{ text: "A one." }, { text: "B one." }, { text: "A two." }, { text: "B two." }],
+      {
+        sessionKey: null,
+        accounts: { first: "sk-ant-sid01-test", second: "sk-ant-sid01-second" },
+        activeAccount: "first",
+        sessionKeys: ["sk-ant-sid01-test", "sk-ant-sid01-second"],
+      },
+    );
+    try {
+      await bridge.next("idle");
+      await bridge.next("catalog");
+      bridge.send({ type: "submit", text: "first on A" });
+      assert.equal((await bridge.next("delta")).text, "A one.");
+      await bridge.next("idle");
+
+      bridge.send({ type: "submit", text: "/account use second", silent: true });
+      await bridge.next("idle");
+      bridge.send({ type: "submit", text: "second on B" });
+      assert.equal((await bridge.next("delta")).text, "B one.");
+      await bridge.next("idle");
+
+      bridge.send({ type: "submit", text: "/account use first", silent: true });
+      await bridge.next("idle");
+      bridge.send({ type: "submit", text: "third on A" });
+      assert.equal((await bridge.next("delta")).text, "A two.");
+      await bridge.next("idle");
+
+      bridge.send({ type: "submit", text: "/account use second", silent: true });
+      await bridge.next("idle");
+      bridge.send({ type: "submit", text: "fourth on B" });
+      assert.equal((await bridge.next("delta")).text, "B two.");
+      await bridge.next("idle");
+
+      const creates = bridge.fake.requests.filter((r) => r.method === "POST" && r.url.endsWith("/chat_conversations"));
+      assert.equal(creates.length, 2, "one chat per account, not one per switch");
+      const convA = String(creates[0]!.body.uuid);
+      const convB = String(creates[1]!.body.uuid);
+      assert.notEqual(convA, convB);
+      assert.equal(creates[0]!.body.name, "first on A");
+      assert.equal(creates[1]!.body.name, "first on A", "new chats still use the local session title");
+
+      const completions = bridge.fake.completions();
+      assert.equal(completions.length, 4);
+      assert.equal(convIdFromUrl(completions[2]!.url), convA, "returning to A continues A's chat");
+      assert.equal(convIdFromUrl(completions[3]!.url), convB, "returning to B continues B's chat");
+      assert.equal(completions[2]!.body.parent_message_uuid, "msg-uuid-1", "A's branch continues from A's last reply");
+      assert.equal(completions[3]!.body.parent_message_uuid, "msg-uuid-2", "B's branch continues from B's last reply");
+
+      const thirdPrompt = String(completions[2]!.body.prompt);
+      assert.match(thirdPrompt, /<conversation_catch_up>/);
+      assert.match(thirdPrompt, /second on B/);
+      assert.match(thirdPrompt, /B one\./);
+      assert.ok(!thirdPrompt.includes("first on A"), "turns A already had are not repeated");
+      assert.match(thirdPrompt, /third on A/);
+
+      const fourthPrompt = String(completions[3]!.body.prompt);
+      assert.match(fourthPrompt, /<conversation_catch_up>/);
+      assert.match(fourthPrompt, /third on A/);
+      assert.match(fourthPrompt, /A two\./);
+      assert.ok(!fourthPrompt.includes("B one."), "turns B already had are not repeated");
+    } finally {
+      await bridge.stop();
+    }
+  });
+
+  it("compaction clears reusable chats on every account but keeps the ledger for deletion", async () => {
+    const bridge = await startBridge(
+      [{ text: "A one." }, { text: "B one." }, { text: "SUMMARY: carry on." }, { text: "A after." }, { text: "B after." }],
+      {
+        sessionKey: null,
+        accounts: { first: "sk-ant-sid01-test", second: "sk-ant-sid01-second" },
+        activeAccount: "first",
+        sessionKeys: ["sk-ant-sid01-test", "sk-ant-sid01-second"],
+      },
+    );
+    try {
+      await bridge.next("idle");
+      await bridge.next("catalog");
+      bridge.send({ type: "submit", text: "first on A" });
+      assert.equal((await bridge.next("delta")).text, "A one.");
+      await bridge.next("idle");
+      bridge.send({ type: "submit", text: "/account use second", silent: true });
+      await bridge.next("idle");
+      bridge.send({ type: "submit", text: "first on B" });
+      assert.equal((await bridge.next("delta")).text, "B one.");
+      await bridge.next("idle");
+      bridge.send({ type: "submit", text: "/account use first", silent: true });
+      await bridge.next("idle");
+
+      bridge.send({ type: "submit", text: "/compact", silent: true });
+      await bridge.next("idle");
+      bridge.send({ type: "submit", text: "after compact A" });
+      assert.equal((await bridge.next("delta")).text, "A after.");
+      await bridge.next("idle");
+      bridge.send({ type: "submit", text: "/account use second", silent: true });
+      await bridge.next("idle");
+      bridge.send({ type: "submit", text: "after compact B" });
+      assert.equal((await bridge.next("delta")).text, "B after.");
+      await bridge.next("idle");
+
+      const creates = bridge.fake.requests.filter((r) => r.method === "POST" && r.url.endsWith("/chat_conversations"));
+      assert.equal(creates.length, 4, "each account starts a fresh chat after compaction");
+      const ids = creates.map((r) => String(r.body.uuid));
+      assert.notEqual(ids[2], ids[0]);
+      assert.notEqual(ids[3], ids[1]);
+      const completions = bridge.fake.completions();
+      assert.match(String(completions[3]!.body.prompt), /SUMMARY: carry on\./);
+      assert.match(String(completions[4]!.body.prompt), /SUMMARY: carry on\./);
+
+      // The compacted chats stay in the session ledger so deleting the session removes them.
+      const sessionId = String(
+        [...bridge.events].reverse().find((event) => event.type === "catalog" && typeof event.sessionId === "string")!.sessionId,
+      );
+      bridge.send({ type: "request", id: 31, method: "deleteSession", params: { id: sessionId } });
+      const deleted = await bridge.next("response");
+      assert.equal(deleted.id, 31);
+      assert.equal(deleted.result.deletedConversations, 4);
+      const deleteIds = bridge.fake.requests.filter((r) => r.method === "DELETE").map((r) => convIdFromUrl(r.url));
+      assert.deepEqual(new Set(deleteIds), new Set(ids));
+    } finally {
+      await bridge.stop();
+    }
+  });
+
+  it("rewinds a conversation in place, preserves the branch across switches, and keeps other accounts' chats", async () => {
+    const bridge = await startBridge(
+      [{ text: "First." }, { text: "Second." }, { text: "B one." }, { text: "Third." }, { text: "B two." }],
+      {
+        sessionKey: null,
+        accounts: { first: "sk-ant-sid01-test", second: "sk-ant-sid01-second" },
+        activeAccount: "first",
+        sessionKeys: ["sk-ant-sid01-test", "sk-ant-sid01-second"],
+      },
+    );
+    try {
+      await bridge.next("idle");
+      await bridge.next("catalog");
+      bridge.send({ type: "submit", text: "one" });
+      assert.equal((await bridge.next("delta")).text, "First.");
+      await bridge.next("idle");
+      bridge.send({ type: "submit", text: "two" });
+      assert.equal((await bridge.next("delta")).text, "Second.");
+      await bridge.next("idle");
+
+      // Rewind to just before "two", then switch away and back before sending.
+      bridge.send({ type: "submit", text: "/rewind 1", silent: true });
+      await bridge.next("idle");
+      bridge.send({ type: "submit", text: "/account use second", silent: true });
+      await bridge.next("idle");
+      bridge.send({ type: "submit", text: "B first" });
+      assert.equal((await bridge.next("delta")).text, "B one.");
+      await bridge.next("idle");
+      bridge.send({ type: "submit", text: "/account use first", silent: true });
+      await bridge.next("idle");
+      bridge.send({ type: "submit", text: "two again" });
+      assert.equal((await bridge.next("delta")).text, "Third.");
+      await bridge.next("idle");
+
+      const creates = bridge.fake.requests.filter((r) => r.method === "POST" && r.url.endsWith("/chat_conversations"));
+      assert.equal(creates.length, 2);
+      const completions = bridge.fake.completions();
+      assert.equal(completions.length, 4);
+      assert.equal(convIdFromUrl(completions[3]!.url), convIdFromUrl(completions[0]!.url));
+      assert.equal(completions[3]!.body.parent_message_uuid, "msg-uuid-1", "rewound branch parents on the earlier reply");
+      const prompt = String(completions[3]!.body.prompt);
+      assert.match(prompt, /<conversation_catch_up>/);
+      assert.match(prompt, /B first/);
+      assert.ok(!prompt.includes("Second."), "the dropped exchange is not resent");
+
+      // Back on B still reuses B's chat.
+      bridge.send({ type: "submit", text: "/account use second", silent: true });
+      await bridge.next("idle");
+      bridge.send({ type: "submit", text: "B second" });
+      assert.equal((await bridge.next("delta")).text, "B two.");
+      await bridge.next("idle");
+      assert.equal(
+        bridge.fake.requests.filter((r) => r.method === "POST" && r.url.endsWith("/chat_conversations")).length,
+        2,
+      );
+      const after = bridge.fake.completions();
+      assert.equal(after.length, 5);
+      assert.equal(convIdFromUrl(after[4]!.url), convIdFromUrl(after[2]!.url));
+      assert.equal(after[4]!.body.parent_message_uuid, "msg-uuid-3", "B continues its own branch");
+    } finally {
+      await bridge.stop();
+    }
+  });
+
+  it("rewinding to before a new account's first chat removes that chat from reuse but keeps other accounts", async () => {
+    const bridge = await startBridge(
+      [{ text: "A one." }, { text: "B first." }, { text: "B second." }, { text: "A again." }],
+      {
+        sessionKey: null,
+        accounts: { first: "sk-ant-sid01-test", second: "sk-ant-sid01-second" },
+        activeAccount: "first",
+        sessionKeys: ["sk-ant-sid01-test", "sk-ant-sid01-second"],
+      },
+    );
+    try {
+      await bridge.next("idle");
+      await bridge.next("catalog");
+      bridge.send({ type: "submit", text: "first on A" });
+      assert.equal((await bridge.next("delta")).text, "A one.");
+      await bridge.next("idle");
+      bridge.send({ type: "submit", text: "/account use second", silent: true });
+      await bridge.next("idle");
+      bridge.send({ type: "submit", text: "first on B" });
+      assert.equal((await bridge.next("delta")).text, "B first.");
+      await bridge.next("idle");
+      bridge.send({ type: "submit", text: "/rewind 1", silent: true });
+      await bridge.next("idle");
+      bridge.send({ type: "submit", text: "second on B" });
+      assert.equal((await bridge.next("delta")).text, "B second.");
+      await bridge.next("idle");
+      bridge.send({ type: "submit", text: "/account use first", silent: true });
+      await bridge.next("idle");
+      bridge.send({ type: "submit", text: "third on A" });
+      assert.equal((await bridge.next("delta")).text, "A again.");
+      await bridge.next("idle");
+
+      const creates = bridge.fake.requests.filter((r) => r.method === "POST" && r.url.endsWith("/chat_conversations"));
+      assert.equal(creates.length, 3, "B starts a fresh chat after the rewind, A still reuses its own");
+      const ids = creates.map((r) => String(r.body.uuid));
+      const completions = bridge.fake.completions();
+      assert.equal(convIdFromUrl(completions[2]!.url), ids[2], "post-rewind B message used a new chat");
+      assert.notEqual(ids[2], ids[1]);
+      assert.equal(convIdFromUrl(completions[3]!.url), ids[0], "A's original chat survived the rewind on B");
+    } finally {
+      await bridge.stop();
+    }
+  });
+
+  it("deletes sub-agent chats along with the session", async () => {
+    const parentCode = 'const r = await tools.agent.run({ prompt: "Sub task" }); text(r.text);';
+    const bridge = await startBridge([{ text: `${F}exec\n${parentCode}\n${F}\n` }, { text: "Sub report." }, { text: "Parent done." }]);
+    try {
+      await bridge.next("idle");
+      await bridge.next("catalog");
+      bridge.send({ type: "submit", text: "delegate" });
+      await bridge.next("exec_result");
+      assert.equal((await bridge.next("delta")).text, "Parent done.");
+      await bridge.next("idle");
+      const creates = bridge.fake.requests.filter((r) => r.method === "POST" && r.url.endsWith("/chat_conversations"));
+      assert.equal(creates.length, 2);
+      const sessionId = String(
+        [...bridge.events].reverse().find((event) => event.type === "catalog" && typeof event.sessionId === "string")!.sessionId,
+      );
+      bridge.send({ type: "request", id: 42, method: "deleteSession", params: { id: sessionId } });
+      const response = await bridge.next("response");
+      assert.equal(response.id, 42);
+      assert.equal(response.result.deletedConversations, 2);
+      assert.deepEqual(
+        new Set(bridge.fake.requests.filter((r) => r.method === "DELETE").map((r) => convIdFromUrl(r.url))),
+        new Set(creates.map((r) => String(r.body.uuid))),
+      );
+    } finally {
+      await bridge.stop();
+    }
+  });
+
+  it("deletes another saved session's chats without touching the active session", async () => {
+    const bridge = await startBridge([{ text: "Current." }], {
+      sessionKey: null,
+      accounts: { first: "sk-ant-sid01-test" },
+      activeAccount: "first",
+    });
+    try {
+      await bridge.next("idle");
+      await bridge.next("catalog");
+      bridge.send({ type: "submit", text: "current work" });
+      assert.equal((await bridge.next("delta")).text, "Current.");
+      await bridge.next("idle");
+      const currentCreates = bridge.fake.requests.filter((r) => r.method === "POST" && r.url.endsWith("/chat_conversations"));
+      assert.equal(currentCreates.length, 1);
+      const currentConv = String(currentCreates[0]!.body.uuid);
+
+      const oldId = "20260101-000000-abcd";
+      const oldConv = "11111111-1111-4111-8111-111111111111";
+      const file = path.join(bridge.home, "sessions", oldId + ".jsonl");
+      const lines = [
+        { type: "session", v: 1, id: oldId, workspace: bridge.cwd, createdAt: "2026-01-01T00:00:00.000Z", model: "claude-sonnet-5-5" },
+        { type: "user", text: "old task", at: "2026-01-01T00:00:01.000Z" },
+        {
+          type: "state",
+          conversationId: null,
+          lastMessageUuid: null,
+          orgId: "org-free-1",
+          model: "claude-sonnet-5-5",
+          pending: [],
+          carryOver: null,
+          conversations: [],
+          webConversations: [{ orgId: "org-free-1", accountName: "first", conversationId: oldConv, kind: "main" }],
+          threadSeq: 0,
+        },
+      ];
+      await fsp.writeFile(file, lines.map((line) => JSON.stringify(line)).join("\n") + "\n", "utf8");
+      bridge.send({ type: "request", id: 43, method: "deleteSession", params: { id: oldId } });
+      const response = await bridge.next("response");
+      assert.equal(response.id, 43);
+      assert.equal(response.result.deletedConversations, 1);
+      const deletes = bridge.fake.requests.filter((r) => r.method === "DELETE");
+      assert.equal(deletes.length, 1);
+      assert.equal(convIdFromUrl(deletes[0]!.url), oldConv);
+      assert.ok(!deletes.some((r) => convIdFromUrl(r.url) === currentConv), "active session's chat is untouched");
+      assert.ok(response.result.sessions.some((s: { id: string }) => s.id !== oldId));
+    } finally {
+      await bridge.stop();
+    }
+  });
+
+  it("reports chats on a removed account as failed but still deletes the local session", async () => {
+    const bridge = await startBridge([{ text: "A one." }, { text: "B one." }], {
+      sessionKey: null,
+      accounts: { first: "sk-ant-sid01-test", second: "sk-ant-sid01-second" },
+      activeAccount: "first",
+      sessionKeys: ["sk-ant-sid01-test", "sk-ant-sid01-second"],
+    });
+    try {
+      await bridge.next("idle");
+      await bridge.next("catalog");
+      bridge.send({ type: "submit", text: "first on A" });
+      assert.equal((await bridge.next("delta")).text, "A one.");
+      await bridge.next("idle");
+      bridge.send({ type: "submit", text: "/account use second", silent: true });
+      await bridge.next("idle");
+      bridge.send({ type: "submit", text: "first on B" });
+      assert.equal((await bridge.next("delta")).text, "B one.");
+      await bridge.next("idle");
+      bridge.send({ type: "submit", text: "/account use first", silent: true });
+      await bridge.next("idle");
+      bridge.send({ type: "submit", text: "/account remove second", silent: true });
+      await bridge.next("idle");
+      const creates = bridge.fake.requests.filter((r) => r.method === "POST" && r.url.endsWith("/chat_conversations"));
+      const ids = creates.map((r) => String(r.body.uuid));
+      const sessionId = String(
+        [...bridge.events].reverse().find((event) => event.type === "catalog" && typeof event.sessionId === "string")!.sessionId,
+      );
+      bridge.send({ type: "request", id: 44, method: "deleteSession", params: { id: sessionId } });
+      const response = await bridge.next("response");
+      assert.equal(response.id, 44);
+      assert.equal(response.result.deletedConversations, 1);
+      assert.equal(response.result.failedConversations, 1);
+      const deletes = bridge.fake.requests.filter((r) => r.method === "DELETE");
+      assert.equal(deletes.length, 1);
+      assert.equal(convIdFromUrl(deletes[0]!.url), ids[0], "only the active account's chat is deleted");
+      assert.ok(
+        bridge.events.some((event) => event.type === "note" && /could not delete 1 claude\.ai conversation/i.test(String(event.text))),
+      );
+      await assert.rejects(fsp.access(path.join(bridge.home, "sessions", sessionId + ".jsonl")));
+    } finally {
+      await bridge.stop();
+    }
+  });
+
+  it("deletes a session's chats across accounts and generations when the session is deleted", async () => {
+    const bridge = await startBridge(
+      [{ text: "A one." }, { text: "B one." }, { text: "A two." }],
+      {
+        sessionKey: null,
+        accounts: { first: "sk-ant-sid01-test", second: "sk-ant-sid01-second" },
+        activeAccount: "first",
+        sessionKeys: ["sk-ant-sid01-test", "sk-ant-sid01-second"],
+      },
+    );
+    try {
+      await bridge.next("idle");
+      await bridge.next("catalog");
+      bridge.send({ type: "submit", text: "first on A" });
+      assert.equal((await bridge.next("delta")).text, "A one.");
+      await bridge.next("idle");
+      bridge.send({ type: "submit", text: "/account use second", silent: true });
+      await bridge.next("idle");
+      bridge.send({ type: "submit", text: "first on B" });
+      assert.equal((await bridge.next("delta")).text, "B one.");
+      await bridge.next("idle");
+      bridge.send({ type: "submit", text: "/account use first", silent: true });
+      await bridge.next("idle");
+      bridge.send({ type: "submit", text: "/new", silent: true });
+      await bridge.next("idle");
+      bridge.send({ type: "submit", text: "second on A" });
+      assert.equal((await bridge.next("delta")).text, "A two.");
+      await bridge.next("idle");
+
+      const creates = bridge.fake.requests.filter((r) => r.method === "POST" && r.url.endsWith("/chat_conversations"));
+      assert.equal(creates.length, 3);
+      const ids = creates.map((r) => String(r.body.uuid));
+      const sessionId = String(
+        [...bridge.events].reverse().find((event) => event.type === "catalog" && typeof event.sessionId === "string")!.sessionId,
+      );
+      bridge.send({ type: "request", id: 41, method: "deleteSession", params: { id: sessionId } });
+      const response = await bridge.next("response");
+      assert.equal(response.id, 41);
+      assert.equal(response.result.deletedConversations, 3);
+      assert.equal(response.result.failedConversations, 0);
+      assert.notEqual(response.result.sessionId, sessionId);
+      const deletes = bridge.fake.requests.filter((r) => r.method === "DELETE");
+      assert.equal(deletes.length, 3);
+      assert.deepEqual(new Set(deletes.map((r) => convIdFromUrl(r.url))), new Set(ids));
+      const cookies = deletes.map((r) => String(r.headers.cookie));
+      assert.equal(cookies.filter((c) => c.includes("sk-ant-sid01-test")).length, 2);
+      assert.equal(cookies.filter((c) => c.includes("sk-ant-sid01-second")).length, 1);
+      await assert.rejects(fsp.access(path.join(bridge.home, "sessions", sessionId + ".jsonl")));
     } finally {
       await bridge.stop();
     }

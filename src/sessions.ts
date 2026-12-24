@@ -11,6 +11,27 @@ const TITLE_CLIP = 80;
 export const EXEC_CODE_CLIP = 4_000;
 export const EXEC_OUTPUT_CLIP = 2_000;
 
+/** One reusable claude.ai conversation for a saved account in the current thread. */
+export interface ConversationEntry {
+  orgId: string;
+  accountName?: string;
+  conversationId: string;
+  lastMessageUuid: string | null;
+  /** Local exchange sequence already known to this conversation (native or catch-up). */
+  syncedThroughSeq: number;
+  contextChars: number;
+  /** Branch parent must win over claude.ai's latest message after /rewind. */
+  rewound?: boolean;
+}
+
+/** Every claude.ai conversation tied to this local session, for deletion with the session. */
+export interface WebConversationRef {
+  orgId: string;
+  conversationId: string;
+  accountName?: string;
+  kind?: "main" | "subagent";
+}
+
 /** Everything needed to pick a conversation back up. Written after every turn; the last one wins. */
 export interface SessionState {
   conversationId: string | null;
@@ -21,6 +42,8 @@ export interface SessionState {
   pending: ExecOutcome[];
   /** Summary waiting to be prepended to the next conversation's first message. */
   carryOver: string | null;
+  /** Summary for the current conversation generation, reused when another account starts its first chat. */
+  generationSeed?: string;
   /** Permission mode the conversation was last told about. Absent in sessions saved before modes existed. */
   mode?: string;
   /** Effort level the conversation was last told about. */
@@ -31,12 +54,18 @@ export interface SessionState {
   rewound?: boolean;
   /** Characters sent and received in the current conversation, for the context estimate. */
   contextChars?: number;
+  /** Reusable conversation per saved account, for the current thread generation. */
+  conversations?: ConversationEntry[];
+  /** All claude.ai conversations associated with this session (across generations). */
+  webConversations?: WebConversationRef[];
+  /** Monotonic exchange sequence for the local thread. */
+  threadSeq?: number;
 }
 
 export type SessionEvent =
   | { type: "user"; text: string; attachments?: string[]; steered?: boolean }
-  | { type: "exchange"; user: string; assistant: string }
-  | { type: "conversation"; conversationId: string; orgId: string; model: string }
+  | { type: "exchange"; user: string; assistant: string; seq?: number }
+  | { type: "conversation"; conversationId: string; orgId: string; model: string; accountName?: string; kind?: "main" | "subagent" }
   | { type: "exec"; code: string }
   | { type: "exec_result"; ok: boolean; ms: number; output: string }
   /** Prose from one model reply, saved as it ends so interrupted turns keep their text. */
@@ -108,6 +137,11 @@ function oneLine(text: string, max: number): string {
   return flat.length > max ? flat.slice(0, max - 1).trimEnd() + "\u2026" : flat;
 }
 
+/** How a local session (and its claude.ai chat) displays a title or first message. */
+export function sessionTitle(text: string): string {
+  return oneLine(text, TITLE_CLIP);
+}
+
 /** Time-sortable id such as 20261221-153012-a3f9. */
 export function newSessionId(now: Date = new Date()): string {
   const iso = now.toISOString();
@@ -132,9 +166,61 @@ function nonEmpty(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
 }
 
+function parseConversations(raw: unknown): ConversationEntry[] | null {
+  if (!Array.isArray(raw)) return null;
+  const out: ConversationEntry[] = [];
+  for (const item of raw) {
+    if (item === null || typeof item !== "object") continue;
+    const o = item as Record<string, unknown>;
+    const orgId = nonEmpty(o["orgId"]);
+    const conversationId = nonEmpty(o["conversationId"]);
+    if (orgId === null || conversationId === null) continue;
+    const accountName = nonEmpty(o["accountName"]);
+    const synced = typeof o["syncedThroughSeq"] === "number" && Number.isFinite(o["syncedThroughSeq"]) && o["syncedThroughSeq"] >= 0
+      ? o["syncedThroughSeq"]
+      : 0;
+    const contextChars = typeof o["contextChars"] === "number" && Number.isFinite(o["contextChars"]) && o["contextChars"] >= 0
+      ? o["contextChars"]
+      : 0;
+    out.push({
+      orgId,
+      ...(accountName !== null ? { accountName } : {}),
+      conversationId,
+      lastMessageUuid: nonEmpty(o["lastMessageUuid"]),
+      syncedThroughSeq: synced,
+      contextChars,
+      ...(o["rewound"] === true ? { rewound: true } : {}),
+    });
+  }
+  return out;
+}
+
+function parseWebConversations(raw: unknown): WebConversationRef[] | null {
+  if (!Array.isArray(raw)) return null;
+  const out: WebConversationRef[] = [];
+  for (const item of raw) {
+    if (item === null || typeof item !== "object") continue;
+    const o = item as Record<string, unknown>;
+    const orgId = nonEmpty(o["orgId"]);
+    const conversationId = nonEmpty(o["conversationId"]);
+    if (orgId === null || conversationId === null) continue;
+    const accountName = nonEmpty(o["accountName"]);
+    const kind = o["kind"] === "subagent" ? "subagent" : "main";
+    out.push({
+      orgId,
+      conversationId,
+      ...(accountName !== null ? { accountName } : {}),
+      kind,
+    });
+  }
+  return out;
+}
+
 function parseState(raw: Record<string, unknown>): SessionState | null {
   const orgId = nonEmpty(raw["orgId"]);
   if (orgId === null) return null;
+  const conversations = parseConversations(raw["conversations"]);
+  const webConversations = parseWebConversations(raw["webConversations"]);
   const pending: ExecOutcome[] = [];
   const rawPending = raw["pending"];
   if (Array.isArray(rawPending)) {
@@ -154,12 +240,18 @@ function parseState(raw: Record<string, unknown>): SessionState | null {
     model: str(raw["model"]) ?? "",
     pending,
     carryOver: nonEmpty(raw["carryOver"]),
+    ...(nonEmpty(raw["generationSeed"]) !== null ? { generationSeed: nonEmpty(raw["generationSeed"]) as string } : {}),
     ...(raw["rewound"] === true ? { rewound: true } : {}),
     ...(nonEmpty(raw["mode"]) !== null ? { mode: nonEmpty(raw["mode"]) as string } : {}),
     ...(nonEmpty(raw["effort"]) !== null ? { effort: nonEmpty(raw["effort"]) as string } : {}),
     ...(nonEmpty(raw["project"]) !== null ? { project: nonEmpty(raw["project"]) as string } : {}),
     ...(typeof raw["contextChars"] === "number" && Number.isFinite(raw["contextChars"]) && raw["contextChars"] >= 0
       ? { contextChars: raw["contextChars"] }
+      : {}),
+    ...(conversations !== null ? { conversations } : {}),
+    ...(webConversations !== null ? { webConversations } : {}),
+    ...(typeof raw["threadSeq"] === "number" && Number.isFinite(raw["threadSeq"]) && raw["threadSeq"] >= 0
+      ? { threadSeq: raw["threadSeq"] }
       : {}),
   };
 }
@@ -213,17 +305,19 @@ export function parseSession(text: string): ParsedSession {
         // A message sent mid-task belongs to the turn that is already running.
         if (ev["steered"] !== true) sawAssistant = false;
         if (t !== null) history.push({ kind: "user", text: t, ...(attachments.length > 0 ? { attachments } : {}) });
-        if (title === "" && t !== null) title = oneLine(t, TITLE_CLIP);
+        if (title === "" && t !== null) title = sessionTitle(t);
         break;
       }
       case "title":
-        named = oneLine(str(ev["title"]) ?? "", TITLE_CLIP);
+        named = sessionTitle(str(ev["title"]) ?? "");
         break;
       case "exchange": {
         const user = str(ev["user"]);
         const assistant = str(ev["assistant"]);
         if (user !== null && assistant !== null) {
-          exchanges.push({ user, assistant });
+          const rawSeq = ev["seq"];
+          const seq = typeof rawSeq === "number" && Number.isFinite(rawSeq) && rawSeq >= 0 ? rawSeq : undefined;
+          exchanges.push({ user, assistant, ...(seq !== undefined ? { seq } : {}) });
           if (!sawAssistant) history.push({ kind: "assistant", text: assistant });
         }
         break;

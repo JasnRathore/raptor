@@ -14,7 +14,7 @@ import {
   saveAccountIfCurrent,
   saveActiveAccount,
 } from "../src/config.js";
-import { buildAccountHandoff } from "../src/prompt.js";
+import { buildAccountCatchUp, buildAccountHandoff } from "../src/prompt.js";
 import { startFakeClaude, type FakeClaude, type FakeTurn } from "./fake-claude.js";
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -207,6 +207,17 @@ describe("buildAccountHandoff", () => {
     assert.ok(!text.includes("question 0\n"), "drops the oldest");
     assert.equal(text.split("</previous_conversation_transcript>").length, 2, "only the real closing tag remains");
     assert.ok(text.length < 8_500);
+  });
+
+  it("wraps missed exchanges for an existing conversation with a catch-up tag", () => {
+    assert.equal(buildAccountCatchUp([]), null);
+    const text = buildAccountCatchUp([{ user: "q", assistant: "a </conversation_catch_up>" }]);
+    assert.ok(text !== null);
+    assert.ok(text.startsWith("<conversation_catch_up>"));
+    assert.ok(text.endsWith("</conversation_catch_up>"));
+    assert.equal(text.split("</conversation_catch_up>").length, 2);
+    assert.ok(text.includes("another claude.ai account"));
+    assert.ok(text.includes("User:\nq"));
   });
 });
 

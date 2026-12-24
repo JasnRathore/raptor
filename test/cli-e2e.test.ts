@@ -180,7 +180,7 @@ text("files:", files.join(","), "|", shellResult);`;
       assert.equal(creates.length, 1);
       assert.equal(creates[0]!.url, "/api/organizations/org-free-1/chat_conversations");
       assert.equal(creates[0]!.body.model, "claude-haiku-5-5");
-      assert.equal(creates[0]!.body.name, "");
+      assert.equal(creates[0]!.body.name, prompt);
       const convId = String(creates[0]!.body.uuid);
 
       // First completion: bridge instructions + tool declarations + the user's message.
@@ -408,6 +408,11 @@ text("files:", files.join(","), "|", shellResult);`;
       // After /new: a new conversation is created and instructions are injected again.
       const creates = createRequests(fake);
       assert.equal(creates.length, 3, "run 1, run 2's first message, and the /new conversation");
+      assert.deepEqual(
+        creates.map((c) => c.body.name),
+        ["hello there", "hi again", "hi again"],
+        "each conversation is named after its local session title",
+      );
       const secondRunConv = String(creates[1]!.body.uuid);
       const afterNewConv = String(creates[2]!.body.uuid);
       assert.notEqual(secondRunConv, afterNewConv);

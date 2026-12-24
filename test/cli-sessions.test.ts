@@ -93,6 +93,7 @@ describe("CLI sessions (fake claude.ai web API)", () => {
       const r = await runCli([ "first task" ], workspace, fake, home);
       assert.equal(r.code, 0, r.stderr);
       assert.equal(r.stdout, "Done one.\n");
+      assert.equal(createRequests(fake)[0]!.body.name, "first task");
       const files = await sessionFiles(home);
       assert.equal(files.length, 1);
       const id = (files[0] as string).replace(/\.jsonl$/, "");
@@ -123,6 +124,23 @@ describe("CLI sessions (fake claude.ai web API)", () => {
       assert.equal(r.code, 0, r.stderr);
       assert.deepEqual(await sessionFiles(home), []);
       assert.ok(!/Resume it with/.test(r.stderr));
+    } finally {
+      await fake.close();
+    }
+  });
+
+  it("flattens and clips the first message to name the claude.ai conversation", async () => {
+    const { workspace, home } = await setup("title");
+    const fake = await startFakeClaude([{ text: "ok" }]);
+    try {
+      const message = "Fix the\n  parser " + "x".repeat(100);
+      const r = await runCli([message], workspace, fake, home);
+      assert.equal(r.code, 0, r.stderr);
+      const name = createRequests(fake)[0]!.body.name as string;
+      assert.ok(name.startsWith("Fix the parser xxx"), name);
+      assert.equal(name.length, 80);
+      assert.ok(name.endsWith("\u2026"));
+      assert.ok(!name.includes("\n"));
     } finally {
       await fake.close();
     }
@@ -167,6 +185,7 @@ describe("CLI sessions (fake claude.ai web API)", () => {
       assert.equal(two.stdout, "Carrying on.\n");
       assert.match(two.stderr, /Could not reattach to the claude\.ai conversation/);
       assert.equal(createRequests(second).length, 1, "a new conversation was created");
+      assert.equal(createRequests(second)[0]!.body.name, "plan the parser rewrite", "the new chat keeps the session title");
       const prompt = second.completions()[0]!.body.prompt as string;
       assert.match(prompt, /<raptor_instructions>/, "a new conversation gets the instructions again");
       assert.match(prompt, /<previous_conversation_summary>/);

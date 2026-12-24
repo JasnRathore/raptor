@@ -352,6 +352,31 @@ describe("ClaudeWebClient against a fake claude.ai", () => {
     }
   });
 
+  it("sends a title when creating a conversation and can rename it later", async () => {
+    const fake = await startFakeClaude([]);
+    try {
+      const client = new ClaudeWebClient({ cookie: "sk-ant-sid01-test", baseUrl: fake.url });
+      const conv = await client.createConversation("org-free-1", "claude-sonnet-5-5", undefined, "Fix the parser");
+      const create = fake.requests.find((r) => r.method === "POST" && r.url.endsWith("/chat_conversations"))!;
+      assert.equal(create.body.name, "Fix the parser");
+
+      await client.renameConversation("org-free-1", conv, "Renamed chat");
+      const put = fake.requests.find((r) => r.method === "PUT")!;
+      assert.equal(put.url, `/api/organizations/org-free-1/chat_conversations/${conv}`);
+      assert.equal(put.headers["content-type"], "application/json");
+      assert.equal(put.headers.referer, `${fake.url}/chat/${conv}`);
+      assert.equal(put.headers.cookie, "sessionKey=sk-ant-sid01-test");
+      assert.deepEqual(put.body, { name: "Renamed chat" });
+
+      await assert.rejects(
+        client.renameConversation("org-free-1", "missing-conv", "x"),
+        (err: unknown) => err instanceof ClaudeWebError && err.kind === "http" && err.status === 404,
+      );
+    } finally {
+      await fake.close();
+    }
+  });
+
   it("deletes a conversation from history", async () => {
     const fake = await startFakeClaude([]);
     try {

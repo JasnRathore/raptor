@@ -677,12 +677,12 @@ export class ClaudeWebClient {
     return parseUsageReport(await res.json().catch(() => null));
   }
 
-  /** Create a new claude.ai chat conversation and return its uuid. */
-  async createConversation(orgId: string, model?: string, signal?: AbortSignal): Promise<string> {
+  /** Create a new claude.ai chat conversation and return its uuid. `name` is the chat title. */
+  async createConversation(orgId: string, model?: string, signal?: AbortSignal, name = ""): Promise<string> {
     const uuid = randomUUID();
     const body: Record<string, unknown> = {
       uuid,
-      name: "",
+      name,
       include_conversation_preferences: true,
     };
     if (model !== undefined && model.length > 0) body["model"] = model;
@@ -706,6 +706,32 @@ export class ClaudeWebClient {
         ? String((json as Record<string, unknown>)["uuid"])
         : "";
     return id.length > 0 ? id : uuid;
+  }
+
+  /** Rename a conversation in the account's claude.ai history. */
+  async renameConversation(
+    orgId: string,
+    conversationId: string,
+    name: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const res = await this.doFetch(
+      `/api/organizations/${encodeURIComponent(orgId)}/chat_conversations/${encodeURIComponent(conversationId)}`,
+      {
+        method: "PUT",
+        headers: this.headers({ refererPath: `/chat/${conversationId}`, json: true }),
+        body: JSON.stringify({ name }),
+        ...(signal ? { signal } : {}),
+      },
+      signal,
+    );
+    this.captureCookies(res);
+    if (!res.ok) await this.throwForResponse(res, "Renaming the conversation");
+    try {
+      await res.body?.cancel();
+    } catch {
+      /* ignore */
+    }
   }
 
   /** Delete a conversation from the account's claude.ai history. */

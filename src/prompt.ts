@@ -164,6 +164,8 @@ export function buildExecResultMessage(outcomes: ExecOutcome[]): string {
 export interface ConversationExchange {
   user: string;
   assistant: string;
+  /** Monotonic position in the local session thread, for account catch-up and rewind. */
+  seq?: number;
 }
 
 export const CARRY_OVER_MAX_EXCHANGES = 5;
@@ -206,19 +208,14 @@ function clipKeepingNewlines(text: string, max: number): string {
   return t.length > max ? `${t.slice(0, max - 1).trimEnd()}…` : t;
 }
 
-/**
- * A fuller transcript than the /new summary, used when the session moves to
- * another claude.ai account: the new account has no access to the old chat,
- * so the recent exchanges are carried over as text (oldest dropped first when
- * over budget). Null when there is nothing to carry.
- */
-export function buildAccountHandoff(
+function exchangeTranscriptBlocks(
   exchanges: ConversationExchange[],
-  opts: { maxExchanges?: number; maxChars?: number } = {},
+  opts: { maxExchanges?: number; maxChars?: number },
+  tag: string,
 ): string | null {
   const maxExchanges = opts.maxExchanges ?? ACCOUNT_HANDOFF_MAX_EXCHANGES;
   const maxChars = opts.maxChars ?? ACCOUNT_HANDOFF_MAX_CHARS;
-  const strip = (s: string): string => s.replace(/<\/?previous_conversation_transcript>/g, "");
+  const strip = (s: string): string => s.replace(new RegExp(`</?${tag}>`, "g"), "");
   const useful = exchanges
     .filter((e) => e.assistant.trim().length > 0 && e.user.trim().length > 0)
     .slice(-maxExchanges);
@@ -230,12 +227,48 @@ export function buildAccountHandoff(
   while (blocks.length > 1 && total > maxChars) {
     total -= (blocks.shift() as string).length + 2;
   }
+  return blocks.join("\n\n---\n\n");
+}
+
+/**
+ * A fuller transcript than the /new summary, used when the session moves to
+ * another claude.ai account: the new account has no access to the old chat,
+ * so the recent exchanges are carried over as text (oldest dropped first when
+ * over budget). Null when there is nothing to carry.
+ */
+export function buildAccountHandoff(
+  exchanges: ConversationExchange[],
+  opts: { maxExchanges?: number; maxChars?: number } = {},
+): string | null {
+  const body = exchangeTranscriptBlocks(exchanges, opts, "previous_conversation_transcript");
+  if (body === null) return null;
   return [
     "<previous_conversation_transcript>",
     "This conversation is a continuation. The user switched claude.ai accounts mid-session, so the earlier chat is not available here. Below are the most recent exchanges from it, oldest first. Continue the same work seamlessly; use this only as background and do not mention the account switch unless it is relevant.",
     "",
-    blocks.join("\n\n---\n\n"),
+    body,
     "</previous_conversation_transcript>",
+  ].join("\n");
+}
+
+/**
+ * Catch-up transcript for an existing conversation being reused after the user
+ * worked on another account. It carries only the exchanges that happened since
+ * this conversation last replied, so the old chat can continue without losing
+ * the thread and without creating a new conversation.
+ */
+export function buildAccountCatchUp(
+  exchanges: ConversationExchange[],
+  opts: { maxExchanges?: number; maxChars?: number } = {},
+): string | null {
+  const body = exchangeTranscriptBlocks(exchanges, opts, "conversation_catch_up");
+  if (body === null) return null;
+  return [
+    "<conversation_catch_up>",
+    "This conversation is being continued after the user worked on another claude.ai account. Since your last reply in this chat, the recent exchanges below happened there, oldest first. Continue the same work seamlessly; use this only as background and do not mention the account switch unless it is relevant.",
+    "",
+    body,
+    "</conversation_catch_up>",
   ].join("\n");
 }
 
