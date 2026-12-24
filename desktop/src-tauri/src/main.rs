@@ -245,20 +245,22 @@ fn expand_home_prefix(raw: &str, home: &Path) -> PathBuf {
 
 fn saved_absolute_path(raw: &str, home: &Path) -> PathBuf {
     let path = expand_home_prefix(raw, home);
-    if path.is_absolute() {
+    let resolved = if path.is_absolute() {
         path
     } else {
         home.join(path)
-    }
+    };
+    simplify_path(resolved)
 }
 
 fn env_absolute_path(raw: &str, home: &Path) -> PathBuf {
     let path = expand_home_prefix(raw, home);
-    if path.is_absolute() {
+    let resolved = if path.is_absolute() {
         path
     } else {
         std::path::absolute(&path).unwrap_or(path)
-    }
+    };
+    simplify_path(resolved)
 }
 
 fn write_location_map(app: &AppHandle, map: &serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
@@ -306,7 +308,7 @@ fn normalize_existing_file(raw: &str, home: &Path, label: &str) -> Result<PathBu
         return Err(format!("The {label} is not valid."));
     }
     let expanded = expand_home_prefix(trimmed, home);
-    let absolute = std::path::absolute(&expanded).unwrap_or(expanded);
+    let absolute = simplify_path(std::path::absolute(&expanded).unwrap_or(expanded));
     if is_filesystem_root(&absolute) {
         return Err(format!("The {label} cannot be the root of the drive or filesystem."));
     }
@@ -388,6 +390,27 @@ struct ResolvedNode {
     source: &'static str,
 }
 
+/// Tauri's resource directory can be a Windows verbatim path (`\\?\C:\...`).
+/// Node treats that form as an invalid entry script (`lstat 'C:'`), so strip
+/// the verbatim prefix before handing resource paths to external commands.
+fn simplify_path(path: PathBuf) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix("\\\\?\\UNC\\") {
+        return PathBuf::from(format!("\\\\{rest}"));
+    }
+    if let Some(rest) = text.strip_prefix("\\\\?\\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/')
+        {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
+
 fn bundled_cli_path(app: &AppHandle) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(dir) = app.path().resource_dir() {
@@ -399,7 +422,10 @@ fn bundled_cli_path(app: &AppHandle) -> Option<PathBuf> {
             candidates.push(dir.join("resources").join("raptor-cli.js"));
         }
     }
-    candidates.into_iter().find(|path| path.is_file())
+    candidates
+        .into_iter()
+        .map(simplify_path)
+        .find(|path| path.is_file())
 }
 
 fn cli_kind(path: &Path) -> &'static str {
@@ -1153,4 +1179,26 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("failed to run raptor desktop");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::simplify_path;
+    use std::path::PathBuf;
+
+    #[test]
+    fn strips_windows_verbatim_prefixes() {
+        assert_eq!(
+            simplify_path(PathBuf::from(r"\\?\C:\Program Files\raptor\raptor-cli.js")),
+            PathBuf::from(r"C:\Program Files\raptor\raptor-cli.js")
+        );
+        assert_eq!(
+            simplify_path(PathBuf::from(r"\\?\UNC\server\share\raptor-cli.js")),
+            PathBuf::from(r"\\server\share\raptor-cli.js")
+        );
+        assert_eq!(
+            simplify_path(PathBuf::from(r"C:\Program Files\raptor\raptor-cli.js")),
+            PathBuf::from(r"C:\Program Files\raptor\raptor-cli.js")
+        );
+    }
 }
