@@ -347,10 +347,16 @@ async function replaceCliFile(
   }
   if (!stat.isFile()) throw new Error("The installed CLI path is not a file: " + resolvedTarget);
   const mode = stat.mode & 0o777;
+  // Resolve both sides so 8.3 short paths (for example GitHub runner temp
+  // folders) compare equal to the canonical path.
+  const runningExecutable =
+    opts.platform === "win32" && opts.standalone
+      ? await fsp.realpath(opts.runningExecutable).catch(() => opts.runningExecutable)
+      : opts.runningExecutable;
   if (
     opts.platform === "win32" &&
     opts.standalone &&
-    sameExecutablePath(resolvedTarget, opts.runningExecutable, opts.platform)
+    sameExecutablePath(resolvedTarget, runningExecutable, opts.platform)
   ) {
     // A running Windows executable cannot be replaced in place. Stage the new
     // file beside it and let a detached helper swap it after this process exits.
