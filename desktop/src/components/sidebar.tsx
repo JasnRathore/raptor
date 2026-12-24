@@ -49,7 +49,7 @@ const branch = [
 const initial = (text: string) => (text.match(/[\p{L}\p{N}]/u)?.[0] ?? "?").toUpperCase();
 
 export function Sidebar({ renameSession, deleteSession, deleteProject, usage, usageAt, usageByAccount, state, selectedId, cwd, mini, live, projects: opened, newSession, openFolder, search, openSettings, settingsOpen, command, open }: Props) {
-  const { catalog, busy } = state;
+  const { catalog } = state;
   const selected = selectedId !== undefined ? selectedId : catalog?.sessionId;
   const accounts = catalog?.accounts ?? [];
   const projects = byProject(catalog?.sessions ?? [], cwd, opened);
@@ -63,7 +63,7 @@ export function Sidebar({ renameSession, deleteSession, deleteProject, usage, us
     <>
       <Combobox label="Account" value={catalog?.account ?? ""}
         options={accounts.map((a) => ({ id: a, name: a, usage: usageByAccount[a]?.usage ?? readCachedUsage(a)?.usage ?? null }))}
-        disabled={busy} onChange={useAccount} className={trigger} wrapperClassName={wrapper}
+        onChange={useAccount} className={trigger} wrapperClassName={wrapper}
         actions={[
           { label: "Sign in with browser", icon: <LogIn />, run: () => setAdding("login") },
           { label: "Add with sessionKey", icon: <KeyRound />, run: () => setAdding("add") },

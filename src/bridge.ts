@@ -278,6 +278,7 @@ export class BridgeReader implements PromptReader {
   onInterrupt: (() => void) | null = null;
   completer: Completer | null = null;
   onCycleMode: (() => void) | null = null;
+  onImmediateCommand: ((name: string, arg: string, line: string) => boolean) | null = null;
   readonly canPick = true;
   /** A person with a screen is on the other end, so browser sign-in is possible without a TTY. */
   readonly graphical = true;
@@ -286,6 +287,7 @@ export class BridgeReader implements PromptReader {
   private readonly queue: string[] = [];
   private main: Waiting | null = null;
   private modal: Waiting | null = null;
+  private busy = false;
   private picking: { id: number; size: number; resolve: (index: number | null) => void } | null = null;
   private nextId = 0;
   private closed = false;
@@ -307,18 +309,22 @@ export class BridgeReader implements PromptReader {
     if (isMain) {
       const queued = this.queue.shift();
       if (queued !== undefined) {
+        this.busy = true;
         this.emit({ type: "queued", count: this.queue.length });
         this.emit({ type: "busy" });
         return Promise.resolve(queued);
       }
-    }
-    if (this.main !== null || this.modal !== null) {
+      if (this.main !== null) {
+        return Promise.reject(new Error("BridgeReader.question() called while another question is pending"));
+      }
+    } else if (this.main !== null || this.modal !== null) {
       return Promise.reject(new Error("BridgeReader.question() called while another question is pending"));
     }
     return new Promise((resolve) => {
       const waiting: Waiting = { id: ++this.nextId, kind, opts, resolve };
       if (isMain) {
         this.main = waiting;
+        this.busy = false;
         this.emit({ type: "idle", continuation: kind === "continuation" });
         this.onIdle();
         return;
@@ -351,9 +357,19 @@ export class BridgeReader implements PromptReader {
       this.history.push(text);
       this.emit({ type: "user", text, ...(attachments.length > 0 ? { attachments: [...attachments] } : {}) });
     }
+    if (this.busy && this.main === null && this.onImmediateCommand !== null) {
+      const parsed = /^\/([A-Za-z][\w-]*)(?:\s+([\s\S]*))?$/.exec(text.trim());
+      if (
+        parsed !== null &&
+        this.onImmediateCommand((parsed[1] ?? "").toLowerCase(), (parsed[2] ?? "").trim(), text)
+      ) {
+        return;
+      }
+    }
     const main = this.main;
     if (main !== null) {
       this.main = null;
+      this.busy = true;
       this.emit({ type: "busy" });
       main.resolve(text);
       return;
@@ -415,6 +431,7 @@ export class BridgeReader implements PromptReader {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.busy = false;
     this.queue.length = 0;
     if (this.picking !== null) this.picked(this.picking.id, null);
     this.cancelPending();
@@ -478,12 +495,36 @@ export function openBridge(options: BridgeOptions = {}): Bridge {
   let focused = true;
 
   const ui = new BridgeUi(emit, options.verbose === undefined ? {} : { verbose: options.verbose });
+  let publishing = false;
+  let publishQueued = false;
+  let publishSeq = 0;
   const publishCatalog = async (): Promise<void> => {
+    // Coalesce bursts of catalog refreshes and never emit an older snapshot
+    // after a newer refresh was requested (for example right after /model).
+    const seq = ++publishSeq;
+    if (publishing) {
+      publishQueued = true;
+      return;
+    }
+    publishing = true;
     try {
-      const catalog = await host.catalog?.({});
-      if (catalog !== undefined) emit({ ...(catalog as Record<string, unknown>), type: "catalog" });
+      for (;;) {
+        publishQueued = false;
+        const requestSeq = publishSeq;
+        const catalog = await host.catalog?.({});
+        if (catalog !== undefined) {
+          if (requestSeq !== publishSeq) {
+            publishQueued = true;
+          } else {
+            emit({ ...(catalog as Record<string, unknown>), type: "catalog" });
+          }
+        }
+        if (!publishQueued) break;
+      }
     } catch (err) {
       ui.printWarning("Could not refresh the lists: " + (err instanceof Error ? err.message : String(err)));
+    } finally {
+      publishing = false;
     }
   };
   const reader: BridgeReader = new BridgeReader(

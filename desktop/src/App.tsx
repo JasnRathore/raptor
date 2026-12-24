@@ -525,7 +525,6 @@ export function App() {
                 onClose={() => setSettingsOpen(false)}
                 accounts={sidebarCatalog?.accounts ?? []}
                 activeAccount={account}
-                busy={state.busy}
                 projects={projects}
                 hiddenProjects={hiddenProjects}
                 sessions={sidebarCatalog?.sessions ?? []}
@@ -618,12 +617,12 @@ export function App() {
             <CommandItem onSelect={run(() => setSettingsOpen(true))}><Settings />Settings</CommandItem>
           </CommandGroup>
           <CommandGroup heading="Accounts">
-            <CommandItem disabled={state.busy} onSelect={run(() => setAdding("login"))}><LogIn />Add account: sign in</CommandItem>
-            <CommandItem disabled={state.busy} onSelect={run(() => setAdding("add"))}><KeyRound />Add account: use sessionKey</CommandItem>
+            <CommandItem onSelect={run(() => setAdding("login"))}><LogIn />Add account: sign in</CommandItem>
+            <CommandItem onSelect={run(() => setAdding("add"))}><KeyRound />Add account: use sessionKey</CommandItem>
             {sidebarCatalog?.accounts.filter((a) => a !== account).map((a) => {
               const stats = usageSummary(store.usageByAccount[a]?.usage ?? readCachedUsage(a)?.usage);
               return (
-                <CommandItem key={a} value={"account " + a} disabled={state.busy} onSelect={run(() => command("/account use " + a))}>
+                <CommandItem key={a} value={"account " + a} onSelect={run(() => command("/account use " + a))}>
                   <User />Switch to {a}
                   {stats.length > 0 && (
                     <span className="text-muted-foreground ml-auto flex shrink-0 items-center gap-1 text-[11px] tabular-nums">
@@ -636,12 +635,12 @@ export function App() {
           </CommandGroup>
           <CommandGroup heading="Model">
             {sidebarCatalog?.models.map((m) => (
-              <CommandItem key={m.id} value={"model " + m.id} keywords={[m.name]} disabled={state.busy} onSelect={run(() => command("/model " + m.id))}><Cpu />{m.name}</CommandItem>
+              <CommandItem key={m.id} value={"model " + m.id} keywords={[m.name]} onSelect={run(() => command("/model " + m.id))}><Cpu />{m.name}</CommandItem>
             ))}
           </CommandGroup>
           <CommandGroup heading="Effort">
             {["low", "medium", "high"].map((level) => (
-              <CommandItem key={level} value={"effort " + level} disabled={state.busy} onSelect={run(() => command("/effort " + level))}><Gauge />Effort: {level}</CommandItem>
+              <CommandItem key={level} value={"effort " + level} onSelect={run(() => command("/effort " + level))}><Gauge />Effort: {level}</CommandItem>
             ))}
           </CommandGroup>
           <CommandGroup heading="Permissions">

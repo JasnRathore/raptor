@@ -299,14 +299,14 @@ export function Composer({ state, cwd, savedId, history, completion, suggestions
             </SelectContent>
           </Select>
           </Stepper>
-          <Combobox label="Model" value={model} disabled={state.busy} onChange={(id) => command("/model " + id)}
+          <Combobox label="Model" value={model} onChange={(id) => command("/model " + id)}
             options={model && !models.some((m) => m.id === model) ? [{ id: model, name: model }, ...models] : models}
             className="text-muted-foreground h-7 min-w-0 max-w-60">
             <span className="truncate">{models.find((m) => m.id === model)?.name ?? (model || "Model")}</span>
             <ChevronsUpDown className="size-3.5 shrink-0 opacity-50" />
           </Combobox>
-          <Stepper ids={EFFORTS.map(([id]) => id)} value={effort} disabled={state.busy} onChange={setEffort}>
-            <Select value={effort} disabled={state.busy} onValueChange={setEffort}>
+          <Stepper ids={EFFORTS.map(([id]) => id)} value={effort} onChange={setEffort}>
+            <Select value={effort} onValueChange={setEffort}>
               <SelectTrigger size="sm" aria-label="Effort" title="Effort" className="text-muted-foreground h-7 border-0 bg-transparent shadow-none dark:bg-transparent">
                 <span>{EFFORTS.find(([id]) => id === effort)?.[1] ?? "Effort"}</span>
               </SelectTrigger>

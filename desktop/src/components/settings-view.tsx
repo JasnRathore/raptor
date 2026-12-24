@@ -72,7 +72,6 @@ export type SettingsViewProps = {
   onClose: () => void;
   accounts: string[];
   activeAccount: string;
-  busy: boolean;
   projects: string[];
   hiddenProjects: string[];
   sessions: Session[];
@@ -130,7 +129,6 @@ export function SettingsView({
   onClose,
   accounts,
   activeAccount,
-  busy,
   projects,
   hiddenProjects,
   sessions,
@@ -526,11 +524,11 @@ export function SettingsView({
         <div className="flex flex-col gap-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap gap-2">
-              <Button variant="outline" size="sm" disabled={busy} onClick={() => setAdding("login")}>
+              <Button variant="outline" size="sm" onClick={() => setAdding("login")}>
                 <LogIn className="size-3.5" />
                 Sign in with browser
               </Button>
-              <Button variant="outline" size="sm" disabled={busy} onClick={() => setAdding("add")}>
+              <Button variant="outline" size="sm" onClick={() => setAdding("add")}>
                 <KeyRound className="size-3.5" />
                 Add with sessionKey
               </Button>
@@ -629,7 +627,7 @@ export function SettingsView({
                             <RefreshCw className={cn("size-3.5", checking && "animate-spin")} />
                           </Button>
                           {!isCurrent && check?.status !== "invalid" && (
-                            <Button variant="outline" size="sm" disabled={busy || updating} onClick={() => command("/account use " + name)}>
+                            <Button variant="outline" size="sm" disabled={updating} onClick={() => command("/account use " + name)}>
                               Use
                             </Button>
                           )}
@@ -638,7 +636,7 @@ export function SettingsView({
                             size="icon"
                             className="text-muted-foreground hover:text-destructive size-7"
                             title={"Remove " + name}
-                            disabled={busy || updating}
+                            disabled={updating}
                             onClick={() => setConfirmRemove(name)}
                           >
                             <Trash2 className="size-3.5" />

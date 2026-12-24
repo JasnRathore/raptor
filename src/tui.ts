@@ -823,6 +823,7 @@ export class TuiReader implements PromptReader {
   private readonly queue: string[] = [];
   completer: Completer | null = null;
   onCycleMode: (() => void) | null = null;
+  onImmediateCommand: ((name: string, arg: string, line: string) => boolean) | null = null;
   private choices: string[] = [];
   private choiceIndex = -1;
   private leader = false;
@@ -1116,7 +1117,15 @@ export class TuiReader implements PromptReader {
       pending.resolve(text);
       return;
     }
-    // No question is waiting (a turn is running): queue FIFO and echo now.
+    // No question is waiting (a turn is running): management commands can run now.
+    if (this.onImmediateCommand !== null) {
+      const parsed = /^\/([A-Za-z][\w-]*)(?:\s+([\s\S]*))?$/.exec(text.trim());
+      if (parsed !== null && this.onImmediateCommand((parsed[1] ?? "").toLowerCase(), (parsed[2] ?? "").trim(), text)) {
+        this.ctx.transcript.addUser(text);
+        return;
+      }
+    }
+    // Queue everything else FIFO and echo now.
     this.queue.push(text);
     this.ctx.transcript.addUser(text);
   }

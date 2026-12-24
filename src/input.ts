@@ -41,6 +41,11 @@ export interface PromptReader {
   completer: Completer | null;
   /** Called on Shift+Tab (switch permission mode). */
   onCycleMode: (() => void) | null;
+  /**
+   * Run a management slash command immediately while a turn is running.
+   * Return true when the command was handled (not queued behind the turn).
+   */
+  onImmediateCommand?: ((name: string, arg: string, line: string) => boolean) | null;
   /** Ask one question. Resolves `null` on EOF (or Esc cancel) once queued lines are exhausted. */
   question(prompt: string, opts?: QuestionOptions): Promise<string | null>;
   /** Cancel the question currently waiting (if any) without closing the reader. */
@@ -143,6 +148,15 @@ export class LineReader implements PromptReader {
   private closeWaiters: Array<() => void> = [];
   completer: Completer | null = null;
   onCycleMode: (() => void) | null = null;
+  onImmediateCommand: ((name: string, arg: string, line: string) => boolean) | null = null;
+  private turnBusy = false;
+
+  private tryImmediate(line: string): boolean {
+    if (!this.turnBusy || this.onImmediateCommand === null) return false;
+    const parsed = /^\/([A-Za-z][\w-]*)(?:\s+([\s\S]*))?$/.exec(line.trim());
+    if (parsed === null) return false;
+    return this.onImmediateCommand((parsed[1] ?? "").toLowerCase(), (parsed[2] ?? "").trim(), line);
+  }
 
   /** Called when Esc is pressed and no question is waiting (interrupt the active turn). */
   onEscape: (() => void) | null = null;
@@ -285,9 +299,11 @@ export class LineReader implements PromptReader {
     this.reconcileHistory(lines, entry, masked, remember);
     if (pending !== null) {
       this.pending = null;
+      this.turnBusy = true;
       pending.resolve(entry);
       return;
     }
+    if (this.tryImmediate(entry)) return;
     this.queued.push(entry);
   }
 
@@ -443,8 +459,13 @@ export class LineReader implements PromptReader {
 
   private deliver(line: string): void {
     const wake = this.waiting.shift();
-    if (wake) wake(line);
-    else this.queued.push(line);
+    if (wake) {
+      this.turnBusy = true;
+      wake(line);
+      return;
+    }
+    if (this.tryImmediate(line)) return;
+    this.queued.push(line);
   }
 
   private finish(): void {
@@ -500,8 +521,13 @@ export class LineReader implements PromptReader {
 
     if (this.outputIsTTY) this.output.write(prompt);
     const next = this.queued.shift();
-    if (next !== undefined) return Promise.resolve(next);
+    if (next !== undefined) {
+      this.turnBusy = true;
+      return Promise.resolve(next);
+    }
     if (this.closed) return Promise.resolve(null);
+    const kind = opts.kind ?? "main";
+    if (kind === "main" || kind === "continuation") this.turnBusy = false;
     return new Promise((resolve) => this.waiting.push(resolve));
   }
 
@@ -515,6 +541,7 @@ export class LineReader implements PromptReader {
       // Echo a queued line (e.g. pasted ahead of time) as if it had been typed.
       const shown = opts.mask === true ? "*".repeat(queuedLine.replace(/\n/g, "").length) : queuedLine;
       this.output.write(`${prompt}${shown}\n`);
+      this.turnBusy = true;
       return Promise.resolve(queuedLine);
     }
     if (this.closed || rl === null) return Promise.resolve(null);
@@ -534,6 +561,7 @@ export class LineReader implements PromptReader {
         done(line);
         if (draft.length > 0 && !this.closed) rl.write(draft);
       };
+      if (kind === "main" || kind === "continuation") this.turnBusy = false;
       this.pending = { resolve, opts, prompt };
       rl.setPrompt(prompt);
       rl.prompt();

@@ -146,6 +146,45 @@ describe("desktop bridge", () => {
     }
   });
 
+  it("runs model, effort, thinking and account commands while a turn is still running", async () => {
+    const secondKey = "sk-ant-sid01-second";
+    const bridge = await startBridge([{ text: "Working slowly on it.", textChunkSize: 1, delayMs: 150 }], {
+      sessionKeys: ["sk-ant-sid01-test", secondKey],
+    });
+    try {
+      await bridge.next("idle");
+      await bridge.next("catalog");
+      bridge.send({ type: "submit", text: "start the task" });
+      await bridge.next("busy");
+
+      bridge.send({ type: "submit", text: "/model claude-haiku-5-5", silent: true });
+      assert.equal((await bridge.next("catalog")).model, "claude-haiku-5-5");
+      bridge.send({ type: "submit", text: "/effort high", silent: true });
+      assert.equal((await bridge.next("catalog")).effort, "high");
+      bridge.send({ type: "submit", text: "/thinking on", silent: true });
+      assert.equal((await bridge.next("catalog")).thinking, true);
+
+      bridge.send({ type: "submit", text: "/account add second", silent: true });
+      const question = await bridge.next("question");
+      assert.equal(question.kind, "secret");
+      bridge.send({ type: "answer", id: question.id, value: secondKey });
+      let accountCatalog = await bridge.next("catalog");
+      while (!accountCatalog.accounts.includes("second")) accountCatalog = await bridge.next("catalog");
+      assert.deepEqual(accountCatalog.accounts, ["second"]);
+      assert.equal(bridge.events.filter((event) => event.type === "idle").length, 1, "the turn had not finished yet");
+
+      await bridge.next("idle");
+      const lastCatalog = [...bridge.events].reverse().find((event) => event.type === "catalog");
+      assert.equal(lastCatalog?.model, "claude-haiku-5-5", "the old reply's model does not undo the choice");
+      const cfg = JSON.parse(await fsp.readFile(path.join(bridge.home, "config.json"), "utf8")) as {
+        accounts?: Record<string, string>;
+      };
+      assert.equal(cfg.accounts?.second, secondKey);
+    } finally {
+      await bridge.stop();
+    }
+  });
+
   it("names claude.ai chats after the local session and renames them with the session", async () => {
     const bridge = await startBridge([{ text: "First answer." }, { text: "Second answer." }]);
     try {

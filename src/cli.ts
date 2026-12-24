@@ -750,6 +750,8 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
     const requestedModel = opts.model?.trim() ?? "";
     let activeModel =
       requestedModel.length > 0 ? requestedModel : (pickDefaultModel(account.models) ?? DEFAULT_MODEL);
+    /** Bumped when the user picks a model while a reply is in flight, so the old reply's model cannot undo it. */
+    let modelRevision = 0;
 
     if (temporaryReader && reader !== null) {
       reader.close();
@@ -1525,6 +1527,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       const baseForTurn = usedCarryOver ? `${carryOver}\n\n${text}` : text;
       const sentShellNotes = shellNotes.length;
       const promptForTurn = [...notices, ...shellNotes, baseForTurn].join(notices.length + shellNotes.length > 0 ? "\n\n" : "");
+      const modelRevisionAtStart = modelRevision;
 
       const complete = async (req: CompletionRequest): Promise<CompletionResult> => {
         const signal = req.signal;
@@ -1595,7 +1598,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
                 /* best effort: the next request falls back to the previous parent */
               }
             }
-            if (result.model !== null && result.model.length > 0) activeModel = result.model;
+            if (result.model !== null && result.model.length > 0 && modelRevision === modelRevisionAtStart) activeModel = result.model;
             if (result.usage !== null) lastUsage = result.usage;
             void clearAccountCooldown(paths, activeCred.sessionKey);
             void clearAccountQuarantine(paths, activeCred.sessionKey);
@@ -1994,6 +1997,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
           await saveAccount(paths, nameArg, "sessionKey=" + liveKey);
           await clearAccountQuarantine(paths, sessionKeyOf(normalized));
           if (liveKey !== sessionKeyOf(normalized)) await clearAccountQuarantine(paths, liveKey);
+          bridge?.publishCatalog();
           ui.printInfo("Saved " + nameArg + " (" + info.email + " · " + info.plan + "). /account use " + nameArg + " switches to it.", { force: true });
         } catch (err) {
           ui.printError(describeWebError(err));
@@ -2005,6 +2009,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         }
         try {
           const removed = await removeAccount(paths, nameArg);
+          if (removed) bridge?.publishCatalog();
           ui.printInfo(
             removed ? "Removed " + nameArg + ". Switching is unaffected for this session." : 'No saved account named "' + nameArg + '".',
             { force: true },
@@ -2552,7 +2557,9 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       if (match === undefined) {
         if (available.length === 0 && !/^\d{1,2}$/.test(wanted)) {
           activeModel = wanted;
+          modelRevision += 1;
           ui.updateChrome({ model: activeModel, contextPercent: contextPercent() });
+          bridge?.publishCatalog();
           ui.printInfo("Model set to " + activeModel + ".", { force: true });
           return;
         }
@@ -2560,7 +2567,9 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         return;
       }
       activeModel = match.id;
+      modelRevision += 1;
       ui.updateChrome({ model: activeModel, contextPercent: contextPercent() });
+      bridge?.publishCatalog();
       ui.printInfo(
         "Model set to " + activeModel + ". It applies from your next message. If claude.ai keeps the conversation's original model, /new starts a fresh conversation on the new one.",
         { force: true },
@@ -2586,6 +2595,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       mode = next;
       if (sessionOnDisk) savePermissions();
       ui.updateChrome({ mode: next, autoApprove: next === "auto" });
+      bridge?.publishCatalog();
       if (announce) ui.printInfo("Permission mode: " + next + ". " + modeRule(next), { force: true });
     };
 
@@ -2598,6 +2608,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       if (wanted === "on" || wanted === "off") {
         thinking = wanted === "on";
         ui.updateChrome({ thinking });
+        bridge?.publishCatalog();
         ui.printInfo(
           thinking
             ? 'Extended thinking is on for new messages. It is sent to claude.ai as paprika_mode "extended", a field name from reverse-engineering that is unverified; if replies start failing, use /thinking off. Replies take longer and use more of your usage limit.'
@@ -2628,6 +2639,7 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       const previous = effort;
       effort = next;
       ui.updateChrome({ effort: next });
+      bridge?.publishCatalog();
       ui.printInfo("effort: " + previous + " -> " + next, { force: true });
     };
 
@@ -2652,7 +2664,9 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
         return;
       }
       activeModel = match !== undefined ? match.id : wanted;
+      modelRevision += 1;
       ui.updateChrome({ model: activeModel, contextPercent: contextPercent() });
+      bridge?.publishCatalog();
       ui.printInfo(`Model set to ${activeModel}.`, { force: true });
     };
 
@@ -3058,12 +3072,125 @@ async function runCli(promptParts: string[], opts: CliOptions): Promise<number> 
       },
     };
 
+    /** Commands that can run immediately while a turn is still in progress. */
+    const busyCommandAllowed = (name: string, arg: string): boolean => {
+      switch (name) {
+        case "help":
+        case "usage":
+        case "context":
+        case "model":
+        case "models":
+        case "mode":
+        case "thinking":
+        case "effort":
+        case "rules":
+        case "reload":
+        case "commands":
+        case "skills":
+        case "attach":
+        case "attachments":
+        case "diff":
+          return true;
+        case "account": {
+          const sub = (arg.split(/\s+/).filter((p) => p.length > 0)[0] ?? "").toLowerCase();
+          return sub !== "use" && sub !== "switch" && sub !== "next";
+        }
+        default:
+          return false;
+      }
+    };
+
+    const runBusyCommand = async (name: string, arg: string): Promise<void> => {
+      switch (name) {
+        case "help":
+          ui.printHelp();
+          break;
+        case "usage":
+          ui.printUsage(lastUsage);
+          break;
+        case "context":
+          ui.printInfo(
+            "Context: about " + kTokens(estimatedTokens()) + " of " + kTokens(contextWindowOf()) + " tokens (" + contextPercent() + "%), estimated from message sizes; claude.ai does not report token counts. " +
+              (compactAtPercent > 0 ? "Auto-compacts at " + compactAtPercent + "%." : "Auto-compaction is off.") +
+              " /compact summarises now.",
+            { force: true },
+          );
+          break;
+        case "model":
+          handleModelCommand(arg);
+          break;
+        case "models":
+          handleModelsCommand(arg);
+          break;
+        case "mode":
+          handleModeCommand(arg);
+          break;
+        case "thinking":
+          handleThinkingCommand(arg);
+          break;
+        case "effort":
+          handleEffortCommand(arg);
+          break;
+        case "rules":
+          await handleRulesCommand(arg);
+          break;
+        case "reload":
+          await handleReloadCommand();
+          break;
+        case "commands":
+          handleCommandsCommand(arg);
+          break;
+        case "skills":
+          if (skills.length === 0) {
+            ui.printInfo("No skills. Add <name>/SKILL.md under .raptor/skills, .claude/skills, .agents/skills or " + paths.home + "/skills, then /reload.", { force: true });
+          } else {
+            ui.printSkillList(
+              skills.map((s) => ({
+                name: s.name,
+                description: s.description,
+                project: !path.relative(workspaceRoot, s.dir).startsWith("..") && !path.isAbsolute(path.relative(workspaceRoot, s.dir)),
+              })),
+            );
+          }
+          break;
+        case "attach": {
+          if (arg.length === 0) {
+            ui.printWarning('Usage: /attach <path> (quote paths with spaces: /attach "my notes.md")');
+            break;
+          }
+          const attachPaths = parsePathArgs(arg);
+          if (attachPaths.length === 0) {
+            ui.printWarning("Usage: /attach <path>");
+            break;
+          }
+          for (const p of attachPaths) await queueAttachment(p);
+          break;
+        }
+        case "attachments":
+          handleAttachmentsCommand(arg);
+          break;
+        case "diff":
+          await showWorkspaceDiff(ui, workspaceRoot);
+          break;
+        case "account":
+          await handleAccountCommand(arg.length > 0 ? arg : "list");
+          break;
+        default:
+          break;
+      }
+    };
+
     if (reader) {
       reader.completer = createCompleter({
         workspaceRoot,
         commands: () => [...BUILTIN_COMMAND_NAMES, ...(tuiApp ? ["sidebar"] : []), ...customCommands.keys()],
       });
       reader.onCycleMode = cycleMode;
+      reader.onImmediateCommand = (name, arg) => {
+        if (!busyCommandAllowed(name, arg)) return false;
+        void runBusyCommand(name, arg).catch((err) => ui.printError(errorText(err)));
+        return true;
+      };
       if (reader instanceof LineReader) {
         const lineReader = reader;
         ui.typedAhead = () => lineReader.typedAhead;
