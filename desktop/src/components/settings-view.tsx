@@ -63,7 +63,7 @@ type AccountCheckResult = {
 type UpdateCheckResult = {
   configured: boolean;
   source: string | null;
-  sourceOrigin: "env" | "config" | null;
+  sourceOrigin: "env" | "config" | "default" | null;
   currentVersion: string;
   latestVersion: string | null;
   updateAvailable: boolean;

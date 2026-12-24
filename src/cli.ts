@@ -123,7 +123,15 @@ import { runDoctorCommand } from "./doctor.js";
 import { runUpdateCommand } from "./update.js";
 
 const require = createRequire(import.meta.url);
-const pkg = require("../package.json") as { version: string };
+declare const __RAPTOR_VERSION__: string | undefined;
+const pkg: { version: string } = (() => {
+  if (typeof __RAPTOR_VERSION__ === "string" && __RAPTOR_VERSION__.length > 0) return { version: __RAPTOR_VERSION__ };
+  try {
+    return require("../package.json") as { version: string };
+  } catch {
+    return { version: "0.0.0" };
+  }
+})();
 
 const DEFAULT_MAX_TURNS = 40;
 const DEFAULT_EXEC_TIMEOUT_MS = 180_000;

@@ -8,6 +8,7 @@ import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { getConfigPaths, loadConfig, saveAccount, saveActiveAccount, saveUpdateUrl } from "../src/config.js";
 import {
+  DEFAULT_UPDATE_URL,
   checkForUpdate,
   installUpdate,
   loadUpdate,
@@ -89,8 +90,12 @@ describe("update source config", () => {
       origin: "env",
     });
     assert.deepEqual(await resolveUpdateSource(getConfigPaths({ RAPTOR_HOME: path.join(root, "none") }), {}), {
+      url: DEFAULT_UPDATE_URL,
+      origin: "default",
+    });
+    assert.deepEqual(await resolveUpdateSource(getConfigPaths({ RAPTOR_HOME: path.join(root, "none") }), { RAPTOR_UPDATE_URL: "off" }), {
       url: null,
-      origin: null,
+      origin: "env",
     });
   });
 });
@@ -175,7 +180,7 @@ describe("update manifests and checks", () => {
     });
     try {
       const paths = getConfigPaths({ RAPTOR_HOME: path.join(root, "errors") });
-      const none = await checkForUpdate({ currentVersion: "0.1.0", paths, env: {} });
+      const none = await checkForUpdate({ currentVersion: "0.1.0", paths, env: { RAPTOR_UPDATE_URL: "off" } });
       assert.equal(none.configured, false);
       assert.equal(none.updateAvailable, false);
       await saveUpdateUrl(paths, `${server.url}/bad.json`);
@@ -355,7 +360,13 @@ describe("runUpdateCommand", () => {
     let stderr = "";
     const code = await runUpdateCommand(
       { check: true },
-      { version: "0.1.0", paths, env: {}, stdout: (t) => (stdout += t), stderr: (t) => (stderr += t) },
+      {
+        version: "0.1.0",
+        paths,
+        env: { RAPTOR_UPDATE_URL: "off" },
+        stdout: (t) => (stdout += t),
+        stderr: (t) => (stderr += t),
+      },
     );
     assert.equal(code, 1);
     assert.match(stderr, /No update source is configured/i);

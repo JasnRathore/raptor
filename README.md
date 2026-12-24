@@ -64,10 +64,10 @@ raptor has a self-updater driven by a JSON update manifest (usually named `lates
 }
 ```
 
-- Set the manifest URL with `raptor update --set-source <url>` (stored in `config.json` as `updateUrl`), or set `RAPTOR_UPDATE_URL` (overrides the saved value).
+- The default source is the latest GitHub release of this repository: `https://github.com/JasnRathore/raptor/releases/latest/download/latest.json`. Set `raptor update --set-source <url>` (stored in `config.json` as `updateUrl`) or `RAPTOR_UPDATE_URL` to override it; `RAPTOR_UPDATE_URL=off` disables update checks.
 - `raptor update --check` prints the current and latest versions; `raptor update` downloads and installs the CLI asset, replacing the built `dist/cli.js` (or installed binary) atomically. When `sha256`/`size` are present they are verified before replacing anything. Running from the TypeScript source with `tsx` is refused; build the CLI first.
 - Desktop app: **Settings → Updates** checks the manifest, lets you edit the source URL, shows release notes, and installs both the CLI and desktop app. The desktop asset is staged beside the executable and a small helper replaces it after the app exits and relaunches it. If no desktop asset exists for the current platform, only the CLI is updated and the app restarts.
-- Manifest asset URLs may be relative to the manifest URL. Updates work against any HTTP(S) manifest server; automated tests only use loopback servers.
+- Releases are published by GitHub Actions (`.github/workflows/release.yml`) when a `v*` tag matching the package versions is pushed. The workflow runs the test suite, bundles `raptor-cli.js`, builds the Windows desktop executable, generates `latest.json` with checksums, and uploads all assets to the GitHub release. Manifest asset URLs may be relative or absolute; automated tests only use loopback servers.
 
 ## Signing in to claude.ai
 

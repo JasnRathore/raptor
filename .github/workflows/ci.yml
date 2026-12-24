@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install CLI dependencies
+        run: npm ci
+      - name: Run test suite
+        run: npm test
+      - name: Install desktop dependencies
+        run: npm --prefix desktop ci
+      - name: Build desktop web UI
+        run: npm --prefix desktop run web:build

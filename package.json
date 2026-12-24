@@ -2,6 +2,11 @@
   "name": "raptor-cli",
   "version": "0.1.0",
   "description": "A Code Mode coding agent CLI for Claude via your own claude.ai account: one `exec` tool, typed TypeScript tools, local workspace.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/JasnRathore/raptor.git"
+  },
+  "homepage": "https://github.com/JasnRathore/raptor",
   "type": "module",
   "bin": {
     "raptor": "dist/cli.js"
@@ -12,6 +17,7 @@
   "scripts": {
     "dev": "tsx src/cli.ts",
     "build": "tsc -p tsconfig.json",
+    "bundle:cli": "node scripts/bundle-cli.mjs",
     "build:all": "npm run build && npm --prefix desktop run web:build",
     "start": "node dist/cli.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
@@ -30,6 +36,7 @@
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
+    "esbuild": "0.28.2",
     "tsx": "^4.23.16",
     "typescript": "^7.1.2"
   }

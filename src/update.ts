@@ -19,6 +19,10 @@ import { compareVersions, parseVersion } from "./tui-runtime.js";
 export const MAX_MANIFEST_BYTES = 256 * 1024;
 export const MAX_UPDATE_ASSET_BYTES = 256 * 1024 * 1024;
 export const UPDATE_FETCH_TIMEOUT_MS = 60_000;
+export const DEFAULT_UPDATE_URL =
+  "https://github.com/JasnRathore/raptor/releases/latest/download/latest.json";
+
+export type UpdateSourceOrigin = "env" | "config" | "default" | null;
 
 export interface UpdateAsset {
   /** Absolute HTTP(S) URL after resolution against the manifest URL. */
@@ -40,7 +44,7 @@ export interface UpdateManifest {
 export interface UpdateCheckResult {
   configured: boolean;
   source: string | null;
-  sourceOrigin: "env" | "config" | null;
+  sourceOrigin: UpdateSourceOrigin;
   currentVersion: string;
   latestVersion: string | null;
   updateAvailable: boolean;
@@ -54,7 +58,7 @@ export interface UpdateCheckResult {
 
 export interface UpdateSource {
   url: string | null;
-  origin: "env" | "config" | null;
+  origin: UpdateSourceOrigin;
 }
 
 export function isHttpUrl(raw: string | undefined): boolean {
@@ -72,11 +76,15 @@ export async function resolveUpdateSource(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<UpdateSource> {
   const envUrl = envVar(env, "UPDATE_URL")?.trim() ?? "";
-  if (envUrl.length > 0) return { url: envUrl, origin: "env" };
+  if (envUrl.length > 0) {
+    const lower = envUrl.toLowerCase();
+    if (lower === "off" || lower === "none" || lower === "disabled") return { url: null, origin: "env" };
+    return { url: envUrl, origin: "env" };
+  }
   const stored = await loadConfig(paths).catch(() => null);
   const configUrl = stored?.updateUrl?.trim() ?? "";
   if (configUrl.length > 0) return { url: configUrl, origin: "config" };
-  return { url: null, origin: null };
+  return { url: DEFAULT_UPDATE_URL, origin: "default" };
 }
 
 function parseAsset(raw: unknown, baseUrl: string): UpdateAsset | null {

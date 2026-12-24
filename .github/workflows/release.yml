@@ -1,0 +1,145 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install CLI dependencies
+        run: npm ci
+      - name: Run test suite
+        run: npm test
+      - name: Install desktop dependencies
+        run: npm --prefix desktop ci
+      - name: Build desktop web UI
+        run: npm --prefix desktop run web:build
+
+  build-cli:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Check release versions
+        shell: bash
+        run: |
+          node - <<'NODE'
+          const fs = require("fs");
+          const tag = process.env.GITHUB_REF_NAME.replace(/^v/, "");
+          const root = JSON.parse(fs.readFileSync("package.json", "utf8")).version;
+          const desktop = JSON.parse(fs.readFileSync("desktop/package.json", "utf8")).version;
+          const tauri = JSON.parse(fs.readFileSync("desktop/src-tauri/tauri.conf.json", "utf8")).version;
+          const cargo = /^version\s*=\s*"([^"]+)"/m.exec(fs.readFileSync("desktop/src-tauri/Cargo.toml", "utf8"))?.[1];
+          const versions = { root, desktop, tauri, cargo };
+          const wrong = Object.entries(versions).filter(([, value]) => value !== tag);
+          if (wrong.length > 0) {
+            console.error(`Version mismatch for tag v${tag}:`, versions);
+            process.exit(1);
+          }
+          console.log(`All package versions match v${tag}.`);
+          NODE
+      - name: Bundle CLI
+        env:
+          RAPTOR_VERSION: ${{ github.ref_name }}
+          RAPTOR_BUNDLE_OUT: release-assets/raptor-cli.js
+        run: node scripts/bundle-cli.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli
+          path: release-assets/raptor-cli.js
+
+  build-desktop-windows:
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            desktop/package-lock.json
+      - name: Install root dependencies
+        run: npm ci
+      - name: Install desktop dependencies
+        run: npm --prefix desktop ci
+      - name: Build desktop app
+        working-directory: desktop
+        run: npx tauri build --no-bundle
+      - name: Stage Windows executable
+        shell: pwsh
+        run: |
+          $bin = Get-ChildItem -Path "desktop/src-tauri/target/release" -Filter "*.exe" |
+            Where-Object { $_.Name -in @("raptor.exe", "raptor-desktop.exe") } |
+            Select-Object -First 1
+          if (-not $bin) { throw "Desktop executable was not produced." }
+          New-Item -ItemType Directory -Path "release-assets" -Force | Out-Null
+          Copy-Item $bin.FullName "release-assets/raptor-windows-x64.exe"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-windows
+          path: release-assets/raptor-windows-x64.exe
+
+  release:
+    needs: [test, build-cli, build-desktop-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          name: cli
+          path: release-assets
+      - uses: actions/download-artifact@v4
+        with:
+          name: desktop-windows
+          path: release-assets
+      - name: Generate update manifest
+        env:
+          RELEASE_NOTES: "Automated release ${{ github.ref_name }}"
+        run: |
+          node scripts/release-manifest.mjs \
+            "${GITHUB_REF_NAME#v}" \
+            "https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}" \
+            release-assets \
+            release-assets/latest.json
+          cat release-assets/latest.json
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "raptor ${GITHUB_REF_NAME}" > release-notes.txt
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" \
+              release-assets/raptor-cli.js \
+              release-assets/raptor-windows-x64.exe \
+              release-assets/latest.json --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" \
+              release-assets/raptor-cli.js \
+              release-assets/raptor-windows-x64.exe \
+              release-assets/latest.json \
+              --title "raptor ${GITHUB_REF_NAME}" \
+              --notes-file release-notes.txt \
+              --latest
+          fi
